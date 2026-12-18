@@ -441,7 +441,6 @@
     <string name="playing_now_as">Playing now: %1$s</string>
     <string name="on_mobile_data">On mobile data</string>
     <string name="on_mobile_data_detail">The quality for songs streamed over mobile data. A song already playing, or fetched ahead, plays as it is.</string>
-    <string name="same_as_wifi">Same as Wi-Fi</string>
 
     <!-- Sound: volume and tone (Windows' SettingsPage, "Volume and tone", and EqPanel) -->
     <string name="volume_and_tone">Volume and tone</string>

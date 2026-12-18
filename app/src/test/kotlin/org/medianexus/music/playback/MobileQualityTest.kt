@@ -25,14 +25,13 @@ import org.medianexus.music.net.NetworkNow
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.KeptIndex
 import org.medianexus.music.store.QUALITIES
-import org.medianexus.music.store.SAME_AS_WIFI
 import org.medianexus.music.store.Settings
 
 /**
  * A second streaming limit for mobile data, as the one place for what a song is streamed as
  * ([StreamQuality]) decides it: which network counts, what is asked for on each, what a kept
- * copy fetched on the other network does, and that with "Same as Wi-Fi" nothing is what it
- * was not before.
+ * copy fetched on the other network does, and that when both limits match (including on a new
+ * install) nothing changes on mobile data while the two choices remain independent.
  */
 class MobileQualityTest {
     @get:Rule val folder = TemporaryFolder()
@@ -69,10 +68,11 @@ class MobileQualityTest {
     private fun availability(keeping: Boolean = true) = Availability(catalogue, kept, quality, keeping = { keeping })
 
     @Test
-    fun sameAsWifiIsTheDefaultAndChangesNothingOnMobileData() {
-        assertEquals(SAME_AS_WIFI, Settings().mobileBitrate)
+    fun mobileDefaultsToWifiAndEqualLimitsChangeNothingOnMobileData() {
+        assertEquals(Settings().bitrate, Settings().mobileBitrate)
+        assertEquals(0, Settings().mobileBitrate)
         for (cap in QUALITIES) {
-            settings.value = Settings(bitrate = cap)
+            settings.value = Settings(bitrate = cap, mobileBitrate = cap)
             val onWifi = songs.map { listOf(quality.formOf(it), quality.keyOf(it), quality.keptKeysOf(it), formatLine(it, quality.limit(), false, LIVE)) }
             val natives = songs.map { quality.formOf(true, it.suffix, it.bitRate) to quality.formOf(false, it.suffix, it.bitRate) }
             for (net in listOf(MOBILE, VPN_OVER_MOBILE, NONE)) {
@@ -85,6 +85,14 @@ class MobileQualityTest {
             }
             network.value = WIFI
         }
+        // Changing Wi-Fi afterwards leaves mobile independent.
+        val after = Settings(bitrate = 160, mobileBitrate = 160).copy(bitrate = 320)
+        settings.value = after
+        assertEquals(160, after.mobileBitrate)
+        network.value = WIFI
+        assertEquals(320, quality.limit())
+        network.value = MOBILE
+        assertEquals(160, quality.limit())
     }
 
     @Test
@@ -193,7 +201,7 @@ class MobileQualityTest {
     fun aDownloadIsUntouchedByEitherLimit() {
         File(catalogue.dir, "a.m4a").writeBytes(ByteArray(4))
         catalogue.add(Downloaded(aac, "a.m4a", 4, at = 1, suffix = "m4a"))
-        for (mobileCap in listOf(SAME_AS_WIFI) + QUALITIES) for (net in listOf(WIFI, MOBILE, NONE)) {
+        for (mobileCap in QUALITIES) for (net in listOf(WIFI, MOBILE, NONE)) {
             settings.value = Settings(bitrate = 0, mobileBitrate = mobileCap)
             network.value = net
             assertTrue(availability().plays(aac))
@@ -208,7 +216,7 @@ class MobileQualityTest {
         var again = 0
         val watching = launch(Dispatchers.Unconfined) { quality.chosenAgain.collect { again++ } }
         yield()
-        // "Same as Wi-Fi": a change of the streaming quality, and nothing else, as released.
+        // Equal limits: a change of the streaming quality, and nothing else.
         settings.value = Settings(bitrate = 160)
         network.value = MOBILE
         network.value = NONE
@@ -241,7 +249,7 @@ class MobileQualityTest {
         yield()
         network.value = WIFI
         network.value = VPN_OVER_MOBILE
-        settings.value = Settings(bitrate = 0, mobileBitrate = SAME_AS_WIFI)
+        settings.value = Settings(bitrate = 0, mobileBitrate = 0)
         assertEquals(listOf(160, 0, 160, 0), seen)
         watching.cancel()
     }

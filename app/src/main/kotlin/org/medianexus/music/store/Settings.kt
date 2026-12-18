@@ -104,9 +104,11 @@ data class Settings(
     val repeat: Int = 0,
     /** Bitrate cap in kbps sent to the server; 0 streams the original files. */
     val bitrate: Int = 0,
-    /** The cap for a song streamed over mobile data (a network Android counts as metered),
-     *  or [SAME_AS_WIFI] for the one above. The phone's own: Windows has no mobile data. */
-    val mobileBitrate: Int = SAME_AS_WIFI,
+    /** The cap for a song streamed over mobile data (a network Android counts as metered);
+     *  0 streams the original files. Independent of [bitrate]; starts equal to it on a new
+     *  install or when migrating an older file that had [LEGACY_SAME_AS_WIFI]. The phone's own:
+     *  Windows has no mobile data. */
+    val mobileBitrate: Int = bitrate,
     val scrobble: Boolean = true,
     /** Seconds of overlap between tracks; 0 for none. */
     val crossfade: Float = 0f,
@@ -251,11 +253,14 @@ data class Settings(
     }
 
     /** The settings with what can't be used put right, as they're read: an equaliser curve
-     *  has exactly six bands, so one of any other length is set flat, or dropped if saved. */
+     *  has exactly six bands, so one of any other length is set flat, or dropped if saved;
+     *  an older file's [LEGACY_SAME_AS_WIFI] mobile cap is replaced once with [bitrate]. */
     internal fun repaired(): Settings {
         val gains = eqGains.takeIf { it.size == EQ_BANDS } ?: FLAT
         val saved = eqSaved.filter { it.gains.size == EQ_BANDS }
-        return if (gains === eqGains && saved.size == eqSaved.size) this else copy(eqGains = gains, eqSaved = saved)
+        val mobile = if (mobileBitrate == LEGACY_SAME_AS_WIFI) bitrate else mobileBitrate
+        return if (gains === eqGains && saved.size == eqSaved.size && mobile == mobileBitrate) this
+        else copy(eqGains = gains, eqSaved = saved, mobileBitrate = mobile)
     }
 
     /** The preamp in use, in dB: the amount set, or for Auto exactly enough room for the band
@@ -283,11 +288,8 @@ private val FLAT = List(EQ_BANDS) { 0f }
 /** Streaming and download quality: the bitrate cap sent to the server (0 = the original). */
 val QUALITIES = listOf(96, 160, 320, 0)
 
-/** "On mobile data": the streaming quality above, whatever the network. */
-const val SAME_AS_WIFI = -1
-
-/** The choices for "On mobile data", in the order Settings shows them. */
-val MOBILE_QUALITIES = listOf(SAME_AS_WIFI) + QUALITIES
+/** Older versions stored -1 in `mobile_bitrate` for "Same as Wi-Fi"; migrated once on load. */
+internal const val LEGACY_SAME_AS_WIFI = -1
 
 /** How much space kept songs may take, in megabytes. The first keeps none. */
 val CACHE_LIMITS = listOf(0, 1024, 2048, 5120, 10240, 20480)

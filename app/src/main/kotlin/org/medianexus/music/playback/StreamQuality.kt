@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import org.medianexus.music.net.NetworkNow
 import org.medianexus.music.net.Song
-import org.medianexus.music.store.SAME_AS_WIFI
 import org.medianexus.music.store.Settings
 
 /**
@@ -19,9 +18,9 @@ import org.medianexus.music.store.Settings
  * with no server (`library.Availability`), which songs fetching ahead passes over (the same),
  * and the format line before the player has opened the song (`PlayerConnection.format`).
  *
- * **Two limits**: Settings' streaming quality, and the one "On mobile data" (Same as Wi-Fi
- * unless chosen). With "Same as Wi-Fi" there is one limit, every answer here is what it was
- * before there were two, and the network is not even looked at.
+ * **Two limits**: Settings' streaming quality, and the one "On mobile data". When the two are
+ * equal there is one limit, every answer here is what it was before there were two, and the
+ * network is not even looked at.
  *
  * **The lower limit is never exceeded over mobile data, and in doubt, the lower.** The Wi-Fi's
  * limit applies only when the app is sure the stream goes out on a network Android doesn't
@@ -59,8 +58,8 @@ class StreamQuality(
     val limits: Flow<Int> = combine(settings, network) { chosen, net -> limitFor(chosen, netOf(net)) }.distinctUntilChanged()
 
     /** A setting has changed what either limit comes to: the song playing is opened again and
-     *  chosen afresh (as on Windows). With "Same as Wi-Fi", exactly a change of the streaming
-     *  quality. Never the network: a song playing when it changes plays on as it began. */
+     *  chosen afresh (as on Windows). Never the network: a song playing when it changes plays
+     *  on as it began. */
     val chosenAgain: Flow<Unit> = settings.map { limitFor(it, Net.WIFI) to limitFor(it, Net.MOBILE) }.distinctUntilChanged().drop(1).map { }
 
     /** The form a song is asked of the server in now, if nothing of it is kept. `native`: the
@@ -159,7 +158,7 @@ class StreamQuality(
         fun limitFor(settings: Settings, net: Net): Int {
             val wifi = settings.bitrate
             if (net == Net.WIFI) return wifi
-            val mobile = if (settings.mobileBitrate == SAME_AS_WIFI) wifi else settings.mobileBitrate
+            val mobile = settings.mobileBitrate
             return when {
                 wifi == 0 -> mobile
                 mobile == 0 -> wifi

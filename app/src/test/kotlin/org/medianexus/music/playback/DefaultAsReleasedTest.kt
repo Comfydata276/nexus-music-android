@@ -22,8 +22,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
- * With "Same as Wi-Fi" the app is the released one (the lead's ruling R3), on the real playback
- * service: the sequences the recheck of the mobile data quality found it was not.
+ * With equal default limits (Lossless on Wi-Fi and mobile) the app behaves as released
+ * on the real playback service.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
@@ -90,7 +90,7 @@ class DefaultAsReleasedTest {
 
     @Test
     fun aQualityChangedWhileAStreamPlaysWhoseDownloadHasFinishedOpensItAgainAsReleased() {
-        assertEquals(org.medianexus.music.store.SAME_AS_WIFI, app.graph.settings.value.mobileBitrate)
+        assertEquals(app.graph.settings.value.bitrate, app.graph.settings.value.mobileBitrate)
         val inside = service.inside()
         // A song streamed (the server holds it: the player is making it ready from the stream).
         server.holdStreams = true

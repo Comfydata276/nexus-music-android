@@ -182,13 +182,18 @@ class SettingsStore private constructor(
             null
         }
 
-        private fun decode(bytes: ByteArray?): Settings? = try {
-            bytes?.let { json.decodeFromString(Settings.serializer(), it.decodeToString()).repaired() }
+        private fun decodeRaw(bytes: ByteArray?): Settings? = try {
+            bytes?.let { json.decodeFromString(Settings.serializer(), it.decodeToString()) }
         } catch (_: SerializationException) {
             null
         } catch (_: IllegalArgumentException) {
             null
         }
+
+        private fun decode(bytes: ByteArray?): Settings? = decodeRaw(bytes)?.repaired()
+
+        private fun encode(settings: Settings): ByteArray =
+            json.encodeToString(Settings.serializer(), settings).toByteArray()
 
         /** Writes the bytes whole or not at all; false if they couldn't be. */
         private fun tryWrite(file: File, bytes: ByteArray, sure: Boolean = false): Boolean = try {
@@ -213,7 +218,9 @@ class SettingsStore private constructor(
                 return Settings() to null
             }
             val bytes = bytesOf(file)
-            decode(bytes)?.let { settings ->
+            decodeRaw(bytes)?.let { raw ->
+                val migratedMobile = raw.mobileBitrate == LEGACY_SAME_AS_WIFI
+                val settings = raw.repaired()
                 // The previous start's settings can still name the released sign-in that test1
                 // cleared. Keep that backup until the folder is claimed or the main file has it.
                 if (settings.server.isEmpty() && settings.username.isEmpty() && test1ClearedLegacySignIn()) {
@@ -222,15 +229,27 @@ class SettingsStore private constructor(
                         return settings.copy(server = prior.server, username = prior.username) to null
                     }
                 }
-                // Good: this is the copy to fall back on next time. If it can't be written,
-                // the copy from an earlier start stays.
-                tryWrite(backup, bytes!!)
+                if (migratedMobile) {
+                    // Replace legacy "Same as Wi-Fi" (-1) once with the Wi-Fi bitrate on disk,
+                    // atomically and durably, before updating the backup copy.
+                    val migrated = encode(settings)
+                    val wrote = tryWrite(file, migrated, sure = true)
+                    tryWrite(backup, if (wrote) migrated else bytes!!)
+                } else {
+                    // Good: this is the copy to fall back on next time. If it can't be written,
+                    // the copy from an earlier start stays.
+                    tryWrite(backup, bytes!!)
+                }
                 return settings to null
             }
             val backupBytes = bytesOf(backup)
-            decode(backupBytes)?.let { settings ->
+            decodeRaw(backupBytes)?.let { raw ->
+                val migratedMobile = raw.mobileBitrate == LEGACY_SAME_AS_WIFI
+                val settings = raw.repaired()
+                val mended = if (migratedMobile) encode(settings) else backupBytes!!
                 // Mended from the copy. If even that fails, the next change writes it anyway.
-                tryWrite(file, backupBytes!!)
+                val wrote = tryWrite(file, mended, sure = migratedMobile)
+                if (migratedMobile && wrote) tryWrite(backup, mended)
                 return settings to SettingsDamage.UsedBackup
             }
             val aside = siblingWithExtension(file, "damaged.json")
@@ -247,6 +266,6 @@ class SettingsStore private constructor(
         /** Writes the settings; false if they couldn't be. As on Windows, a failed write
          *  leaves the last good file in place. */
         fun save(file: File, settings: Settings, sure: Boolean = false): Boolean =
-            tryWrite(file, json.encodeToString(Settings.serializer(), settings).toByteArray(), sure)
+            tryWrite(file, encode(settings), sure)
     }
 }

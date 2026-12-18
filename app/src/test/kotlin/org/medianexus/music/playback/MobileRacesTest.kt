@@ -21,14 +21,13 @@ import org.medianexus.music.net.NetworkNow
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.KeptIndex
 import org.medianexus.music.store.QUALITIES
-import org.medianexus.music.store.SAME_AS_WIFI
 import org.medianexus.music.store.Settings
 
 /**
  * What [StreamQuality] and [Availability] decide alone: in doubt, the lower limit, and the
  * server asked for a form above it only while sure of an unmetered network (R1, R2); what
- * offline offers with two limits; and with "Same as Wi-Fi" the released answers, with the
- * network never so much as looked at (R3).
+ * offline offers with two limits; and when Wi-Fi and mobile choices are equal (one limit),
+ * the network is never so much as looked at.
  */
 class MobileRacesTest {
     @get:Rule val folder = TemporaryFolder()
@@ -92,9 +91,9 @@ class MobileRacesTest {
     }
 
     @Test
-    fun sameAsWifiNeverAsksTheNetworkAndChoosesAsReleased() {
+    fun equalLimitsNeverAskTheNetworkAndChooseOneForm() {
         for (cap in QUALITIES) {
-            settings.value = Settings(bitrate = cap, mobileBitrate = SAME_AS_WIFI)
+            settings.value = Settings(bitrate = cap, mobileBitrate = cap)
             for (net in listOf(WIFI, MOBILE, NONE)) for (seen in listOf(null, true, false)) {
                 network.value = net
                 look = seen
@@ -134,7 +133,7 @@ class MobileRacesTest {
 
     @Test
     fun withOneLimitTooOfflineOffersExactlyWhatWillPlay() {
-        // One limit (Lossless, "Same as Wi-Fi"), and this phone found not to play the AAC as
+        // One limit (Lossless on both Wi-Fi and mobile), and this phone found not to play the AAC as
         // it is: the player opens only the server's conversion of it, at 320.
         settings.value = Settings(bitrate = 0)
         var mustConvert = true
