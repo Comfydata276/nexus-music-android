@@ -1,6 +1,7 @@
 package org.medianexus.music.ui.requests
 
 import android.app.Application
+import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -13,11 +14,14 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.dp
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -161,6 +165,140 @@ class BatchEntrySheetTest {
     @Test
     @Config(qualifiers = "w411dp-h640dp-mdpi")
     fun everyButtonCanBeReachedAt640dpHighAndTwiceTheType() = everyButtonCanBeReached(keys = 330)
+
+    private fun resizeAndTurn(controller: ActivityController<ComponentActivity>, w: Int, h: Int) {
+        val landscape = w > h
+        RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if (landscape) "land" else "port"}-mdpi")
+        val activity = controller.get()
+        val cfg = Configuration(activity.resources.configuration).apply {
+            screenWidthDp = w
+            screenHeightDp = h
+            orientation = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        }
+        activity.onConfigurationChanged(cfg)
+        for (decor in listOfNotNull(activity.window.decorView, dialog()?.window?.decorView)) {
+            decor.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            decor.layout(0, 0, w, h)
+            composeRoots(decor).forEach { it.measureAndLayoutForTest() }
+        }
+        frames(600)
+        for (decor in listOfNotNull(activity.window.decorView, dialog()?.window?.decorView)) {
+            decor.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            decor.layout(0, 0, w, h)
+            composeRoots(decor).forEach { it.measureAndLayoutForTest() }
+        }
+    }
+
+    /** Turning portrait <-> landscape keeps the same dialog window, typed text, cursor, and focus state. */
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-mdpi")
+    fun turningPreservesDialogFocusTextAndCursorAndKeepsUnfocusedUnfocused() {
+        open()
+        val controller = made.last()
+        val dialogBefore = dialog()!!
+        box().config[SemanticsActions.RequestFocus].action!!.invoke()
+        frames(200)
+        type("Alpha Beta")
+        box().config[SemanticsActions.SetSelection].action!!.invoke(6, 6, false)
+        frames(200)
+        assertEquals(true, box().config.getOrNull(SemanticsProperties.Focused))
+        assertEquals("Alpha Beta", typed())
+        assertEquals(TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
+
+        // Portrait -> landscape (switches upright -> sideways)
+        resizeAndTurn(controller, 640, 360)
+        assertSame("same dialog window must stay open across turn", dialogBefore, dialog())
+        assertEquals("typed text survives turn", "Alpha Beta", typed())
+        assertEquals("cursor survives turn", TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
+        assertEquals("focus survives portrait -> landscape turn", true, box().config.getOrNull(SemanticsProperties.Focused))
+
+        // Landscape -> portrait (switches sideways -> upright)
+        resizeAndTurn(controller, 360, 640)
+        assertSame("same dialog window must stay open on return turn", dialogBefore, dialog())
+        assertEquals("typed text survives return turn", "Alpha Beta", typed())
+        assertEquals("cursor survives return turn", TextRange(6), box().config.getOrNull(SemanticsProperties.TextSelectionRange))
+        assertEquals("focus survives landscape -> portrait turn", true, box().config.getOrNull(SemanticsProperties.Focused))
+
+        // Turning when unfocused must not steal focus.
+        controller.pause().stop().destroy()
+        frames()
+        open()
+        val controller2 = made.last()
+        val dialog2 = dialog()!!
+        assertFalse("initially unfocused", box().config.getOrNull(SemanticsProperties.Focused) == true)
+        resizeAndTurn(controller2, 640, 360)
+        assertSame(dialog2, dialog())
+        assertFalse("stays unfocused after turn", box().config.getOrNull(SemanticsProperties.Focused) == true)
+    }
+
+    /** Narrow split-screen (width > height, height < 480 dp, width < 560 dp) keeps upright layout. */
+    @Test
+    @Config(qualifiers = "w411dp-h365dp-land-mdpi")
+    fun narrowSplitScreenUsesUprightLayoutSoButtonsDoNotCrushField() {
+        for (scale in listOf(1.0f, 2.0f)) {
+            RuntimeEnvironment.setFontScale(scale)
+            open()
+            val fieldBounds = box().boundsInWindow
+            assertTrue(
+                "at scale=$scale field must keep generous width (was ${fieldBounds.width} dp)",
+                fieldBounds.width >= 240f,
+            )
+            // Bring Cancel into view (at 2.0x in 365 dp height it sits below the fold in the upright scroll).
+            check(listOf("Cancel", "Request"))
+            val cancelBounds = button("Cancel").boundsInWindow
+            assertTrue(
+                "at scale=$scale narrow split screen must not place Cancel to the right of the field (cancel=$cancelBounds, field=$fieldBounds)",
+                cancelBounds.left < fieldBounds.right - 1f,
+            )
+            if (scale == 1.0f) {
+                assertTrue(
+                    "at scale=1.0 Cancel sits directly below field (cancel=$cancelBounds, field=$fieldBounds)",
+                    cancelBounds.top >= fieldBounds.bottom - 1f,
+                )
+            }
+            made.last().pause().stop().destroy()
+            frames()
+        }
+    }
+
+    /** Wide short window (width >= 560 dp, height < 480 dp) uses sideways layout with room for field. */
+    @Test
+    @Config(qualifiers = "w610dp-h365dp-land-mdpi")
+    fun wideSplitScreenUsesSidewaysLayoutWithRoomBesideButtons() {
+        RuntimeEnvironment.setFontScale(1.0f)
+        open()
+        val fieldBounds = box().boundsInWindow
+        val cancelBounds = button("Cancel").boundsInWindow
+        assertTrue(
+            "wide short window must use sideways layout (Cancel beside field: cancel=$cancelBounds, field=$fieldBounds)",
+            cancelBounds.left >= fieldBounds.right - 1f,
+        )
+        assertTrue(
+            "sideways field must keep generous width beside buttons (was ${fieldBounds.width} dp)",
+            fieldBounds.width >= 240f,
+        )
+    }
+
+    @Test
+    fun sidewaysLayoutRuleChecksAvailableWidthAndHeight() {
+        assertFalse("portrait phone", useSidewaysBatchLayout(395.dp, 840.dp))
+        assertFalse("narrow split screen", useSidewaysBatchLayout(395.dp, 365.dp))
+        assertFalse("narrow 360dp split screen", useSidewaysBatchLayout(344.dp, 320.dp))
+        assertFalse("landscape 50/50 split screen", useSidewaysBatchLayout(444.dp, 380.dp))
+        assertFalse("just below min width", useSidewaysBatchLayout(559.dp, 360.dp))
+        assertFalse("tall wide window", useSidewaysBatchLayout(800.dp, 480.dp))
+        assertTrue("at min width and short", useSidewaysBatchLayout(560.dp, 360.dp))
+        assertTrue("wide split screen", useSidewaysBatchLayout(594.dp, 365.dp))
+        assertTrue("landscape 640x360", useSidewaysBatchLayout(624.dp, 360.dp))
+        assertTrue("landscape 712x320 with keyboard", useSidewaysBatchLayout(696.dp, 66.dp))
+        assertTrue("just below max height", useSidewaysBatchLayout(800.dp, 479.dp))
+    }
 
     /** Cancel and Back close the dialog; Request stays disabled while the box is blank. */
     @Test
