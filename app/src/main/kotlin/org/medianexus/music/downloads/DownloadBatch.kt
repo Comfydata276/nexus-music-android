@@ -6,14 +6,19 @@ internal class DownloadBatch {
     private val edited = HashSet<String>()
     private val saved = HashSet<String>()
     private val failed = HashSet<String>()
+    /** Asked for again by the app itself (the start-up retry): its failing again is not said. */
+    private val quiet = HashSet<String>()
 
     val size: Int get() = ids.size
     val done: Int get() = saved.size
-    val failures: Int get() = failed.size
+    val failures: Int get() = failed.count { it !in quiet }
     fun isEmpty(): Boolean = ids.isEmpty()
 
-    fun addAll(added: Collection<String>) {
-        for (id in added) if (ids.add(id)) edited += id
+    fun addAll(added: Collection<String>, quietly: Boolean = false) {
+        for (id in added) {
+            if (ids.add(id)) edited += id
+            if (quietly) quiet += id else quiet -= id
+        }
     }
 
     fun removeAll(removed: Collection<String>) {
@@ -22,6 +27,7 @@ internal class DownloadBatch {
             saved.remove(id)
             failed.remove(id)
             edited.remove(id)
+            quiet.remove(id)
         }
     }
 
@@ -32,6 +38,7 @@ internal class DownloadBatch {
         saved.clear()
         failed.clear()
         edited.clear()
+        quiet.clear()
     }
 
     fun update(snapshot: Catalogue.Snapshot, changed: Set<String>, visited: (() -> Unit)?) {

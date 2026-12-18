@@ -624,6 +624,8 @@ class Downloads(
         own: Boolean,
         byHand: Boolean = false,
         stillCurrent: () -> Boolean = { true },
+        /** Not counted among the batch's failures if it fails (the start-up retry). */
+        quietly: Boolean = false,
     ): Asked {
         if (!stillCurrent()) return Asked.ListNotSaved
         if (!readyToChange { wanted.mapTo(HashSet()) { it.id }.apply { addAll(list?.songs.orEmpty()) } }) {
@@ -672,7 +674,7 @@ class Downloads(
             return Asked.AlreadyDownloaded
         }
         if (asks.isEmpty()) batch.clear()
-        batch.addAll(fresh.map { it.id })
+        batch.addAll(fresh.map { it.id }, quietly)
         calledOff.removeAll(fresh.map { it.id }.toSet())
         for (song in fresh) {
             // (As the server converts it, if this phone is known not to play the file itself.)
@@ -977,7 +979,7 @@ class Downloads(
     }
 
     /** A tap carries the failures seen when asked. Reconnect rechecks for work in its turn. */
-    suspend fun retryFailed(onlyNetwork: Boolean = false): Asked? {
+    suspend fun retryFailed(onlyNetwork: Boolean = false, quietly: Boolean = false): Asked? {
         requireOpen()
         if (!onlyNetwork) {
             val snapshot = catalogue.state.value
@@ -993,7 +995,7 @@ class Downloads(
             // Reconnect retries only the failures that survived the removal.
             onDisk {}
             val songs = catalogue.state.value.failed.values.filter { it.network }.map { it.song }
-            if (songs.isEmpty()) null else ask(songs, null, own = false)
+            if (songs.isEmpty()) null else ask(songs, null, own = false, quietly = quietly)
         }
     }
 
@@ -1839,7 +1841,9 @@ class Downloads(
                     awaitReady()
                     startupCleanup?.join()
                     reach.first { !it.offline }
-                    if (!closing) retryFailed(onlyNetwork = true)
+                    // (Quietly: a song still broken at the server fails again with its row,
+                    // its words and Retry, and no toast at every start.)
+                    if (!closing) retryFailed(onlyNetwork = true, quietly = true)
                 }
             }
         }
@@ -2292,10 +2296,7 @@ class Downloads(
                         }
                         if (songTries.failed(id, answered, reached)) {
                             note("downloads: one failed $ENOUGH_FAILURES times in a row while the server answered; listed as failed")
-                            // In the words of what went wrong; "Can't reach the server" is not
-                            // what happened: the server answered.
-                            val words = if (e.reason == SongFetch.CANT_REACH) (if (reached > 0 || partOf(id)) NOT_SENT_WHOLE else NOT_SENT) else e.reason
-                            throw Final(DownloadFailure(words, network = true))
+                            throw Final(DownloadFailure(endedWords(e.reason), network = true))
                         }
                         continue
                     }
@@ -2475,11 +2476,19 @@ class Downloads(
         false
     }
 
-    /** Whether some of the song is in the folder, waiting to be carried on from. */
-    private fun partOf(id: String): Boolean {
-        val stem = SongFetch.stem(id)
-        return catalogue.dir.listFiles()?.any { it.name.endsWith(".part") && SongFetch.stemOfPart(it.name) == stem && it.length() > 0 } == true
-    }
+    /**
+     * The words a song is listed with when it has failed [ENOUGH_FAILURES] times while the
+     * server answered. Silent ("The server took too long to answer.") and an error answer ("The
+     * server couldn't send it (HTTP …).") keep their own. A connection that ended before the
+     * song was whole, before or after its first byte, is said plainly: [CUT_SHORT]. That is
+     * what the fetch gives a reset connection ("Can't reach the server.", which the server
+     * answering says it wasn't), and, by its catch-all, a connection OkHttp found ended early
+     * ("It couldn't be saved (ProtocolException).", "(IOException)" for one ended before the
+     * answer's head, "(StreamResetException)" over HTTP/2), which blames the phone and names
+     * an exception.
+     */
+    private fun endedWords(reason: String): String =
+        if (reason == SongFetch.CANT_REACH || reason.startsWith(SAVE_CATCH_ALL)) CUT_SHORT else reason
 
     /** The server hasn't yet answered on the network an attempt would go by. */
     private class NotAnswered : IOException()
@@ -2600,11 +2609,13 @@ class Downloads(
          *  answered** is listed as failed, with Retry (see [SongTries]). */
         const val ENOUGH_FAILURES = 6
 
-        /** The words a song that failed while the server answered is listed with, when the
-         *  failure's own were the server out of reach (which it wasn't): the phone's own,
-         *  as a song whose transfer stops is told (see [SongFetch]). */
-        const val NOT_SENT = "The server didn't send the song."
-        const val NOT_SENT_WHOLE = "The server didn't send the whole song."
+        /** The words a song whose connection kept ending before it was whole is listed with
+         *  (see [endedWords]): the fetch's own for an answer shorter than it said it was. */
+        const val CUT_SHORT = "The download was cut short."
+
+        /** How `SongFetch.failure` begins the words of a failure it has no words of its own
+         *  for: "It couldn't be saved (ProtocolException)." */
+        private const val SAVE_CATCH_ALL = "It couldn't be saved ("
 
         /** "340 MB", "12.4 GB" (Windows' `size_label`). */
         fun sizeLabel(bytes: Long): String {

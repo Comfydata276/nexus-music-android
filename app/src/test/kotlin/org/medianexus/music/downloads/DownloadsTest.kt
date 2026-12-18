@@ -3718,13 +3718,23 @@ class DownloadsTest {
     fun aSongWhoseConnectionIsDroppedAtOnceIsPacedAndEndsAfterSixWhileTheServerAnswers() {
         // (OkHttp asks once more by itself when a connection is shut before any answer.)
         val failed = endsAfterSixPaced(6..12) { droppedAtOnce() }
-        assertTrue(failed.reason, failed.reason != SongFetch.CANT_REACH && "reach" !in failed.reason)
+        // In plain, true words, with no exception's name (OkHttp: "unexpected end of stream",
+        // an IOException): on the row, and in the toast at the end of the batch.
+        assertCutShortWords(failed)
+    }
+
+    /** PD-P2: the row and the toast of a song whose connection kept being dropped. */
+    private fun assertCutShortWords(failed: Failed) {
+        assertEquals("The download was cut short.", failed.reason)
+        assertEquals(SongState.Failed("The download was cut short."), made.last().state.value.stateOf("s1"))
+        assertEquals("“S1” couldn't be downloaded. The download was cut short.", DownloadPages.trouble(context, listOf(failed)))
     }
 
     @Test
     fun aSongWhoseConnectionIsDroppedPartWayIsPacedAndEndsAfterSixWhileTheServerAnswers() {
         val failed = endsAfterSixPaced { from -> cutAt("s1", from, 50_000) }
-        assertTrue(failed.reason, failed.reason != SongFetch.CANT_REACH && "reach" !in failed.reason)
+        // (OkHttp: a ProtocolException, "unexpected end of stream".)
+        assertCutShortWords(failed)
         // What had arrived was carried on from, every time after the first.
         assertEquals(listOf<Int?>(null, 50_000, 50_000, 50_000, 50_000, 50_000), synchronized(asked) { asked.filter { it.url.encodedPath.contains("stream") && it.url.queryParameter("id") == "s1" }.map { it.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toInt() } })
     }
@@ -3774,20 +3784,25 @@ class DownloadsTest {
     @Test
     fun anOutageInTheMiddleCountsForNothing() {
         val engine = pacedEngine()
-        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        // Three failures while the server answers; then it is down for the 4th to the 11th
+        // (any number of failures: none counts); then back, and still failing the song. The
+        // server turns its pings off and on itself, at those requests, before each one's ping:
+        // nothing here races the downloader.
+        val n = java.util.concurrent.atomic.AtomicInteger()
+        answerFor = { id, _ ->
+            if (id != "s1") null else {
+                when (n.incrementAndGet()) {
+                    4 -> pingsUnanswered = true
+                    12 -> pingsUnanswered = false
+                }
+                busy()
+            }
+        }
         run { engine.download(listOf(song("s1"))) }
-        // Three failures while the server answers...
-        until("three tries") { triesAt("s1").size >= 3 }
-        // ...then it is down for a while (any number of failures: none counts)...
-        pingsUnanswered = true
-        val before = triesAt("s1").size
-        until("eight more") { triesAt("s1").size >= before + 8 }
-        assertTrue(engine.state.value.failed.isEmpty())
-        // ...then back, and still failing the song: it ends after six in a row that the
-        // server answered, not before.
-        pingsUnanswered = false
         until("failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
-        assertTrue("${triesAt("s1").size} tries", triesAt("s1").size >= before + 8 + 3)
+        // It ended after six in a row that the server answered (1-3 and 12-14), not before.
+        assertEquals(14, triesAt("s1").size)
+        assertEquals(14, pings.size)
     }
 
     @Test
@@ -3836,6 +3851,25 @@ class DownloadsTest {
         until("downloaded") { catalogue.has("s1") && !again.state.value.busy }
         assertTrue(again.state.value.failed.isEmpty())
         assertEquals(7, triesAt("s1").size)
+    }
+
+    @Test
+    fun aSongThatFailsAgainAtTheNextStartIsNotToldAgain() {
+        // Listed as failed on the network when the app last ran, and still broken at the server.
+        val s1 = song("s1")
+        catalogue.failed(Failed(s1, "The server couldn't send it (HTTP 503).", network = true))
+        answerFor = { id, _ -> if (id == "s1") busy() else null }
+        val engine = pacedEngine()
+        // Tried again by itself at the start, six times, and listed as failed again, with its
+        // words and Retry; nothing for the end-of-batch toast to say (none failed, none done).
+        until("tried and failed again") { triesAt("s1").size == 6 && engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals("The server couldn't send it (HTTP 503).", engine.state.value.failed.single().reason)
+        assertEquals(0, engine.state.value.batchFailed)
+        assertEquals(0, engine.state.value.batchDone)
+        // Retry pressed, still broken: that is said, as any batch the person asked for is.
+        run { engine.retryFailed() }
+        until("failed again by hand") { triesAt("s1").size == 12 && engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals(1, engine.state.value.batchFailed)
     }
 
     @Test

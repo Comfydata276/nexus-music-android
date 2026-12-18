@@ -441,7 +441,7 @@ class WifiOnlyTest {
         val pings = synchronized(server.asked) { server.asked.filter { "ping" in it.path }.map { it.headers["x-via"] } }
         assertEquals(List(7) { "wifi" }, pings)
         assertFalse(catalogue.has("s1"))
-        assertEquals(SongFetch.CANT_REACH != engine.state.value.failed.single().reason, true)
+        assertEquals("The download was cut short.", engine.state.value.failed.single().reason)
     }
 
     private companion object {
