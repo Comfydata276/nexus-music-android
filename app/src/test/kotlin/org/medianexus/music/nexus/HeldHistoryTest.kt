@@ -1401,7 +1401,7 @@ class HeldHistoryTest {
         heldServer()
         val nexus1 = signedIn()
         held(nexus1)
-        song(1)
+        val started1 = checkNotNull(song(1))
         val received1 = java.util.concurrent.CountDownLatch(1)
         val hold1 = java.util.concurrent.CountDownLatch(1)
         val released1 = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1416,6 +1416,10 @@ class HeldHistoryTest {
             nexus1.heldKeep()
             assertTrue("server received Keep before death #1", received1.await(10, TimeUnit.SECONDS))
             val looksBeforeRestart1 = looks()
+            // This stand-in for death leaves the old journal writer running; a real kill would lose a start still
+            // in its queue (the app's accepted limit, measured in briefs/pj1-report.md). So the play is on disk first.
+            val recording1 = app.graph.recording
+            assertEquals(started1, runBlocking { withTimeout(10_000) { recording1.continuation(checkNotNull(recording1.scope()), "s1") } })
             // Simulate process death and cold launch from sealed sign-in.
             val fresh1 = plainGraph()
             hold1.countDown()
