@@ -53,6 +53,19 @@ internal class RecapOffer {
     fun closed() {
         open = null
     }
+
+    /** Hidden while up (the sign-in's own screens, or not recording): not yet had, so it comes back
+     *  only as it first opens, through the wait. */
+    fun hidden(scope: JournalScope) {
+        if (open != scope) return
+        open = null
+        offered = null
+    }
+
+    /** Opened from Read in Settings: had this run, as one opened by itself. */
+    fun seen(scope: JournalScope) {
+        offered = scope
+    }
 }
 
 /** Core offers this account the notice with Later and Accept, as Read would open it. */
@@ -76,9 +89,17 @@ internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boole
 @Composable
 internal fun RecapNoticeByItself(status: RecapStatus?, offer: RecapOffer, first: Boolean, heldQuiet: Boolean, place: HeldPlace, told: RecapNoticeTold) {
     LaunchedEffect(status, offer) { offer.says(status) }
+    // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made
+    // anew starts with nothing up, so its first frames, before `shown` arrives, hide nothing.)
+    val showing = status != null && first && offer.open == status.scope && recapNoticeText(status) != null
+    val wasUp = remember(offer) { mutableStateOf(false) }
+    LaunchedEffect(showing, status?.scope) {
+        if (showing) wasUp.value = true
+        else if (wasUp.value) { wasUp.value = false; status?.scope?.let(offer::hidden) }
+    }
     if (status == null || !first) return
     val text = recapNoticeText(status)
-    if (offer.open == status.scope && text != null) return RecapNotice(status, text, told, close = offer::closed)
+    if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed)
     if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up) return
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle

@@ -129,11 +129,15 @@ class RecapByItselfTest {
         frames(50)
     }
 
-    private fun app(window: Boolean = true): ActivityController<ComponentActivity> {
+    private fun app(window: Boolean = true, read: Boolean = false): ActivityController<ComponentActivity> {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         made += controller
         controller.get().setContent {
-            NexusTheme(THEMES[0]) { RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told) }
+            NexusTheme(THEMES[0]) {
+                // (With Settings' row beside it, as About shows it, Read wired as the app wires it.)
+                if (read) RecordingSetting(status.value, told, seen = offer::seen)
+                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told)
+            }
         }
         frames()
         focus(controller.get().window.decorView, window)
@@ -237,5 +241,50 @@ class RecapByItselfTest {
         press("Later")
         frames(5_000)
         assertNull("and shut for the run", dialog())
+    }
+
+    /** RECAP-A1b (R-A1 should-know 5): hidden while open (the sign-in bar, a sign-in notice, recording
+     *  switched off), it comes back only through the first opening's wait, never at once under a
+     *  finger that has just pressed something else. */
+    @Test
+    fun hiddenWhileOpenItComesBackOnlyThroughTheWait() {
+        val controller = cameUp()
+        first.value = false
+        frames()
+        assertNull("hidden under the sign-in's own screens", dialog())
+        // (Something of the sign-in's still in front of ours as it ends.)
+        focus(controller.get().window.decorView, false)
+        first.value = true
+        frames(3_000)
+        assertNull("not back at once: only through the wait, over the plain window", dialog())
+        focus(controller.get().window.decorView, true)
+        frames(2_000)
+        assertNotNull("then back, the same once", dialog())
+        focus(up(), true)
+        press("Later")
+        frames(5_000)
+        assertNull("Later: shut for the run", dialog())
+    }
+
+    /** RECAP-A1b (R-A1 should-know 6): Read pressed in the moment before it opens by itself, and
+     *  Later there: that notice, had open and closed, is this run's once. */
+    @Test
+    fun aNoticeHadFromReadAndClosedIsTheOnce() {
+        val controller = app(read = true)
+        val decor = controller.get().window.decorView
+        status.value = offered()
+        frames(100)
+        nodes(decor).first { it.config.getOrNull(SemanticsActions.OnClick) != null && "Read" in words(it) }
+            .config[SemanticsActions.OnClick].action!!.invoke()
+        focus(decor, false)
+        assertNotNull("Read opened it", dialog())
+        focus(up(), true)
+        told.said.clear()
+        press("Later")
+        assertNull("Later closes it", dialog())
+        assertEquals(listOf("later", "hidden"), told.said)
+        focus(decor, true)
+        frames(5_000)
+        assertNull("not again by itself this run", dialog())
     }
 }

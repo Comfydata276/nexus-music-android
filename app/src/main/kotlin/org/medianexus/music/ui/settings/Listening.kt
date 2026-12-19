@@ -59,11 +59,11 @@ import org.medianexus.music.ui.theme.Theme
 internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
-    RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) })
+    RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) }, seen = graph.recapOffer::seen)
 }
 
 @Composable
-internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, told: RecapNoticeTold) {
+internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, told: RecapNoticeTold, seen: (org.medianexus.music.nexus.JournalScope) -> Unit = {}) {
     // (Told as Settings' About section shows, as Windows tells it, row or no row: core asks only
     // when it has something to ask.)
     RecapRowWanted(told)
@@ -82,7 +82,7 @@ internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, to
     SettingRow(stringResource(R.string.nexus_records_title), status.rowWords.orEmpty()) {
         TextButton(stringResource(R.string.nexus_records_read), onClick = {
             told.refresh(status.scope)
-            if (status.readable && recapNoticeText(status) != null) open = true
+            if (status.readable && recapNoticeText(status) != null) { open = true; seen(status.scope) }
         })
     }
     // (Once open it stays while core gives it text, whatever the row says meanwhile: an Accept that
