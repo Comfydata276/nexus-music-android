@@ -659,12 +659,32 @@ class PlaybackService : MediaLibraryService() {
             return pauseAndStop()
         }
         val nexus = graph.nexus ?: return pauseAndStop()
-        // One-host mode: paused at once; the line says this phone is leaving (bounded to two
-        // seconds) before the service stops (review MUST 4).
+        // One-host mode: paused at once; the final queue save (when owed under this phone's
+        // held claim) and the line's leaving notice both run inside the two-and-a-half-second
+        // bound before the service stops.
+        val wasPlaying = exo.isPlaying ||
+            (exo.playWhenReady && exo.playbackState != Player.STATE_IDLE && exo.playbackState != Player.STATE_ENDED) ||
+            sessions.any { it.player.isPlaying }
+        val shared = if (linkRouting?.steering == true) null else era?.account?.sharingQueue
+        exo.playWhenReady = false
         for (each in sessions) each.player.playWhenReady = false
-        val stop = Runnable { stopSelf() }
+        save()
+        val saved = shared?.saveAtLeaving(wasPlaying)
+        val stop = object : Runnable {
+            override fun run() {
+                main.removeCallbacks(this)
+                stopSelf()
+            }
+        }
         main.postDelayed(stop, 2_500)
-        nexus.leaveNow(closing = true) { main.post(stop) }
+        if (saved == null) {
+            nexus.leaveNow(closing = true) { main.post(stop) }
+        } else {
+            val remaining = java.util.concurrent.atomic.AtomicInteger(2)
+            val finish = { if (remaining.decrementAndGet() == 0) main.post(stop) }
+            saved.invokeOnCompletion { finish() }
+            nexus.leaveNow(closing = true) { finish() }
+        }
     }
 
     /**
@@ -2291,6 +2311,9 @@ class PlaybackService : MediaLibraryService() {
             // Rolled into the next song while playing (the song before it has had its last
             // sample, in onPositionDiscontinuity, which comes first).
             if (exo.isPlaying) countPlaying()
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && exo.playWhenReady && linkRouting?.steering != true) {
+                era?.account?.sharingQueue?.songMovedOn()
+            }
             aheadNow()
         }
 

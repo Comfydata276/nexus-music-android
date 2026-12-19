@@ -84,7 +84,11 @@ pub(super) fn step(work: Work) -> Result<Value, BadMessage> {
         Work::Capture { pending, this_run, local, captured_at, sounding, place } => {
             let claim = checked_claim(pending, this_run)?;
             let Some(window) = local.window()? else { return Ok(Value::Null) };
-            let place = place.as_deref().map(|text| PlaceId::from_hex(text).ok_or(BadMessage::Form)).transpose()?;
+            let place = if sounding {
+                place.as_deref().map(|text| PlaceId::from_hex(text).ok_or(BadMessage::Form)).transpose()?
+            } else {
+                None
+            };
             Ok(json!(claim.capture(window, captured_at, sounding, place)?))
         }
         Work::Look { scope, status, body, local, device, stamp, taken, sounding, dismissed, now, clock } => {

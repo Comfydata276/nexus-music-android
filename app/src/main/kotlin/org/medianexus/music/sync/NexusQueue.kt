@@ -77,9 +77,14 @@ internal class NexusQueue(
     @Volatile private var dismissed = 0uL
     private data class Read(val scope: AppScope, val revision: JsonPrimitive, val began: Long)
     @Volatile private var seen: Read? = null
-    private var savedPress: Press? = null
+    @Volatile private var savedPress: Press? = null
     private var choice: ULong? = null
-    private var lastSend = Long.MIN_VALUE
+    @Volatile private var lastSend = Long.MIN_VALUE
+    @Volatile private var movedAt: Long? = null
+    @Volatile private var leaving = false
+    @Volatile private var unacknowledgedClaim = false
+    private val leaveLock = Any()
+    private var leavingJob: Job? = null
     private var wake: Job? = null
     private val phone get() = profile.record
 
@@ -102,6 +107,13 @@ internal class NexusQueue(
             localChoice = LocalChoice(choice)
             if (keepOffer && continuing.get()) offer = offer?.copy(beforeChoice = localChoice)
         }
+        if (choice != null) {
+            synchronized(leaveLock) {
+                leaving = false
+                leavingJob = null
+            }
+            movedAt = null
+        }
         changed()
     }
 
@@ -109,18 +121,54 @@ internal class NexusQueue(
         pulse.trySend(Unit)
     }
 
-    fun songMovedOn() {}
+    fun songMovedOn() {
+        val choiceOfQueue = localChoice
+        if (leaving || choiceOfQueue.press == null || !HostFence.allows(choiceOfQueue.fence)) return
+        movedAt = elapsed()
+        changed()
+    }
 
-    fun saveAtLeaving(wasPlaying: Boolean): Job? = null
+    fun saveAtLeaving(wasPlaying: Boolean): Job? {
+        synchronized(leaveLock) {
+            if (leaving) return leavingJob
+            leaving = true
+            wake?.cancel()
+            wake = null
+            if (!profile.cutOver || !enabled()) return null
+            val choiceOfQueue = localChoice
+            if (!HostFence.allows(choiceOfQueue.fence)) return null
+            val turn = nexus.sharingSession.value?.let { record.turn(it.scope) } ?: return null
+            if (nexus.sharingClockReport(turn.scope) == null) return null
+            if (!isOwed(wasPlaying, choiceOfQueue.press)) return null
+            return scope.launch(Dispatchers.IO) {
+                record.working { sending.withLock { save(leavingSave = true, wasPlaying = wasPlaying) } }
+            }.also { leavingJob = it }
+        }
+    }
 
-    fun scopeChanged(session: AppScope?) = synchronized(offerLock) {
-        if (seen?.scope != session) {
-            seen = null
-            dismissed = 0uL
+    private fun isOwed(wasPlaying: Boolean, latest: Press?): Boolean =
+        if (latest != null) {
+            wasPlaying || savedPress !== latest || lastSend == Long.MIN_VALUE || movedAt != null
+        } else {
+            unacknowledgedClaim
         }
-        if (!enabled() || offer?.scope != session) {
-            clearOffer()
+
+    fun scopeChanged(session: AppScope?) {
+        synchronized(offerLock) {
+            if (seen?.scope != session) {
+                seen = null
+                dismissed = 0uL
+            }
+            if (!enabled() || offer?.scope != session) {
+                clearOffer()
+            }
         }
+        synchronized(leaveLock) {
+            leaving = false
+            leavingJob = null
+        }
+        movedAt = null
+        unacknowledgedClaim = false
     }
 
     private fun clearOffer() {
@@ -253,10 +301,12 @@ internal class NexusQueue(
             revision
         }
 
-    private suspend fun save() {
+    private suspend fun save(leavingSave: Boolean = false, wasPlaying: Boolean = false) {
+        if (!leavingSave && leaving) return
         dismissOvertakenOffer()
         if (!profile.cutOver || !enabled()) {
             pending.value = false
+            unacknowledgedClaim = false
             return
         }
         val generation = sharingGeneration()
@@ -270,6 +320,7 @@ internal class NexusQueue(
         val turn = session?.let { record.turn(it.scope) }
         if (saved == null) {
             pending.value = false
+            unacknowledgedClaim = false
             if (turn != null && latest == null) {
                 phone.abandonQueueWrite(turn.owner, record.networkGuard(turn.scope))
                 record.changed()
@@ -282,7 +333,7 @@ internal class NexusQueue(
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending, generation)
             if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && localChoice === choiceOfQueue }) {
-                if (localChoice === choiceOfQueue && step.here === state.here) later(100)
+                if (!leavingSave && localChoice === choiceOfQueue && step.here === state.here) later(100)
                 return
             }
             if (saver.snapshot(files)?.sharingClaim != next || localChoice !== choiceOfQueue) return
@@ -293,36 +344,54 @@ internal class NexusQueue(
         } else saved.claimInGeneration(generation)
 
         if (turn == null) {
-            pending.value = session?.owner == owner && claim != null && claim.owner == owner &&
+            val waiting = session?.owner == owner && claim != null && claim.owner == owner &&
                 phone.acknowledgedQueueChoice(owner, localAllowed) != claim.choice.number() && localAllowed()
+            pending.value = waiting
+            unacknowledgedClaim = waiting
             return
         }
         pending.value = false
         val scope = turn.scope
         val allowed = record.networkGuard(scope)
         if (claim == null || claim.owner != turn.owner) {
+            unacknowledgedClaim = false
             phone.abandonQueueWrite(turn.owner, allowed)
             record.changed()
             return
         }
         val thisRun = choice == claim.choice
-        if (!thisRun && phone.acknowledgedQueueChoice(turn.owner, allowed) == claim.choice.number()) return
-        val current = step.observeSharing()
-        val sounding = thisRun && current?.state?.sounding == true
-        val cadence = work("cadence") ?: return
-        val time = elapsed()
-        val settle = (cadence.int("settle_seconds") ?: return) * 1000L
-        val refresh = (cadence.int("sound_seconds") ?: return) * 1000L
-        val wait = when {
-            latest != null && time < latest.elapsed + settle -> latest.elapsed + settle - time
-            lastSend == Long.MIN_VALUE -> 0
-            sounding && time < lastSend + refresh -> lastSend + refresh - time
-            !sounding -> return
-            else -> 0
+        if (!thisRun) {
+            if (phone.acknowledgedQueueChoice(turn.owner, allowed) == claim.choice.number()) {
+                unacknowledgedClaim = false
+                return
+            }
+            unacknowledgedClaim = true
         }
-        if (wait > 0) {
-            later(wait)
-            return
+        val current = step.observeSharing()
+        val sounding = !leavingSave && thisRun && current?.state?.sounding == true
+        val moved = movedAt?.takeIf { thisRun }
+        if (!thisRun) movedAt = null
+        var refresh = 0L
+        if (leavingSave) {
+            if (!isOwed(wasPlaying, latest)) return
+        } else {
+            val cadence = work("cadence") ?: return
+            val time = elapsed()
+            val settle = (cadence.int("settle_seconds") ?: return) * 1000L
+            refresh = (cadence.int("sound_seconds") ?: return) * 1000L
+            val wait = when {
+                latest != null && time < latest.elapsed + settle -> latest.elapsed + settle - time
+                lastSend == Long.MIN_VALUE -> 0
+                moved != null && time < moved + settle -> moved + settle - time
+                moved != null && sounding -> 0
+                sounding && time < lastSend + refresh -> lastSend + refresh - time
+                !sounding -> return
+                else -> 0
+            }
+            if (wait > 0) {
+                later(wait)
+                return
+            }
         }
         val clock = nexus.sharingClockReport(scope) ?: return
         val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
@@ -341,7 +410,7 @@ internal class NexusQueue(
             put("local", local)
             put("captured_at", now())
             put("sounding", sounding)
-            put("place", nexus.sharingPlace(scope)?.let(::JsonPrimitive) ?: JsonNull)
+            put("place", if (sounding) nexus.sharingPlace(scope)?.let(::JsonPrimitive) ?: JsonNull else JsonNull)
         } ?: return
         val post = phone.reserveQueue(turn.owner, claim.choice.number(), capture, now(), clock, permit) ?: return
         val sent = elapsed()
@@ -355,15 +424,23 @@ internal class NexusQueue(
         when (finished.number("after")?.contentOrNull) {
             "stored" -> {
                 lastSend = sent
-                nexus.refreshSharing(scope)
-                if (sounding) later(refresh)
+                if (movedAt == moved) movedAt = null
+                unacknowledgedClaim = false
+                if (!leavingSave) {
+                    nexus.refreshSharing(scope)
+                    if (sounding) later(refresh)
+                }
             }
             "read_queue" -> {
                 lastSend = sent
+                if (movedAt == moved) movedAt = null
+                unacknowledgedClaim = false
                 val revision = finished.number("revision")?.content?.toULongOrNull() ?: return
                 losing.set(LosingSave(scope, revision, minOf(sent, readStarted ?: sent)))
-                nexus.refreshSharing(scope)
-                if (sounding) later(refresh)
+                if (!leavingSave) {
+                    nexus.refreshSharing(scope)
+                    if (sounding) later(refresh)
+                }
             }
         }
     }
@@ -374,8 +451,10 @@ internal class NexusQueue(
     }
 
     private fun later(wait: Long) {
-        wake?.cancel()
-        wake = scope.launch { delay(wait); changed() }
+        synchronized(leaveLock) {
+            wake?.cancel()
+            wake = if (leaving) null else scope.launch { delay(wait); changed() }
+        }
     }
 
     private fun localWire(saved: SavedQueue?, current: SharingPlayerState?): JsonObject? {
