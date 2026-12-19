@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,20 +12,29 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.Constraints
@@ -44,16 +54,37 @@ internal fun HabitChartsSection(view: HabitsView, onMonth: (String) -> Unit, mod
 }
 
 @Composable
-internal fun HabitChartCard(chart: HabitChart, onMonth: (String) -> Unit, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (chart.title.isNotBlank()) BasicText(chart.title, style = Theme.type.heading.copy(color = Theme.colors.text))
-        if (chart.range.isNotBlank()) BasicText(chart.range, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+internal fun HabitChartCard(
+    chart: HabitChart,
+    onMonth: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    readings: PagerState = rememberHabitReadings(chart),
+) {
+    Column(
+        modifier.fillMaxWidth().semantics { isTraversalGroup = true }
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (chart.title.isNotBlank()) {
+            BasicText(chart.title, Modifier.semantics { heading() }, style = Theme.type.heading.copy(color = Theme.colors.text))
+        }
+        if (chart.range.isNotBlank()) {
+            BasicText(
+                chart.range,
+                Modifier.semantics {
+                    if (chart.previous != null || chart.next != null) liveRegion = LiveRegionMode.Polite
+                },
+                style = Theme.type.rowDetail.copy(color = Theme.colors.muted),
+            )
+        }
         if (chart.scale.isNotBlank()) BasicText(chart.scale, style = Theme.type.caption.copy(color = Theme.colors.muted))
         if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
         if (chart.bars.isNotEmpty()) {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                HabitPlot(chart.bars)
+                // Readings follow the time axis even when the surrounding page is RTL.
+                HabitPlot(chart.bars, readings.currentPage) { readings.requestScrollToPage(it) }
                 HabitTicks(chart.bars)
+                HabitReadings(chart.bars, readings)
             }
         }
     }
@@ -120,16 +151,43 @@ private fun MonthLinkButton(link: MonthLink, onMonth: (String) -> Unit) {
 }
 
 @Composable
-private fun HabitPlot(bars: List<HabitBar>) {
+private fun HabitPlot(bars: List<HabitBar>, selected: Int, onSelect: (Int) -> Unit) {
+    val select = rememberUpdatedState(onSelect)
     val colors = Theme.colors
     val totalHeight = (HABIT_PLOT_HEIGHT_DP + HABIT_TODAY_GAP_DP + HABIT_TODAY_HEIGHT_DP).dp
-    Canvas(Modifier.fillMaxWidth().padding(top = 4.dp).height(totalHeight).semantics { testTag = "habit-plot" }) {
+    Canvas(
+        Modifier.fillMaxWidth().padding(top = 4.dp).height(totalHeight)
+            .semantics {
+                testTag = "habit-plot"
+                hideFromAccessibility()
+            }
+            .pointerInput(bars) {
+                detectTapGestures { at ->
+                    val slots = layoutSlots(size.width.toFloat(), bars.size, HABIT_BAR_MAX_WIDTH_DP.dp.toPx())
+                    val index = slotIndexAt(at.x, slots)
+                    if (index >= 0) select.value(index)
+                }
+            },
+    ) {
         val plotPx = HABIT_PLOT_HEIGHT_DP.dp.toPx()
         val slots = layoutSlots(size.width, bars.size, HABIT_BAR_MAX_WIDTH_DP.dp.toPx(), minBarWidth = 1f)
         val geometry = layoutBars(bars, slots, plotPx, HABIT_TODAY_GAP_DP.dp.toPx(), HABIT_TODAY_HEIGHT_DP.dp.toPx())
         drawLine(colors.line, Offset(0f, plotPx), Offset(size.width, plotPx), strokeWidth = 1.dp.toPx())
         for (bar in geometry) {
-            if (bar.hasBar) drawRect(colors.accent, Offset(bar.slot.barLeft, bar.barTop), Size(bar.slot.barWidth, bar.barHeight))
+            val chosen = bar.index == selected
+            if (bar.hasBar) {
+                val fill = if (chosen) colors.accentBright else colors.accent
+                drawRect(fill, Offset(bar.slot.barLeft, bar.barTop), Size(bar.slot.barWidth, bar.barHeight))
+            }
+            if (chosen) {
+                // Put the lower edge in the gap. Inside the plot it would cover
+                // the entire first step and make one start look like zero.
+                val stroke = 2.dp.toPx().coerceAtMost(bar.slot.width / 2)
+                drawRect(
+                    colors.text, Offset(bar.slot.left + stroke / 2, stroke / 2),
+                    Size(bar.slot.width - stroke, plotPx), style = Stroke(stroke),
+                )
+            }
             if (bar.todayMarkerTop != null && bar.todayMarkerBottom != null) {
                 drawRect(colors.accentBright, Offset(bar.slot.barLeft, bar.todayMarkerTop), Size(bar.slot.barWidth, bar.todayMarkerBottom - bar.todayMarkerTop))
             }
@@ -142,7 +200,11 @@ private fun HabitTicks(bars: List<HabitBar>) {
     val nonBlank = bars.mapIndexedNotNull { index, bar -> bar.tick.takeIf { it.isNotBlank() }?.let { index to it } }
     if (nonBlank.isEmpty()) return
     Layout(
-        content = { nonBlank.forEach { (_, label) -> BasicText(label, style = Theme.type.caption.copy(color = Theme.colors.muted)) } },
+        content = {
+            nonBlank.forEach { (_, label) ->
+                BasicText(label, Modifier.semantics { hideFromAccessibility() }, style = Theme.type.caption.copy(color = Theme.colors.muted))
+            }
+        },
         modifier = Modifier.fillMaxWidth(),
     ) { measurables, constraints ->
         val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else Constraints.Infinity
