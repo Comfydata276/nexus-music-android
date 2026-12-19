@@ -22,6 +22,12 @@ tied to this app's internals.
   Sign out), the screen off and on, an album's Download, and the media session (`dumpsys media_session`: title,
   state, position, read even with the screen off). Its `hook` lets the Windows kit's
   `--break` faults drop or change a tap, key or typing.
+  The yearly recap notice opens by itself once a run for an account that has not accepted it
+  (the made-up people of a fresh server): by default the driver presses Later wherever it meets
+  it (signing in, a tap or label looked for, `home`, `clear_notices`) and carries on, so the
+  account stays not accepted. `recap="accept"` (on `sign_in`, `clear_notices`, or `phone.recap`)
+  presses Accept, then Done, for a walk that wants the account accepted; `"leave"` touches
+  nothing, for a walk about the notice. Accept is never pressed unless a walk asks for it.
 
 - `car.py`: the car. Installs the car probe (`tools/carprobe`), gives it notification access (so
   the app trusts it as it trusts Android Auto), sets the probe's stand-in for Android Auto's

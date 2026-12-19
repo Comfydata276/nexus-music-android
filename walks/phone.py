@@ -36,6 +36,13 @@ class Phone:
         self.port = int(port or os.environ.get("NEXUS_EMU_PORT", "5566"))
         self.container = f"nexus-emu-{self.slice}-phone"
         self.steps = []
+        # RECAP-A1: the app opens the yearly recap notice (Later / Accept) by itself once a run for
+        # an account that has not accepted it, as a fresh server's made-up people have not. Wherever
+        # a walk meets it (signing in, `clear_notices`, a tap or a label looked for, `home`):
+        # "later" (the default) presses Later, so the account stays as it was, not accepted;
+        # "accept" presses Accept, then Done, for a walk that wants the account accepted; "leave"
+        # touches nothing, for a walk about the notice. Set here, or by sign_in/clear_notices.
+        self.recap = "later"
         # The kit's faults (walks/run --break): asked before every press, hook(kind, what)
         # returns None (press it), "drop" (a press that never arrives) or, for typing, other
         # text. Each press it touches is written in the steps, so the evidence says so.
@@ -126,19 +133,47 @@ class Phone:
         return (left + right) // 2, (top + bottom) // 2
 
     def find(self, label, timeout=10, contains=False, nodes=None):
-        """The first node whose text or description is `label` (or holds it), or None."""
+        """The first node whose text or description is `label` (or holds it), or None. Not found
+        under the recap notice opened by itself: Later, and looked for again (`recap`)."""
         end = time.monotonic() + timeout
         while True:
-            for node in nodes if nodes is not None else self.nodes():
+            seen = nodes if nodes is not None else self.nodes()
+            for node in seen:
                 for value in (node.get("text") or "", node.get("content-desc") or ""):
                     if (label in value) if contains else (value == label):
                         return node
+            if nodes is None and self.recap_answer(self.labels(seen)):
+                continue
             if nodes is not None or time.monotonic() > end:
                 return None
             time.sleep(.4)
 
     def has(self, label, contains=False):
-        return self.find(label, 0, contains, nodes=self.nodes()) is not None
+        return self.find(label, 0, contains) is not None
+
+    @staticmethod
+    def recap_up(screen):
+        """The yearly recap notice with Later and Accept (the sign-in notice has OK)."""
+        return "Later" in screen and "Accept" in screen and any("records" in line for line in screen)
+
+    def recap_answer(self, screen):
+        """The recap notice, if it is up, answered as `recap` says; True if it was."""
+        if self.recap not in ("later", "accept") or not self.recap_up(screen):
+            return False
+        if self.recap == "later":
+            self.note("the yearly recap notice: Later")
+            self.tap("Later")
+        else:
+            self.note("the yearly recap notice: Accept, then Done (the walk asked for it)")
+            self.tap("Accept")
+            end = time.monotonic() + 20
+            while "Done" not in (screen := self.labels()):
+                if time.monotonic() > end:
+                    raise PhoneError("Accept on the recap notice did not end in Done: " + " | ".join(screen[:8]))
+                time.sleep(.5)
+            self.tap("Done")
+        time.sleep(.8)
+        return True
 
     def note(self, what):
         self.steps.append((time.time(), what))
@@ -291,16 +326,23 @@ class Phone:
         return path
 
     # -- signing in -----------------------------------------------------------------------
-    def sign_in(self, origin, email, password, timeout=60):
+    def sign_in(self, origin, email, password, timeout=60, recap=None):
         """The Nexus sign-in form: address, email, password, then Sign in. Clears each field
-        first (after a sign-out they are still filled). Returns when Home is drawn."""
+        first (after a sign-out they are still filled). Returns when Home is drawn, or with
+        `recap` "leave" when the recap notice is up over it. `recap`, if given, sets the
+        driver's answer to the recap notice from here on (see __init__)."""
+        if recap is not None:
+            self.recap = recap
         self.launch()
         end = time.monotonic() + 30
         while time.monotonic() < end:
             screen = self.labels()
             if "Home" in screen and "Sign in" not in screen:
                 return
-            if "Close app" in screen:
+            if self.recap_up(screen):
+                if not self.recap_answer(screen):
+                    return   # signed in, the notice left up for the walk
+            elif "Close app" in screen:
                 self.tap("Close app")
             elif "Nexus server" in screen or "Sign in" in screen:
                 break
@@ -325,8 +367,9 @@ class Phone:
             screen = self.labels()
             if "OK" in screen and any("records" in line for line in screen):
                 self.tap("OK")
-            elif "Accept" in screen and any("records" in line for line in screen):
-                self.tap("Accept")
+            elif self.recap_up(screen):
+                if not self.recap_answer(screen):
+                    return   # signed in, the notice left up for the walk
             elif "Allow" in screen:
                 self.tap("Allow")
             elif "Home" in screen:
@@ -334,13 +377,20 @@ class Phone:
             time.sleep(.6)
         raise PhoneError("sign-in did not reach Home: " + " | ".join(self.labels()[:15]))
 
-    def clear_notices(self):
-        """Taps away the server's notices of what it records, if one is up."""
+    def clear_notices(self, recap=None):
+        """Taps away the server's notices of what it records, if one is up: the sign-in notice's
+        OK; the recap notice as `recap` says (sets it from here on, as sign_in does)."""
+        if recap is not None:
+            self.recap = recap
         for _ in range(3):
             screen = self.labels()
             if not any("records" in line for line in screen):
                 return
-            for button in ("OK", "Accept"):
+            if self.recap_up(screen):
+                if not self.recap_answer(screen):
+                    return
+                continue
+            for button in ("OK",):
                 if button in screen:
                     self.tap(button)
                     time.sleep(.8)
@@ -399,6 +449,8 @@ class Phone:
                 time.sleep(.8)
             elif "Settings" in screen and "Appearance" in screen and "Back" in screen:
                 self.back()          # a pushed page of its own: Settings
+            elif self.recap_answer(screen):
+                pass
             else:
                 return screen
         return self.labels()
