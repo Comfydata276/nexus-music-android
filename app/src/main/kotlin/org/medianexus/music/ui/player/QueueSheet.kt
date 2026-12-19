@@ -80,6 +80,7 @@ import org.medianexus.music.ui.link.linkSnapshot
 import org.medianexus.music.ui.link.LastPlayedRow
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.link.another
+import org.medianexus.music.ui.link.offersLeftMusic
 import org.medianexus.music.ui.link.oneHost
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.parts.Cover
@@ -293,7 +294,7 @@ internal fun QueueList() {
         if (steering && !oneHost) item(key = "steering") {
             SteeringLine(snapshot) { ui.waitingForServer(); connectOpen = true }
         }
-        (sharedElsewhere ?: elsewhere)?.takeUnless { steering }?.let { there ->
+        (sharedElsewhere ?: elsewhere)?.takeIf { offersLeftMusic(oneHost, host, steering) }?.let { there ->
             item(key = "elsewhere", contentType = "elsewhere") {
                 val take = { if (sharedElsewhere != null) ui.account?.sharingQueue?.continueHere(there) else ui.account?.queueStep?.continueHere() }
                 // One-host mode: one quiet row, today's offer reworded (design D2 3.1).

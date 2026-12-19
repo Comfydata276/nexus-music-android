@@ -222,6 +222,18 @@ fun HostSettingsLine(words: String, modifier: Modifier = Modifier) {
 }
 
 /**
+ * Whether the queue sheet offers the music another device left: the [LastPlayedRow] in
+ * one-host mode, test7's "Continue here" card otherwise.
+ *
+ * One-host mode: only with nobody the host, as Windows' queue panel (Q-ROW). While this phone
+ * is the host it is playing, and "Play here" would throw that away for the other device's
+ * older place; while another device is the host, its queue is on show. With no host known
+ * ([host] null, the link not up) nobody is the host, as on Windows. test7: not while steering.
+ */
+internal fun offersLeftMusic(oneHost: Boolean, host: HostUi?, steering: Boolean): Boolean =
+    if (oneHost) host == null || host.shown == HostUi.Shown.NOBODY else !steering
+
+/**
  * The queue's one quiet row with nobody the host: what another device played last, and
  * "Play here" (today's Continue here, reworded).
  */
