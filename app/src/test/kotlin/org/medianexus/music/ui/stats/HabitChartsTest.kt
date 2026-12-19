@@ -1,0 +1,243 @@
+package org.medianexus.music.ui.stats
+
+import android.app.Application
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.themeNamed
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, qualifiers = "w640dp-h640dp-mdpi")
+class HabitChartsTest {
+    @get:Rule val composeAwake = ComposeAwake()
+
+    @After
+    fun drain() {
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
+    private fun composeRoot(view: View): ViewRootForTest? = when {
+        view is ViewRootForTest -> view
+        view is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { composeRoot(view.getChildAt(it)) }
+        else -> null
+    }
+
+    private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
+
+    private fun textOf(node: SemanticsNode): String =
+        node.config.getOrNull(SemanticsProperties.Text).orEmpty().joinToString("") { it.text }
+
+    @Test
+    fun headersAndButtonsSitAbovePlotWithSeparateStops() {
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            activity.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                    NexusTheme(themeNamed("")) {
+                        Box(Modifier.width(360.dp)) {
+                            HabitChartCard(HabitFixtures.thirtyOneDayMonthChart, onMonth = {})
+                        }
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val all = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
+            val title = all.firstOrNull { textOf(it) == "Song starts by day" }
+            val range = all.firstOrNull { textOf(it) == "1–31 Aug 2027" }
+            val scale = all.firstOrNull { textOf(it) == "Full height · 1,200 starts" }
+            val prev = all.firstOrNull { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Previous month" }
+            val next = all.firstOrNull { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }
+            val plot = all.firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }
+            val tick1 = all.firstOrNull { textOf(it) == "1" }
+
+            assertNotNull(title)
+            assertNotNull(range)
+            assertNotNull(scale)
+            assertNotNull(prev)
+            assertNotNull(next)
+            assertNotNull(plot)
+            assertNotNull(tick1)
+
+            // Title, range, scale and buttons sit strictly above the plot (never over bars); ticks sit below.
+            assertTrue(title!!.boundsInRoot.bottom <= range!!.boundsInRoot.top)
+            assertTrue(range.boundsInRoot.bottom <= scale!!.boundsInRoot.top)
+            assertTrue(scale.boundsInRoot.bottom <= prev!!.boundsInRoot.top)
+            assertTrue(prev.boundsInRoot.bottom <= plot!!.boundsInRoot.top)
+            assertTrue(next!!.boundsInRoot.bottom <= plot.boundsInRoot.top)
+            assertTrue(plot.boundsInRoot.bottom <= tick1!!.boundsInRoot.top)
+            // 360 dp minus 16 dp each side = 328 dp plot width.
+            assertEquals(328f, plot.boundsInRoot.width, 1f)
+        }
+    }
+
+    @Test
+    fun quietMonthAndWarningNotesRenderVerbatim() {
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            var shown by mutableStateOf(
+                HabitsView(habits = listOf(HabitFixtures.quietMonthChart), habitsNote = HabitFixtures.BOTH_NOTES),
+            )
+            activity.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                    NexusTheme(themeNamed("")) {
+                        Box(Modifier.width(360.dp).semantics { testTag = "host" }) {
+                            HabitChartsSection(shown, onMonth = {})
+                        }
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val root1 = checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode
+            val texts1 = nodes(root1).map(::textOf).filter(String::isNotEmpty)
+            assertTrue("quiet month scale shown verbatim", "No starts this month." in texts1)
+            assertTrue("combined warning shown after last chart", HabitFixtures.BOTH_NOTES in texts1)
+
+            // Empty habits with warning still shows the warning note.
+            shown = HabitFixtures.emptyWithWarningView
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val root2 = checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode
+            val texts2 = nodes(root2).map(::textOf).filter(String::isNotEmpty)
+            assertTrue(HabitFixtures.UNREADABLE_NOTE in texts2)
+
+            // Legacy overview empty view adds zero height.
+            shown = HabitFixtures.legacyOverviewEmptyView
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val root3 = checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode
+            val host = nodes(root3).first { it.config.getOrNull(SemanticsProperties.TestTag) == "host" }
+            assertEquals(0f, host.boundsInRoot.height, 0.5f)
+        }
+    }
+
+    @Test
+    fun monthButtonsPassExactTokenAndKeepPositionWhenOneDisappears() {
+        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            var chart by mutableStateOf(HabitFixtures.thirtyOneDayMonthChart)
+            val tapped = mutableListOf<String>()
+            activity.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                    NexusTheme(themeNamed("")) {
+                        Box(Modifier.width(360.dp)) {
+                            HabitChartCard(chart, onMonth = { tapped += it })
+                        }
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val before = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
+            val prevBtn = before.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Previous month" }
+            val nextBtnBefore = before.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }
+            assertTrue(prevBtn.boundsInRoot.width >= 48f && prevBtn.boundsInRoot.height >= 48f)
+            assertTrue(nextBtnBefore.boundsInRoot.width >= 48f && nextBtnBefore.boundsInRoot.height >= 48f)
+            assertTrue(nextBtnBefore.boundsInRoot.left - prevBtn.boundsInRoot.right >= 8f)
+
+            prevBtn.config[SemanticsActions.OnClick].action!!.invoke()
+            nextBtnBefore.config[SemanticsActions.OnClick].action!!.invoke()
+            assertEquals(listOf("2027-07", "2027-09"), tapped)
+
+            // Transition to a first month where Previous disappears: Next must stay at the exact same x position.
+            chart = HabitFixtures.oneDayFirstMonthChart
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val after = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
+            val nextBtnAfter = after.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }
+            assertEquals(nextBtnBefore.boundsInRoot.left, nextBtnAfter.boundsInRoot.left, 1f)
+            assertEquals(nextBtnBefore.boundsInRoot.right, nextBtnAfter.boundsInRoot.right, 1f)
+            nextBtnAfter.config[SemanticsActions.OnClick].action!!.invoke()
+            assertEquals(listOf("2027-07", "2027-09", "2026-09"), tapped)
+        }
+    }
+
+    @Test
+    fun largeTextWrapsWithoutClippingAndRespectsBottomSurface() {
+        for (fontScale in listOf(1.3f, 2.0f)) {
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                val activity = controller.setup().get()
+                val view = HabitsView(
+                    habits = listOf(HabitFixtures.thirtyOneDayMonthChart, HabitFixtures.weekdayChart()),
+                    habitsNote = HabitFixtures.BOTH_NOTES,
+                )
+                activity.setContent {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
+                        NexusTheme(themeNamed("")) {
+                            // Simulates Shell's bounded viewport sitting above a 64 dp mini player.
+                            Column(Modifier.size(360.dp, 640.dp)) {
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .semantics { testTag = "viewport" },
+                                ) {
+                                    HabitChartsSection(view, onMonth = {})
+                                }
+                                Box(Modifier.fillMaxWidth().height(64.dp).semantics { testTag = "mini-player" })
+                            }
+                        }
+                    }
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+                val all = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
+                val viewport = all.first { it.config.getOrNull(SemanticsProperties.TestTag) == "viewport" }
+                val miniPlayer = all.first { it.config.getOrNull(SemanticsProperties.TestTag) == "mini-player" }
+                assertTrue("viewport stays above mini player at ${fontScale}x", viewport.boundsInRoot.bottom <= miniPlayer.boundsInRoot.top)
+
+                val buttons = all.filter { it.config.getOrNull(SemanticsActions.OnClick) != null }
+                assertEquals(2, buttons.size)
+                for (btn in buttons) {
+                    assertTrue("width >= 48 at ${fontScale}x", btn.boundsInRoot.width >= 48f)
+                    assertTrue("height >= 48 at ${fontScale}x", btn.boundsInRoot.height >= 48f)
+                    assertTrue("button inside 360 dp at ${fontScale}x", btn.boundsInRoot.right <= 360f)
+                }
+                val prevBtn = buttons.first { textOf(it) == "Previous month" }
+                val nextBtn = buttons.first { textOf(it) == "Next month" }
+                val separatedHorizontally = nextBtn.boundsInRoot.left >= prevBtn.boundsInRoot.right + 7.5f
+                val separatedVertically = nextBtn.boundsInRoot.top >= prevBtn.boundsInRoot.bottom + 7.5f
+                assertTrue("buttons separated at ${fontScale}x", separatedHorizontally || separatedVertically)
+
+                // Every visible text node fits inside the 360 dp viewport width.
+                for (node in all.filter { textOf(it).isNotEmpty() }) {
+                    assertTrue("text '${textOf(node)}' stays within 360 dp at ${fontScale}x", node.boundsInRoot.right <= 360.5f)
+                }
+            }
+        }
+    }
+}

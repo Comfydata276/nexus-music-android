@@ -1,0 +1,138 @@
+package org.medianexus.music.ui.stats
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
+import org.medianexus.music.ui.theme.Theme
+
+/** Standalone listening-habit charts and trailing warning note; respects the parent viewport. */
+@Composable
+internal fun HabitChartsSection(view: HabitsView, onMonth: (String) -> Unit, modifier: Modifier = Modifier) {
+    if (view.habits.isEmpty() && view.habitsNote.isBlank()) return
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        view.habits.forEach { chart -> HabitChartCard(chart, onMonth) }
+        if (view.habitsNote.isNotBlank()) HabitsNote(view.habitsNote)
+    }
+}
+
+@Composable
+internal fun HabitChartCard(chart: HabitChart, onMonth: (String) -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (chart.title.isNotBlank()) BasicText(chart.title, style = Theme.type.heading.copy(color = Theme.colors.text))
+        if (chart.range.isNotBlank()) BasicText(chart.range, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
+        if (chart.scale.isNotBlank()) BasicText(chart.scale, style = Theme.type.caption.copy(color = Theme.colors.muted))
+        if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
+        if (chart.bars.isNotEmpty()) {
+            HabitPlot(chart.bars)
+            HabitTicks(chart.bars)
+        }
+    }
+}
+
+@Composable
+internal fun HabitsNote(note: String, modifier: Modifier = Modifier) {
+    BasicText(note, modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp), style = Theme.type.body.copy(color = Theme.colors.muted))
+}
+
+@Composable
+private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (String) -> Unit) {
+    Layout(
+        content = {
+            if (previous != null) MonthLinkButton(previous, onMonth)
+            if (next != null) MonthLinkButton(next, onMonth)
+        },
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+    ) { measurables, constraints ->
+        val minPx = HABIT_BUTTON_MIN_DP.dp.roundToPx()
+        val gapPx = HABIT_BUTTON_GAP_DP.dp.roundToPx()
+        val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else Constraints.Infinity
+        val placeables = measurables.map { it.measure(Constraints(minWidth = minPx.coerceAtMost(maxW), maxWidth = maxW, minHeight = minPx)) }
+        val prevP = if (previous != null) placeables[0] else null
+        val nextP = if (next != null) placeables[if (previous != null) 1 else 0] else null
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else placeables.sumOf { it.width } + if (placeables.size == 2) gapPx else 0
+        val placed = layoutMonthButtons(width.toFloat(), prevP?.width?.toFloat(), prevP?.height?.toFloat(), nextP?.width?.toFloat(), nextP?.height?.toFloat(), gapPx.toFloat(), minPx.toFloat())
+        layout(width, placed.totalHeight.roundToInt()) {
+            placed.previous?.let { r -> prevP?.placeRelative(r.left.roundToInt(), (r.top + (r.height - prevP.height) / 2f).roundToInt()) }
+            placed.next?.let { r -> nextP?.placeRelative(r.left.roundToInt(), (r.top + (r.height - nextP.height) / 2f).roundToInt()) }
+        }
+    }
+}
+
+@Composable
+private fun MonthLinkButton(link: MonthLink, onMonth: (String) -> Unit) {
+    val shape = RoundedCornerShape(Theme.dimens.radius)
+    Box(
+        Modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
+            .clip(shape).background(Theme.colors.raised).border(1.dp, Theme.colors.line, shape)
+            .clickable(role = Role.Button, onClick = { onMonth(link.token) }).padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(link.label, style = Theme.type.button.copy(color = Theme.colors.text))
+    }
+}
+
+@Composable
+private fun HabitPlot(bars: List<HabitBar>) {
+    val colors = Theme.colors
+    val totalHeight = (HABIT_PLOT_HEIGHT_DP + HABIT_TODAY_GAP_DP + HABIT_TODAY_HEIGHT_DP).dp
+    Canvas(Modifier.fillMaxWidth().padding(top = 4.dp).height(totalHeight).semantics { testTag = "habit-plot" }) {
+        val plotPx = HABIT_PLOT_HEIGHT_DP.dp.toPx()
+        val slots = layoutSlots(size.width, bars.size, HABIT_BAR_MAX_WIDTH_DP.dp.toPx(), minBarWidth = 1f)
+        val geometry = layoutBars(bars, slots, plotPx, HABIT_TODAY_GAP_DP.dp.toPx(), HABIT_TODAY_HEIGHT_DP.dp.toPx())
+        drawLine(colors.line, Offset(0f, plotPx), Offset(size.width, plotPx), strokeWidth = 1.dp.toPx())
+        for (bar in geometry) {
+            if (bar.hasBar) drawRect(colors.accent, Offset(bar.slot.barLeft, bar.barTop), Size(bar.slot.barWidth, bar.barHeight))
+            if (bar.todayMarkerTop != null && bar.todayMarkerBottom != null) {
+                drawRect(colors.accentBright, Offset(bar.slot.barLeft, bar.todayMarkerTop), Size(bar.slot.barWidth, bar.todayMarkerBottom - bar.todayMarkerTop))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitTicks(bars: List<HabitBar>) {
+    val nonBlank = bars.mapIndexedNotNull { index, bar -> bar.tick.takeIf { it.isNotBlank() }?.let { index to it } }
+    if (nonBlank.isEmpty()) return
+    Layout(
+        content = { nonBlank.forEach { (_, label) -> BasicText(label, style = Theme.type.caption.copy(color = Theme.colors.muted)) } },
+        modifier = Modifier.fillMaxWidth(),
+    ) { measurables, constraints ->
+        val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else Constraints.Infinity
+        val placeables = measurables.map { it.measure(Constraints(minWidth = 0, maxWidth = maxW)) }
+        val gapPx = HABIT_TICK_GAP_DP.dp.roundToPx()
+        val widthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else placeables.sumOf { it.width } + gapPx * (placeables.size - 1).coerceAtLeast(0)
+        val slots = layoutSlots(widthPx.toFloat(), bars.size, HABIT_BAR_MAX_WIDTH_DP.dp.toPx(), minBarWidth = 1f)
+        val tickLayout = layoutTicks(nonBlank.mapIndexed { i, (slot, label) -> TickInput(slot, label, placeables[i].width.toFloat()) }, slots, widthPx.toFloat(), gapPx.toFloat())
+        if (tickLayout.rowCount == 0) return@Layout layout(widthPx, 0) {}
+        val rowHeights = IntArray(tickLayout.rowCount)
+        tickLayout.ticks.forEachIndexed { i, tick -> rowHeights[tick.row] = maxOf(rowHeights[tick.row], placeables[i].height) }
+        val rowY = IntArray(tickLayout.rowCount)
+        for (r in 1 until tickLayout.rowCount) rowY[r] = rowY[r - 1] + rowHeights[r - 1] + gapPx
+        layout(widthPx, rowY.last() + rowHeights.last()) {
+            tickLayout.ticks.forEachIndexed { i, tick -> placeables[i].placeRelative(tick.left.roundToInt(), rowY[tick.row]) }
+        }
+    }
+}
