@@ -72,22 +72,36 @@ internal class RecapOffer {
 internal fun recapOffered(status: RecapStatus?): Boolean =
     status != null && status.readable && !status.confirmed && status.row != "accepted" && status.notice != null
 
+/** Whether Android Auto's car state allows the recap notice to open by itself: false while
+ *  connected to the car, true when not connected or unknown (unknown behaves as today). */
+internal fun recapCarAllows(carConnected: Boolean?): Boolean = carConnected != true
+
 @Composable
 internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boolean) {
     val nexus = graph.nexus ?: return
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
     val records by nexus.recordsNow.collectAsStateWithLifecycle()
     val held by nexus.held.collectAsStateWithLifecycle()
+    val car by graph.car.state.collectAsStateWithLifecycle()
+    val carConnected = remember(car) { graph.car.recordedConnection() }
     val told = remember(nexus) { NexusRecapTold(nexus) }
     // After the sign-in form, its bar and the sign-in notice, as the held-history question waits.
     val signedIn = shown?.screen == "signed_in" && shown.notice == null && !formUp
-    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told)
+    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told, carConnected)
 }
 
 /** [first]: nothing of the sign-in's is in front, and the device records. [heldQuiet]: the
  *  held-history question is not asking; it goes first, and opens only over a plain window. */
 @Composable
-internal fun RecapNoticeByItself(status: RecapStatus?, offer: RecapOffer, first: Boolean, heldQuiet: Boolean, place: HeldPlace, told: RecapNoticeTold) {
+internal fun RecapNoticeByItself(
+    status: RecapStatus?,
+    offer: RecapOffer,
+    first: Boolean,
+    heldQuiet: Boolean,
+    place: HeldPlace,
+    told: RecapNoticeTold,
+    carConnected: Boolean? = null,
+) {
     LaunchedEffect(status, offer) { offer.says(status) }
     // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made
     // anew starts with nothing up, so its first frames, before `shown` arrives, hide nothing.)
@@ -99,8 +113,8 @@ internal fun RecapNoticeByItself(status: RecapStatus?, offer: RecapOffer, first:
     }
     if (status == null || !first) return
     val text = recapNoticeText(status)
-    if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed)
-    if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up) return
+    if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed, survivesRecreation = true)
+    if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up || !recapCarAllows(carConnected)) return
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(status.scope, offer, view, lifecycle) {

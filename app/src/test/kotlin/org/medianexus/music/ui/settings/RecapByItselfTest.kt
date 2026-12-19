@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -75,7 +76,13 @@ class RecapByItselfTest {
     private val status = mutableStateOf<RecapStatus?>(null)
     private val first = mutableStateOf(true)
     private val heldQuiet = mutableStateOf(true)
-    private val made = mutableListOf<ActivityController<ComponentActivity>>()
+    private val carConnected = mutableStateOf<Boolean?>(null)
+    private val made = mutableListOf<ActivityController<out ComponentActivity>>()
+
+    private class RecreatingActivity : ComponentActivity() {
+        var recreating = false
+        override fun isChangingConfigurations(): Boolean = recreating
+    }
 
     @Before
     fun pauseChoreographer() = ShadowChoreographer.setPaused(true)
@@ -136,7 +143,7 @@ class RecapByItselfTest {
             NexusTheme(THEMES[0]) {
                 // (With Settings' row beside it, as About shows it, Read wired as the app wires it.)
                 if (read) RecordingSetting(status.value, told, seen = offer::seen)
-                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told)
+                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told, carConnected.value)
             }
         }
         frames()
@@ -286,5 +293,126 @@ class RecapByItselfTest {
         focus(decor, true)
         frames(5_000)
         assertNull("not again by itself this run", dialog())
+    }
+
+    /** RECAP-A1c (pure decision): connected blocks auto-open; not connected and unknown both allow. */
+    @Test
+    fun carStateDecisionBlocksConnectedAndAllowsNotConnectedOrUnknown() {
+        assertFalse("connected to Android Auto must block opening by itself", recapCarAllows(true))
+        assertTrue("not connected to Android Auto allows opening by itself", recapCarAllows(false))
+        assertTrue("unknown car state behaves as today (allows opening by itself)", recapCarAllows(null))
+    }
+
+    /** RECAP-A1c: while a car is connected the notice does not open by itself and the once is not
+     *  spent; when the car disconnects it opens through the same plain-window wait. Read in Settings
+     *  still opens it while the car is connected. */
+    @Test
+    fun carConnectedBlocksAutoOpenWithoutSpendingOnceThenOpensWhenCarLeaves() {
+        carConnected.value = true
+        val controller = app(read = true)
+        val decor = controller.get().window.decorView
+        status.value = offered()
+        frames(5_000)
+        assertNull("not while the car is connected", dialog())
+
+        // Car disconnects while another window holds focus: must still wait for a plain window.
+        focus(decor, false)
+        carConnected.value = false
+        frames(3_000)
+        assertNull("after car leaves, still waits for a plain window", dialog())
+        focus(decor, true)
+        frames(2_000)
+        assertNotNull("opens once after car leaves and plain-window wait passes", dialog())
+        focus(up(), true)
+        press("Later")
+        frames(5_000)
+        assertNull("Later shuts it for the run", dialog())
+
+        // Read in Settings still opens the notice even while the car is connected.
+        carConnected.value = true
+        frames()
+        nodes(decor).first { it.config.getOrNull(SemanticsActions.OnClick) != null && "Read" in words(it) }
+            .config[SemanticsActions.OnClick].action!!.invoke()
+        frames()
+        assertNotNull("Read in Settings still opens the notice while car is connected", dialog())
+    }
+
+    /** RECAP-A1c: unknown car state (Android Auto absent or unreadable) behaves as today. */
+    @Test
+    fun carUnknownBehavesAsToday() {
+        carConnected.value = null
+        app()
+        status.value = offered()
+        frames(2_000)
+        assertNotNull("unknown car state opens once as today", dialog())
+    }
+
+    /** RECAP-A1c (R-A1 should-know 4): activity recreation (font scale, locale) while an Accept is
+     *  in flight must not tell core Later or Hidden (which would drop an unwritten Accept); the
+     *  recreated screen keeps the dialog open waiting on the same Accept and finishes on Done. */
+    @Test
+    fun recreationWhileAcceptIsOutDoesNotDropAccept() {
+        val before = Robolectric.buildActivity(RecreatingActivity::class.java).setup()
+        made += before
+        before.get().setContent {
+            NexusTheme(THEMES[0]) {
+                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told, carConnected.value)
+            }
+        }
+        frames()
+        focus(before.get().window.decorView, true)
+        status.value = offered()
+        frames(2_000)
+        assertNotNull("opened by itself", dialog())
+        focus(up(), true)
+
+        press("Accept")
+        status.value = offered().copy(accepting = true, words = "Accepting…")
+        frames()
+        told.said.clear()
+
+        // Activity recreates for a configuration change while Accept is still waiting on the server.
+        before.get().recreating = true
+        before.pause().stop().destroy()
+        frames()
+        assertEquals("recreation must not send later or hidden to core", emptyList<String>(), told.said)
+
+        // Recreated activity mounts with the same dialog still waiting on the server's answer.
+        app()
+        frames()
+        assertNotNull("dialog stays open after recreation", dialog())
+        assertTrue("still showing core's accepting words", "Accepting…" in texts())
+        focus(up(), true)
+
+        // Server answers accepted: dialog turns to Done without pressing Accept a second time.
+        status.value = accepted()
+        frames()
+        assertTrue("finishes on Done with accepted text", "Accepted, in core's words." in texts() && "Done" in texts())
+        press("Done")
+        assertNull(dialog())
+    }
+
+    /** RECAP-A1c guard: only isChangingConfigurations skips hidden/later; real backgrounding and
+     *  sign-in/recording hiding still tell core hidden/later as before. */
+    @Test
+    fun realBackgroundAndHideStillTellCoreHiddenAndLater() {
+        val controller = cameUp()
+        press("Accept")
+        status.value = offered().copy(accepting = true, words = "Accepting…")
+        frames()
+        told.said.clear()
+
+        // Going to the background (not a configuration change) must still tell core hidden.
+        controller.pause()
+        frames()
+        assertEquals(listOf("hidden"), told.said)
+        controller.resume()
+        frames()
+        told.said.clear()
+
+        // Hidden by sign-in's own screens (`first = false`) must still tell core later and hidden.
+        first.value = false
+        frames()
+        assertEquals(listOf("later", "hidden"), told.said)
     }
 }

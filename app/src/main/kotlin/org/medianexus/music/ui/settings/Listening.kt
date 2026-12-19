@@ -184,6 +184,12 @@ internal class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexu
  * - Later stays pressable while an Accept is out or held; Accept takes no second press then;
  * - the line beside the buttons is `recap_status.words`, core's, exactly.
  */
+private tailrec fun android.content.Context.findActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 internal fun RecapNotice(
     status: org.medianexus.music.nexus.RecapStatus?,
@@ -191,9 +197,15 @@ internal fun RecapNotice(
     text: String,
     told: RecapNoticeTold,
     close: () -> Unit,
+    /** True when the host (such as [RecapNoticeByItself]) keeps the dialog open across an
+     *  activity configuration change: recreation must not tell core hidden or later and drop an
+     *  Accept waiting on the server. */
+    survivesRecreation: Boolean = false,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val recreating: () -> Boolean = { survivesRecreation && context.findActivity()?.isChangingConfigurations == true }
     val edges = remember(told) { RecapNoticeEdges(told) }
-    DisposableEffect(edges) { onDispose { edges.closed() } }
+    DisposableEffect(edges) { onDispose { if (!recreating()) edges.closed() } }
     val dismiss = { edges.closed(); close() }
     // The activity's lifecycle (taken outside the dialog: a dialog's own lifecycle does not follow
     // the activity's pause), told from its own callback the moment it moves: an activity in the
@@ -201,7 +213,8 @@ internal fun RecapNotice(
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(edges, owner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { source, _ ->
-            edges.resumed(source.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+            val now = source.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            if (now || !recreating()) edges.resumed(now)
         }
         // (Added, it is told the state as it is now.)
         owner.lifecycle.addObserver(observer)
@@ -225,7 +238,9 @@ internal fun RecapNotice(
         // from the window's own listener, for the same reason.
         val view = androidx.compose.ui.platform.LocalView.current
         DisposableEffect(edges, view) {
-            val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { has -> edges.focused(has) }
+            val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { has ->
+                if (has || !recreating()) edges.focused(has)
+            }
             view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
             edges.focused(view.hasWindowFocus())
             onDispose { view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener) }
