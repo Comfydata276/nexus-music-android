@@ -14,16 +14,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import org.medianexus.music.ui.theme.Theme
@@ -46,8 +51,10 @@ internal fun HabitChartCard(chart: HabitChart, onMonth: (String) -> Unit, modifi
         if (chart.scale.isNotBlank()) BasicText(chart.scale, style = Theme.type.caption.copy(color = Theme.colors.muted))
         if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
         if (chart.bars.isNotEmpty()) {
-            HabitPlot(chart.bars)
-            HabitTicks(chart.bars)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                HabitPlot(chart.bars)
+                HabitTicks(chart.bars)
+            }
         }
     }
 }
@@ -57,28 +64,46 @@ internal fun HabitsNote(note: String, modifier: Modifier = Modifier) {
     BasicText(note, modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp), style = Theme.type.body.copy(color = Theme.colors.muted))
 }
 
+private class LabelMemo(var text: String)
+
 @Composable
 private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (String) -> Unit) {
+    val prevMemo = remember { LabelMemo("Previous month") }.apply { if (previous != null) text = previous.label }
+    val nextMemo = remember { LabelMemo("Next month") }.apply { if (next != null) text = next.label }
     Layout(
         content = {
-            if (previous != null) MonthLinkButton(previous, onMonth)
-            if (next != null) MonthLinkButton(next, onMonth)
+            if (previous != null) MonthLinkButton(previous, onMonth) else MonthLinkMeasureSlot(prevMemo.text)
+            if (next != null) MonthLinkButton(next, onMonth) else MonthLinkMeasureSlot(nextMemo.text)
         },
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
     ) { measurables, constraints ->
         val minPx = HABIT_BUTTON_MIN_DP.dp.roundToPx()
         val gapPx = HABIT_BUTTON_GAP_DP.dp.roundToPx()
         val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else Constraints.Infinity
-        val placeables = measurables.map { it.measure(Constraints(minWidth = minPx.coerceAtMost(maxW), maxWidth = maxW, minHeight = minPx)) }
-        val prevP = if (previous != null) placeables[0] else null
-        val nextP = if (next != null) placeables[if (previous != null) 1 else 0] else null
-        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else placeables.sumOf { it.width } + if (placeables.size == 2) gapPx else 0
-        val placed = layoutMonthButtons(width.toFloat(), prevP?.width?.toFloat(), prevP?.height?.toFloat(), nextP?.width?.toFloat(), nextP?.height?.toFloat(), gapPx.toFloat(), minPx.toFloat())
+        val childConstraints = Constraints(minWidth = minPx.coerceAtMost(maxW), maxWidth = maxW, minHeight = minPx)
+        val prevP = measurables[0].measure(childConstraints)
+        val nextP = measurables[1].measure(childConstraints)
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else prevP.width + gapPx + nextP.width
+        val placed = layoutMonthButtons(
+            width.toFloat(), prevP.width.toFloat(), prevP.height.toFloat(),
+            nextP.width.toFloat(), nextP.height.toFloat(), gapPx.toFloat(), minPx.toFloat(),
+            showPrevious = previous != null, showNext = next != null,
+        )
         layout(width, placed.totalHeight.roundToInt()) {
-            placed.previous?.let { r -> prevP?.placeRelative(r.left.roundToInt(), (r.top + (r.height - prevP.height) / 2f).roundToInt()) }
-            placed.next?.let { r -> nextP?.placeRelative(r.left.roundToInt(), (r.top + (r.height - nextP.height) / 2f).roundToInt()) }
+            placed.previous?.let { r -> prevP.placeRelative(r.left.roundToInt(), (r.top + (r.height - prevP.height) / 2f).roundToInt()) }
+            placed.next?.let { r -> nextP.placeRelative(r.left.roundToInt(), (r.top + (r.height - nextP.height) / 2f).roundToInt()) }
         }
     }
+}
+
+@Composable
+private fun MonthLinkMeasureSlot(label: String) {
+    Box(
+        Modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .clearAndSetSemantics {},
+        contentAlignment = Alignment.Center,
+    ) { BasicText(label, style = Theme.type.button) }
 }
 
 @Composable
@@ -128,11 +153,11 @@ private fun HabitTicks(bars: List<HabitBar>) {
         val tickLayout = layoutTicks(nonBlank.mapIndexed { i, (slot, label) -> TickInput(slot, label, placeables[i].width.toFloat()) }, slots, widthPx.toFloat(), gapPx.toFloat())
         if (tickLayout.rowCount == 0) return@Layout layout(widthPx, 0) {}
         val rowHeights = IntArray(tickLayout.rowCount)
-        tickLayout.ticks.forEachIndexed { i, tick -> rowHeights[tick.row] = maxOf(rowHeights[tick.row], placeables[i].height) }
+        tickLayout.ticks.forEach { tick -> rowHeights[tick.row] = maxOf(rowHeights[tick.row], placeables[tick.inputIndex].height) }
         val rowY = IntArray(tickLayout.rowCount)
         for (r in 1 until tickLayout.rowCount) rowY[r] = rowY[r - 1] + rowHeights[r - 1] + gapPx
         layout(widthPx, rowY.last() + rowHeights.last()) {
-            tickLayout.ticks.forEachIndexed { i, tick -> placeables[i].placeRelative(tick.left.roundToInt(), rowY[tick.row]) }
+            tickLayout.ticks.forEach { tick -> placeables[tick.inputIndex].place(tick.left.roundToInt(), rowY[tick.row]) }
         }
     }
 }

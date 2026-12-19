@@ -18,7 +18,7 @@ internal const val HABIT_BUTTON_GAP_DP = 8f
 @Immutable @Serializable internal data class HabitBar(val tick: String, val text: String, val height: Int, val today: Boolean)
 @Immutable @Serializable internal data class HabitChart(
     val title: String, val range: String, val scale: String,
-    val previous: MonthLink? = null, val next: MonthLink? = null, val bars: List<HabitBar> = emptyList(),
+    val previous: MonthLink? = null, val next: MonthLink? = null, val bars: List<HabitBar>,
 )
 @Immutable @Serializable internal data class HabitsView(
     val habits: List<HabitChart> = emptyList(),
@@ -37,7 +37,7 @@ internal data class HabitBarGeometry(
     val barHeight: Float get() = barBottom - barTop
 }
 internal data class TickInput(val slotIndex: Int, val label: String, val width: Float)
-internal data class PlacedTick(val slotIndex: Int, val label: String, val left: Float, val right: Float, val row: Int, val inputIndex: Int = -1)
+internal data class PlacedTick(val slotIndex: Int, val label: String, val left: Float, val right: Float, val row: Int, val inputIndex: Int)
 internal data class TickLayout(val ticks: List<PlacedTick>, val rowCount: Int)
 internal data class ButtonRect(val left: Float, val top: Float, val width: Float, val height: Float) {
     val right: Float get() = left + width
@@ -88,7 +88,7 @@ internal fun layoutTicks(inputs: List<TickInput>, slots: List<HabitSlot>, plotWi
     if (inputs.isEmpty() || slots.isEmpty() || plotWidth <= 0f) return TickLayout(emptyList(), 0)
     val placed = ArrayList<PlacedTick>(inputs.size)
     val rowRight = ArrayList<Float>()
-    for (input in inputs) {
+    for ((inputIndex, input) in inputs.withIndex()) {
         if (input.label.isBlank() || input.slotIndex !in slots.indices) continue
         val width = input.width.coerceAtLeast(0f)
         val left = (slots[input.slotIndex].center - width / 2f).coerceIn(0f, (plotWidth - width).coerceAtLeast(0f))
@@ -96,19 +96,20 @@ internal fun layoutTicks(inputs: List<TickInput>, slots: List<HabitSlot>, plotWi
         val row = rowRight.indexOfFirst { left >= it + minGap }.let { found ->
             if (found < 0) rowRight.size.also { rowRight.add(right) } else found.also { rowRight[found] = maxOf(rowRight[found], right) }
         }
-        placed.add(PlacedTick(input.slotIndex, input.label, left, right, row))
+        placed.add(PlacedTick(input.slotIndex, input.label, left, right, row, inputIndex))
     }
     return TickLayout(placed, rowRight.size)
 }
 
-/** Places month buttons (>= 48x48 dp, >= 8 dp gap), stacking when either would clip and anchoring ends stably. */
+/** Places month buttons (>= 48x48 dp, >= 8 dp gap); measures both slots so a lone button keeps its row and x. */
 internal fun layoutMonthButtons(
     availableWidth: Float, previousWidth: Float?, previousHeight: Float?,
     nextWidth: Float?, nextHeight: Float?, gap: Float = HABIT_BUTTON_GAP_DP, minSize: Float = HABIT_BUTTON_MIN_DP,
     showPrevious: Boolean = previousWidth != null, showNext: Boolean = nextWidth != null,
 ): MonthButtonLayout {
-    val prev = if (showPrevious && previousWidth != null && previousHeight != null) maxOf(previousWidth, minSize) to maxOf(previousHeight, minSize) else null
-    val next = if (showNext && nextWidth != null && nextHeight != null) maxOf(nextWidth, minSize) to maxOf(nextHeight, minSize) else null
+    if (!showPrevious && !showNext) return MonthButtonLayout(null, null, stacked = false, totalHeight = 0f)
+    val prev = if (previousWidth != null && previousHeight != null) maxOf(previousWidth, minSize) to maxOf(previousHeight, minSize) else null
+    val next = if (nextWidth != null && nextHeight != null) maxOf(nextWidth, minSize) to maxOf(nextHeight, minSize) else null
     val cap = availableWidth.coerceAtLeast(0f)
     return when {
         prev != null && next != null -> {
@@ -117,14 +118,16 @@ internal fun layoutMonthButtons(
             if (prev.first + gap + next.first > cap) {
                 val p = ButtonRect(0f, 0f, prevW, prev.second)
                 val n = ButtonRect((cap - nextW).coerceAtLeast(0f), prev.second + gap, nextW, next.second)
-                MonthButtonLayout(p, n, stacked = true, totalHeight = n.bottom)
+                MonthButtonLayout(if (showPrevious) p else null, if (showNext) n else null, stacked = true, totalHeight = n.bottom)
             } else {
                 val h = maxOf(prev.second, next.second)
-                MonthButtonLayout(ButtonRect(0f, 0f, prevW, h), ButtonRect((cap - nextW).coerceAtLeast(0f), 0f, nextW, h), stacked = false, totalHeight = h)
+                val p = ButtonRect(0f, 0f, prevW, h)
+                val n = ButtonRect((cap - nextW).coerceAtLeast(0f), 0f, nextW, h)
+                MonthButtonLayout(if (showPrevious) p else null, if (showNext) n else null, stacked = false, totalHeight = h)
             }
         }
-        prev != null -> ButtonRect(0f, 0f, prev.first.coerceAtMost(cap), prev.second).let { MonthButtonLayout(it, null, false, it.bottom) }
-        next != null -> next.first.coerceAtMost(cap).let { w -> ButtonRect((cap - w).coerceAtLeast(0f), 0f, w, next.second).let { MonthButtonLayout(null, it, false, it.bottom) } }
+        showPrevious && prev != null -> ButtonRect(0f, 0f, prev.first.coerceAtMost(cap), prev.second).let { MonthButtonLayout(it, null, false, it.bottom) }
+        showNext && next != null -> next.first.coerceAtMost(cap).let { w -> ButtonRect((cap - w).coerceAtLeast(0f), 0f, w, next.second).let { MonthButtonLayout(null, it, false, it.bottom) } }
         else -> MonthButtonLayout(null, null, stacked = false, totalHeight = 0f)
     }
 }

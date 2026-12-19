@@ -1,18 +1,31 @@
 package org.medianexus.music.ui.stats
 
+import java.time.LocalDate
+
 /**
- * Made-up Kotlin and JSON fixtures mirroring core's `habits::tests` cases across every period
- * and edge case: single start, 31-day month, mid-month starts, quiet month, empty today,
- * 2-out-of-3 rounding (43 steps), warnings, and legacy overview empty view.
+ * Made-up Kotlin and JSON fixtures using core's exact wording (`habits.rs` + `habits/tests.rs`):
+ * weekday-date bar texts (`%a %-d %b %Y`), `"Today, "` prefix on today bars, and only the month
+ * links core would offer for each period.
  */
 internal object HabitFixtures {
     const val ESTIMATE_NOTE = "Some listening times are estimates."
     const val UNREADABLE_NOTE = "Some records couldn’t be read. These figures may be incomplete."
     const val BOTH_NOTES = "$ESTIMATE_NOTE $UNREADABLE_NOTE"
 
+    private val WEEKDAYS = arrayOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    private val MONTHS = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
     private fun clockLabel(hour: Int): String {
         val number = (hour + 11) % 12 + 1
         return "$number ${if (hour < 12) "am" else "pm"}"
+    }
+
+    private fun dayText(year: Int, month: Int, day: Int, starts: String, today: Boolean = false): String {
+        val date = LocalDate.of(year, month, day)
+        val wd = WEEKDAYS[date.dayOfWeek.value - 1]
+        val mon = MONTHS[month - 1]
+        val lead = if (today) "Today, " else ""
+        return "$lead$wd $day $mon $year · $starts"
     }
 
     fun hourChart(
@@ -66,7 +79,7 @@ internal object HabitFixtures {
         habitsNote = "",
     )
 
-    /** This week crossing New Year: 4 slots Mon–Thu, no month links. */
+    /** This week crossing New Year (`habits_by_chip`): 4 slots Mon–Thu, no month links. */
     val weekCrossingNewYearChart = HabitChart(
         title = "Song starts by day",
         range = "29 Dec 2025 – 1 Jan 2026",
@@ -81,7 +94,7 @@ internal object HabitFixtures {
         ),
     )
 
-    /** This month (1–20 Dec 2026): empty today at slot 19, heights 32 and 64. */
+    /** This month (`habits_by_chip`, 1–20 Dec 2026): empty today at slot 19, heights 32 and 64. */
     val thisMonthDayChart = HabitChart(
         title = "Song starts by day",
         range = "1–20 Dec 2026",
@@ -96,23 +109,18 @@ internal object HabitFixtures {
                 17 -> 64 to "2 starts"
                 else -> 0 to "0 starts"
             }
-            val lead = if (day == 20) "Today, " else ""
-            HabitBar(
-                tick = tick,
-                text = "${lead}Day $day Dec 2026 · $starts",
-                height = height,
-                today = day == 20,
-            )
+            val isToday = day == 20
+            HabitBar(tick = tick, text = dayText(2026, 12, day, starts, isToday), height = height, today = isToday)
         },
     )
 
-    /** 31-day month from `habit_words_and_steps` with 1-step bar (1 vs 1,200), tied peaks and zeros. */
+    /** 31-day current month (`habit_words_and_steps`, 1–31 Aug 2027): 1-step bar, tied peaks, today at 31, no Next. */
     val thirtyOneDayMonthChart = HabitChart(
         title = "Song starts by day",
         range = "1–31 Aug 2027",
         scale = "Full height · 1,200 starts",
         previous = MonthLink("Previous month", "2027-07"),
-        next = MonthLink("Next month", "2027-09"),
+        next = null,
         bars = List(31) { index ->
             val day = index + 1
             val tick = if (day in setOf(1, 8, 15, 22, 31)) day.toString() else ""
@@ -122,12 +130,23 @@ internal object HabitFixtures {
                 3 -> 64 to "1,200 starts"
                 else -> 0 to "0 starts"
             }
-            HabitBar(
-                tick = tick,
-                text = "Day $day Aug 2027 · $starts",
-                height = height,
-                today = day == 31,
-            )
+            val isToday = day == 31
+            HabitBar(tick = tick, text = dayText(2027, 8, day, starts, isToday), height = height, today = isToday)
+        },
+    )
+
+    /** Active month with both links (`month_links`, 1–30 Apr 2024, today is 31 May 2024). */
+    val aprilWithBothLinksChart = HabitChart(
+        title = "Song starts by day",
+        range = "1–30 Apr 2024",
+        scale = "Full height · 4 starts",
+        previous = MonthLink("Previous month", "2024-03"),
+        next = MonthLink("Next month", "2024-05"),
+        bars = List(30) { index ->
+            val day = index + 1
+            val tick = if (day in setOf(1, 8, 15, 22, 30)) day.toString() else ""
+            val (height, starts) = if (day == 15) 16 to "1 start" else 0 to "0 starts"
+            HabitBar(tick = tick, text = dayText(2024, 4, day, starts), height = height, today = false)
         },
     )
 
@@ -155,7 +174,7 @@ internal object HabitFixtures {
         ),
     )
 
-    /** Mid-month start (`4–31 Jan 1970`) from `month_links`: 28 slots starting on day 4. */
+    /** Mid-month start (`month_links`, 4–31 Jan 1970): 28 slots starting on day 4. */
     val midMonthPartialChart = HabitChart(
         title = "Song starts by day",
         range = "4–31 Jan 1970",
@@ -165,16 +184,12 @@ internal object HabitFixtures {
         bars = List(28) { index ->
             val day = index + 4
             val tick = if (day in setOf(4, 8, 15, 22, 31)) day.toString() else ""
-            HabitBar(
-                tick = tick,
-                text = "Day $day Jan 1970 · ${if (day == 4) "1 start" else "0 starts"}",
-                height = if (day == 4) 64 else 0,
-                today = false,
-            )
+            val (height, starts) = if (day == 4) 64 to "1 start" else 0 to "0 starts"
+            HabitBar(tick = tick, text = dayText(1970, 1, day, starts), height = height, today = false)
         },
     )
 
-    /** Quiet middle month (`1–31 Mar 2024`) from `month_links`. */
+    /** Quiet middle month (`month_links`, 1–31 Mar 2024): both links, zero bars. */
     val quietMonthChart = HabitChart(
         title = "Song starts by day",
         range = "1–31 Mar 2024",
@@ -184,33 +199,16 @@ internal object HabitFixtures {
         bars = List(31) { index ->
             val day = index + 1
             val tick = if (day in setOf(1, 8, 15, 22, 31)) day.toString() else ""
-            HabitBar(tick = tick, text = "Day $day Mar 2024 · 0 starts", height = 0, today = false)
+            HabitBar(tick = tick, text = dayText(2024, 3, day, "0 starts"), height = 0, today = false)
         },
     )
 
-    /** Active month with both links (`1–30 Apr 2024`) from core's `month_links` test. */
-    val aprilWithBothLinksChart = HabitChart(
-        title = "Song starts by day",
-        range = "1–30 Apr 2024",
-        scale = "Full height · 4 starts",
-        previous = MonthLink("Previous month", "2024-03"),
-        next = MonthLink("Next month", "2024-05"),
-        bars = List(30) { index ->
-            val day = index + 1
-            val date = java.time.LocalDate.of(2024, 4, day)
-            val wd = arrayOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[date.dayOfWeek.value - 1]
-            val tick = if (day in setOf(1, 8, 15, 22, 30)) day.toString() else ""
-            val (height, starts) = if (day == 15) 16 to "1 start" else 0 to "0 starts"
-            HabitBar(tick = tick, text = "$wd $day Apr 2024 · $starts", height = height, today = false)
-        },
-    )
-
-    /** Active month with both links (`1–30 Apr 2024`) and a 2-out-of-3 43-step bar (`1–30 Nov 2026`). */
+    /** Earliest month in `habit_states` (`1–30 Nov 2026`, no Previous link, 21 & 43 steps). */
     val twoOutOfThreeChart = HabitChart(
         title = "Song starts by day",
         range = "1–30 Nov 2026",
         scale = "Full height · 3 starts",
-        previous = MonthLink("Previous month", "2026-10"),
+        previous = null,
         next = MonthLink("Next month", "2026-12"),
         bars = List(30) { index ->
             val day = index + 1
@@ -220,11 +218,11 @@ internal object HabitFixtures {
                 2 -> 43 to "2 starts"
                 else -> 0 to "0 starts"
             }
-            HabitBar(tick = tick, text = "Day $day Nov 2026 · $starts", height = height, today = false)
+            HabitBar(tick = tick, text = dayText(2026, 11, day, starts), height = height, today = false)
         },
     )
 
-    /** Month with only Previous link (last month of period). */
+    /** Past-year last month (`month_links`, 1–31 Dec 2024): Previous only, no Next. */
     val lastMonthChart = HabitChart(
         title = "Song starts by day",
         range = "1–31 Dec 2024",
@@ -234,7 +232,8 @@ internal object HabitFixtures {
         bars = List(31) { index ->
             val day = index + 1
             val tick = if (day in setOf(1, 8, 15, 22, 31)) day.toString() else ""
-            HabitBar(tick = tick, text = "Day $day Dec 2024 · ${if (day == 2) "1 start" else "0 starts"}", height = if (day == 2) 64 else 0, today = false)
+            val (height, starts) = if (day == 2) 64 to "1 start" else 0 to "0 starts"
+            HabitBar(tick = tick, text = dayText(2024, 12, day, starts), height = height, today = false)
         },
     )
 

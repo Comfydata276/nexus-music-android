@@ -79,7 +79,7 @@ class HabitChartsTest {
                 CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
                     NexusTheme(themeNamed("")) {
                         Box(Modifier.width(360.dp)) {
-                            HabitChartCard(HabitFixtures.thirtyOneDayMonthChart, onMonth = {})
+                            HabitChartCard(HabitFixtures.aprilWithBothLinksChart, onMonth = {})
                         }
                     }
                 }
@@ -87,8 +87,8 @@ class HabitChartsTest {
             shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
             val all = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
             val title = all.firstOrNull { textOf(it) == "Song starts by day" }
-            val range = all.firstOrNull { textOf(it) == "1–31 Aug 2027" }
-            val scale = all.firstOrNull { textOf(it) == "Full height · 1,200 starts" }
+            val range = all.firstOrNull { textOf(it) == "1–30 Apr 2024" }
+            val scale = all.firstOrNull { textOf(it) == "Full height · 4 starts" }
             val prev = all.firstOrNull { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Previous month" }
             val next = all.firstOrNull { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }
             val plot = all.firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }
@@ -156,7 +156,7 @@ class HabitChartsTest {
     fun monthButtonsPassExactTokenAndKeepPositionWhenOneDisappears() {
         Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
             val activity = controller.setup().get()
-            var chart by mutableStateOf(HabitFixtures.thirtyOneDayMonthChart)
+            var chart by mutableStateOf(HabitFixtures.aprilWithBothLinksChart)
             val tapped = mutableListOf<String>()
             activity.setContent {
                 CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
@@ -179,10 +179,10 @@ class HabitChartsTest {
 
             prevBtn.config[SemanticsActions.OnClick].action!!.invoke()
             nextBtnBefore.config[SemanticsActions.OnClick].action!!.invoke()
-            assertEquals(listOf("2027-07", "2027-09"), tapped)
+            assertEquals(listOf("2024-03", "2024-05"), tapped)
 
             // Transition to a first month where Previous disappears: Next must stay at the exact same x position.
-            chart = HabitFixtures.oneDayFirstMonthChart
+            chart = HabitFixtures.leapDayChart
             shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
             val after = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
             val nextBtnAfter = after.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }
@@ -190,7 +190,7 @@ class HabitChartsTest {
             assertEquals(nextBoundsBefore.left, nextBoundsAfter.left, 1f)
             assertEquals(nextBoundsBefore.right, nextBoundsAfter.right, 1f)
             nextBtnAfter.config[SemanticsActions.OnClick].action!!.invoke()
-            assertEquals(listOf("2027-07", "2027-09", "2026-09"), tapped)
+            assertEquals(listOf("2024-03", "2024-05", "2024-03"), tapped)
         }
     }
 
@@ -200,7 +200,7 @@ class HabitChartsTest {
             Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
                 val activity = controller.setup().get()
                 val view = HabitsView(
-                    habits = listOf(HabitFixtures.thirtyOneDayMonthChart, HabitFixtures.weekdayChart()),
+                    habits = listOf(HabitFixtures.aprilWithBothLinksChart, HabitFixtures.weekdayChart()),
                     habitsNote = HabitFixtures.BOTH_NOTES,
                 )
                 activity.setContent {
