@@ -66,5 +66,7 @@ internal fun remoteListPlayback(aim: PlayerAim, snapshot: PhoneLink.Snapshot?): 
     }
     // The host's shuffle is its Full's, for the version painted (none while only core's
     // summary is painted ahead of it).
-    return ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing), remote?.shuffle == true)
+    // The row the page marks is the song the mini player shows (MARK-P).
+    val shown = (snapshot.previewSong ?: remote?.song)?.id.orEmpty()
+    return ListPlayback(aimed, PlayingFrom(source = list, songId = snapshot.remoteSong ?: list, paused = !playing, hostSong = shown), remote?.shuffle == true)
 }

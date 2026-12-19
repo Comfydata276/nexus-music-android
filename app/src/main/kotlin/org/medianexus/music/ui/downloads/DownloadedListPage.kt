@@ -122,6 +122,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
     // place in the list: a song arriving above it moves its place, and a key that moved with it
     // built every row in sight again at each arrangement (P42).
     val keys = remember(shownList) { downloadedRowKeys(shownList) }
+    val rowFrom = remember(from, shownList) { from.placedOnPage(key, shownList.size) { shownList[it].id } }
     val list = rememberLazyListState()
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 } }
     val ids = remember(songs) { songs.mapTo(HashSet()) { it.id } }
@@ -172,7 +173,7 @@ fun DownloadedListPage(route: Route.Downloaded) {
                     val detail = if (!isAlbum && song.album.isNotEmpty()) "${song.artistLabel} • ${song.album}" else song.artistLabel
                     TrackRowData(song.id, song.title, detail, song.coverArt, number, clock(song.duration))
                 }
-                val current = from.isRow(key, index, song.id)
+                val current = rowFrom.isRow(key, index, song.id)
                 TrackRow(
                     base.copy(liked = song.id in liked, current = current, paused = current && from.paused),
                     onClick = { ui.play(shownList, index, name, key, view = arranged?.view ?: view, shown = order) },

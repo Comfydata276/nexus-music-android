@@ -112,6 +112,7 @@ fun SongsContent() {
     // service is told, and what marks the row playing. Made off the main thread, with the
     // arrangement.
     val ownPlace = now?.list?.newestPlace ?: IntArray(0)
+    val rowFrom = remember(from, table) { table?.let { t -> from.placedOnPage(key, t.size, { ownPlace.getOrElse(it) { -1 } }) { t.id(it) } } ?: from }
     fun play(row: Int, any: Boolean = false) {
         // The arrangement on the screen, as drawn (while another is worked out, the one still
         // shown), and the song tapped.
@@ -201,7 +202,7 @@ fun SongsContent() {
                             val end = if (byDate) Arrange.dateLabel(table.createdMillis(t) / 1000, today, yesterday) else clock(song.duration)
                             TrackRowData(song.id, song.title, detail, song.coverArt, (row + 1).toString(), end)
                         }
-                        val current = from.isRow(key, ownPlace.getOrElse(t) { -1 }, song.id)
+                        val current = rowFrom.isRow(key, ownPlace.getOrElse(t) { -1 }, song.id)
                         TrackRow(
                             base.copy(liked = song.id in likedSet, current = current, paused = current && from.paused, selected = t in selection.places),
                             onClick = { if (selection.active) selection.toggle(t) else play(row) },

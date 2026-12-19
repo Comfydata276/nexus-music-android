@@ -290,9 +290,10 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 if (view.songs.isNotEmpty()) {
                     item(key = "songs", contentType = "heading") { ListHeading(stringResource(R.string.downloaded_songs_heading)) }
                     val songs = view.songs
+                    val rowFrom = from.placedOnPage(key, songs.size) { songs[it].id }
                     itemsIndexed(songs, key = { _, song -> "song/${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
                         val row = remember(song) { rowOf(song) }
-                        val current = from.isRow(key, index, song.id)
+                        val current = rowFrom.isRow(key, index, song.id)
                         TrackRow(
                             row.copy(liked = song.id in liked, current = current, paused = current && from.paused),
                             onClick = { ui.play(songs, index, title, key) },

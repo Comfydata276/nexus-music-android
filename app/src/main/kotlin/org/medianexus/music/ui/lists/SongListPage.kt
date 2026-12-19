@@ -159,6 +159,7 @@ fun SongListPage(
     val arranged = rememberHeld(fresh, songs)
     val drawnSongs = arranged?.list
     val shown = arranged?.order
+    val rowFrom = remember(from, drawnSongs) { drawnSongs?.let { s -> from.placedOnPage(key, s.size) { s.idAt(it) } } ?: from }
     // What a tap plays is the arrangement drawn, handed to the player as it is: while more
     // typing (or another order) is being worked out, the rows still shown, in their order.
     fun play(start: Int, anyStart: Boolean) {
@@ -309,7 +310,7 @@ fun SongListPage(
                             }
                             Column {
                                 heading?.let { ListHeading(it) }
-                                val current = from.isRow(key, index, song.id)
+                                val current = rowFrom.isRow(key, index, song.id)
                                 val lifted = drag.lifted == index
                                 val moveUp = stringResource(org.medianexus.music.R.string.move_up)
                                 val moveDown = stringResource(org.medianexus.music.R.string.move_down)

@@ -83,7 +83,7 @@ internal sealed interface PlayerAim {
  * in another list, isn't.
  */
 @Immutable
-data class PlayingFrom(val source: String = "", val origin: Int = -1, val songId: String = "", val paused: Boolean = false) {
+data class PlayingFrom(val source: String = "", val origin: Int = -1, val songId: String = "", val paused: Boolean = false, val hostSong: String = "") {
     /** That row of that list is what's playing: its place, and the song in it too. (A list
      *  refreshed with a song added above can shift the places before the player has heard;
      *  the song keeps the mark from falling on its neighbour meanwhile.) */
@@ -91,6 +91,17 @@ data class PlayingFrom(val source: String = "", val origin: Int = -1, val songId
 
     /** This list is what's playing (its play button pauses and resumes). */
     fun isList(key: String): Boolean = songId.isNotEmpty() && source.isNotEmpty() && source == key
+
+    /** With another device the host ([hostSong], the song its mini player shows): on the page
+     *  of the list it plays from, that song's row, by its id, only when the id is in the list
+     *  once (the host's state cannot say which of two places). [placeOf] turns a song's place
+     *  in [idAt] into the place the page gives [isRow]. With this phone the host, unchanged. */
+    fun placedOnPage(key: String, size: Int, placeOf: (Int) -> Int = { it }, idAt: (Int) -> String): PlayingFrom {
+        if (hostSong.isEmpty() || source != key) return this
+        var at = -1
+        for (i in 0 until size) if (idAt(i) == hostSong) { if (at >= 0) return copy(origin = -1); at = i }
+        return if (at < 0) copy(origin = -1) else copy(origin = placeOf(at), songId = hostSong)
+    }
 }
 
 /**
