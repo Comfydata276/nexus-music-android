@@ -245,18 +245,19 @@ internal fun StatsPage(
 
     // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
     // start the timed read again. M3.)
-    LaunchedEffect(session?.copy(checking = false), visible, period, held, viewOverride) {
-        if (viewOverride != null) return@LaunchedEffect
-        if (nexus == null || scope == null || !capable || !online || !visible || held) return@LaunchedEffect
-        val timer = flow {
-            while (true) {
-                delay(20_000)
-                emit(Unit)
+    if (viewOverride == null) {
+        LaunchedEffect(session?.copy(checking = false), visible, period, held) {
+            if (nexus == null || scope == null || !capable || !online || !visible || held) return@LaunchedEffect
+            val timer = flow {
+                while (true) {
+                    delay(20_000)
+                    emit(Unit)
+                }
             }
-        }
-        // The upload flow also gives the initial read when the page is opened.
-        merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
-            if (ui.graph.interactive()) nexus.listening.read(scope, period, checkRevision = true)
+            // The upload flow also gives the initial read when the page is opened.
+            merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
+                if (ui.graph.interactive()) nexus.listening.read(scope, period, checkRevision = true)
+            }
         }
     }
 

@@ -286,6 +286,11 @@ class StatsLookbackTest {
         val session = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
 
         if (overview != null) {
+            // Wait for Nexus's startup listening.prefetch(scope) to finish before seeding our
+            // cached overview, so a slow 404 under load cannot overwrite kept[0] afterwards.
+            found("startup listening prefetch settled") {
+                nexus.listening.pages.value[0]?.takeIf { it.scope == session.scope }
+            }
             @Suppress("UNCHECKED_CAST")
             val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
                 .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
