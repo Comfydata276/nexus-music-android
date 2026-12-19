@@ -77,6 +77,7 @@ class NexusQueueLeavingTest {
     private val backend = BackendStandIn(BackendStandIn.Broken.ABSENT)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val saves = LinkedBlockingQueue<JsonObject>()
+    private val saveStarted = LinkedBlockingQueue<Unit>()
     private val standInErrors = CopyOnWriteArrayList<Throwable>()
     private val queueRevision = AtomicLong(0)
     private val nowSeconds = AtomicLong(0)
@@ -157,8 +158,9 @@ class NexusQueueLeavingTest {
                     })
                     val receipt = Json.parseToJsonElement(receiptSample.bytes.decodeToString())
                         .jsonObject.getValue("done").jsonObject.getValue("receipt")
-                    saves.add(payload)
+                    saveStarted.add(Unit)
                     holdSave?.await(10, TimeUnit.SECONDS)
+                    saves.add(payload)
                     val rev = queueRevision.incrementAndGet()
                     val reply = buildJsonObject {
                         put("done", buildJsonObject {
@@ -531,6 +533,63 @@ class NexusQueueLeavingTest {
         queue.songMovedOn()
         advanceAndPulse(5_000L)
         assertNull("following phone song change must send nothing", saves.poll(300, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun a_slow_earlier_reply_across_a_swipe_and_new_play_does_not_save_the_new_song_as_silent() = runBlocking {
+        startPlayingAndWaitForFirstSave(position = 5.0)
+        // Drain any saveStarted from the initial save.
+        saveStarted.clear()
+
+        // Advance past the 60 s refresh cadence and hold the minute save's reply so `sending` is busy.
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+        player.position = 66.0
+        player.writeLocal()
+        advanceAndPulse(61_000L)
+        assertNotNull("minute save must be in flight holding the send lock", saveStarted.poll(5, TimeUnit.SECONDS))
+
+        // Swipe while the minute save is still blocked on the wire.
+        player.sounding = false
+        player.writeLocal()
+        val staleSwipeJob = queue.saveAtLeaving(wasPlaying = true)
+        assertNotNull("swipe while playing queues a leaving job", staleSwipeJob)
+
+        // Before the reply arrives, the user starts a NEW song (trackB) on the phone.
+        elapsedMs.addAndGet(500L)
+        nowSeconds.addAndGet(1L)
+        player.cursor = 1
+        player.position = 1.0
+        player.sounding = true
+        player.revision++
+        player.writeLocal()
+        val newPlayPress = checkNotNull(queue.atPress(PlaybackPress.AppStart))
+        queue.claimed(newPlayPress)
+
+        // Pass the 2,500 ms swipe deadline (still inside newPlayPress's 3,000 ms settle), then release the old reply.
+        elapsedMs.addAndGet(2_600L)
+        nowSeconds.addAndGet(2L)
+        blocker.countDown()
+
+        // Drain the earlier minute save (song-a) that just finished.
+        val earlierMinuteSave = saves.poll(5, TimeUnit.SECONDS)
+        assertNotNull("earlier minute save must finish", earlierMinuteSave)
+        assertEquals("song-a", (earlierMinuteSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+
+        // Still inside trackB's 3 s settle (2,600 ms < 3,000 ms): the stale swipe job must NOT have saved trackB as silent!
+        val stray = saves.poll(400, TimeUnit.MILLISECONDS)
+        assertNull("old swipe job must not send the new Play as silent inside its settle", stray)
+
+        // Now cross trackB's 3 s settle (total 3,600 ms since newPlayPress): trackB's own sounding save arrives.
+        player.position = 4.6
+        player.writeLocal()
+        advanceAndPulse(1_000L)
+        val newSongSave = saves.poll(5, TimeUnit.SECONDS)
+        assertNotNull("new Play must still get its own sounding save after its settle", newSongSave)
+        assertTrue("new Play's first save must be sounding", (newSongSave!!.getValue("sounding") as JsonPrimitive).boolean)
+        assertTrue("sounding save carries live place", newSongSave["place"] != null && newSongSave["place"] != JsonNull)
+        assertEquals("song-b", (newSongSave.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+        assertEquals(newPlayPress.at, (newSongSave.getValue("claimed_at") as JsonPrimitive).long)
     }
 
     private fun seedProfile(path: File, owner: JsonObject) {

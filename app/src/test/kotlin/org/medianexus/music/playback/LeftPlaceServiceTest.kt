@@ -1,6 +1,12 @@
 package org.medianexus.music.playback
 
+import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
+import androidx.media3.common.Player
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommands
 import java.io.File
 import java.security.MessageDigest
 import java.time.Duration
@@ -79,6 +85,19 @@ class LeftPlaceServiceTest {
     @Volatile private var holdSave: CountDownLatch? = null
     @Volatile private var liveSocket: WebSocket? = null
     private var service: PlaybackService? = null
+    private var lastWallMs = 0L
+
+    /** Advances Robolectric's simulated elapsed clock 1:1 with real wall time and pumps main Looper,
+     *  so SharingClock (which rejects > 1,000 ms drift between wall and elapsed) and LiveDriver timers stay live. */
+    private fun syncClockAndIdle() {
+        val nowWall = System.currentTimeMillis()
+        if (lastWallMs > 0L) {
+            val delta = (nowWall - lastWallMs).coerceAtLeast(0L)
+            if (delta > 0L) shadowOf(Looper.getMainLooper()).idleFor(delta, TimeUnit.MILLISECONDS)
+        }
+        lastWallMs = nowWall
+        shadowOf(Looper.getMainLooper()).idle()
+    }
 
     private val songA = Song(id = "svc-a", title = "Harbour", duration = 200)
     private val songB = Song(id = "svc-b", title = "Lanterns", duration = 180)
@@ -235,7 +254,9 @@ class LeftPlaceServiceTest {
             val session = withTimeout(10_000) {
                 nexus.sharingSession.first { it != null && it.capable && it.app.verified }!!
             }
-            // Make the live line eligible after sign-in's clock steps stop, so SharingClock stays in sync.
+            // Make the live line eligible after sign-in's clock steps stop, and lock simulated elapsed
+            // time 1:1 to real wall time so SharingClock never drifts past its 1,000 ms check.
+            lastWallMs = System.currentTimeMillis()
             graph.liveUseState?.setForeground(true)
             nexus.liveUseChanged()
             val account = withTimeout(10_000) { graph.accounts.state.first { it != null }!! }
@@ -246,6 +267,7 @@ class LeftPlaceServiceTest {
                 nexus.sharingClockReport(session.scope) == null ||
                 !account.sharingEnabled(session.scope)
             ) {
+                syncClockAndIdle()
                 if (System.nanoTime() > deadline) {
                     error(
                         "sharing not ready: place=${nexus.sharingPlace(session.scope)} " +
@@ -256,10 +278,12 @@ class LeftPlaceServiceTest {
             }
         }
         val created = Robolectric.buildService(PlaybackService::class.java).create().get().also { service = it }
+        syncClockAndIdle()
         val account = checkNotNull(graph.accounts.state.value)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (account.queueStep?.here == null) {
-            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+            syncClockAndIdle()
+            Thread.sleep(20)
             if (System.nanoTime() > deadline) error("PlaybackService never attached era/queueStep.here")
         }
         return created
@@ -275,18 +299,47 @@ class LeftPlaceServiceTest {
             ReflectionHelpers.ClassParameter.from(PlaybackPress::class.java, PlaybackPress.AppStart),
             ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
         )
-        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        syncClockAndIdle()
         assertTrue("player must be playing/buffering before swipe", exo.playWhenReady)
     }
 
-    private fun <T> awaitWhileIdlingMain(queue: LinkedBlockingQueue<T>, timeoutMs: Long): T? {
+    /** Polls [queue] while advancing simulated elapsed time 1:1 with real wall time and pumping main. */
+    private fun <T> awaitWhileSyncingMain(queue: LinkedBlockingQueue<T>, timeoutMs: Long): T? {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (System.nanoTime() < deadline) {
+            syncClockAndIdle()
             queue.poll()?.let { return it }
-            shadowOf(Looper.getMainLooper()).idleFor(15, TimeUnit.MILLISECONDS)
             Thread.sleep(10)
         }
+        syncClockAndIdle()
         return queue.poll()
+    }
+
+    private fun attachCarController(svc: PlaybackService, callOnConnect: Boolean = false): MediaSession.ControllerInfo {
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val car = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            CarPresence.ANDROID_AUTO,
+            4_322,
+            10_125,
+            MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION,
+            0,
+            true,
+            Bundle.EMPTY,
+            true,
+        )
+        shadowOf(app.packageManager).setPackagesForUid(10_125, CarPresence.ANDROID_AUTO)
+        val impl = ReflectionHelpers.callInstanceMethod<Any>(session, "getImpl")
+        val legacyStub = ReflectionHelpers.getField<Any>(impl, "sessionLegacyStub")
+        val manager = ReflectionHelpers.callInstanceMethod<Any>(legacyStub, "getConnectedControllersManager")
+        val addMethod = manager.javaClass.methods.first { it.name == "addController" && it.parameterCount == 4 }
+        addMethod.isAccessible = true
+        val remoteUserInfo = ReflectionHelpers.callInstanceMethod<Any>(car, "getRemoteUserInfo")
+        addMethod.invoke(manager, remoteUserInfo, car, SessionCommands.EMPTY, Player.Commands.EMPTY)
+        if (callOnConnect) {
+            val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+            assertTrue("car controller must be accepted onConnect", callback.onConnect(session, car).isAccepted)
+        }
+        return car
     }
 
     @Test
@@ -296,7 +349,7 @@ class LeftPlaceServiceTest {
         startLocalPlayback(svc)
 
         svc.onTaskRemoved(null)
-        val finalSave = awaitWhileIdlingMain(saves, 4_000)
+        val finalSave = awaitWhileSyncingMain(saves, 4_000)
         assertNotNull("onTaskRemoved must send a final queue save when playing", finalSave)
         assertFalse((finalSave!!.getValue("sounding") as JsonPrimitive).boolean)
         assertEquals(JsonNull, finalSave["place"])
@@ -313,12 +366,27 @@ class LeftPlaceServiceTest {
         val blocker = CountDownLatch(1)
         holdSave = blocker
 
+        syncClockAndIdle()
+        val startMs = SystemClock.elapsedRealtime()
         svc.onTaskRemoved(null)
-        assertNotNull("final save must be attempted before waiting on silent server", awaitWhileIdlingMain(saveStarted, 4_000))
-        // Even with /nexus/api/queue-save hanging forever, the 2,500 ms bound still stops the service.
-        shadowOf(Looper.getMainLooper()).idleFor(2_550, TimeUnit.MILLISECONDS)
-        assertTrue("service must stop within 2,500 ms even with a silent server", shadowOf(svc).isStoppedBySelf)
+        assertNotNull("final save must be attempted before waiting on silent server", awaitWhileSyncingMain(saveStarted, 4_000))
+        // Let leaveNow finish (~50 ms) while /nexus/api/queue-save stays blocked.
+        val settleLineUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (System.nanoTime() < settleLineUntil) {
+            syncClockAndIdle()
+            Thread.sleep(10)
+        }
+        // Advance to exactly 2,450 ms from swipe entry: service must still be running just before the 2,500 ms deadline.
+        val beforeDeadline = startMs + 2_450L - SystemClock.elapsedRealtime()
+        assertTrue("clock must still be before 2,450 ms while waiting on silent server (remaining=$beforeDeadline ms)", beforeDeadline > 0L)
+        shadowOf(Looper.getMainLooper()).idleFor(beforeDeadline, TimeUnit.MILLISECONDS)
+        assertFalse("service must still be running just before the 2,500 ms deadline", shadowOf(svc).isStoppedBySelf)
+
+        // Cross the 2,500 ms deadline: service stops at the deadline even with the HTTP save still hung.
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        assertTrue("service must stop at the 2,500 ms deadline with a silent server", shadowOf(svc).isStoppedBySelf)
         blocker.countDown()
+        shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
     }
 
     @Test
@@ -326,15 +394,22 @@ class LeftPlaceServiceTest {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
         val svc = signedInServiceWithSharingReady()
         // Nothing played / no claim held -> nothing owed at leaving.
+        syncClockAndIdle()
+        val startMs = SystemClock.elapsedRealtime()
         svc.onTaskRemoved(null)
-        // Wait only for leaveNow (well under 2,500 ms) and confirm zero queue saves.
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        // Wait only for leaveNow (LEAVE_WITHIN_MS = 2,000 ms + LEAVE_CHECK_MILLIS = 25 ms, same as 6e9fc982)
+        // with 1:1 clock sync and confirm zero queue saves and stop strictly before the 2,500 ms fallback.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
         while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idleFor(25, TimeUnit.MILLISECONDS)
+            syncClockAndIdle()
             Thread.sleep(10)
         }
-        assertTrue("service stops promptly without waiting for 2,500 ms timeout when nothing is owed", shadowOf(svc).isStoppedBySelf)
-        assertNull("no queue save when nothing is owed", awaitWhileIdlingMain(saves, 200))
+        assertTrue("service stops on leaveNow's own bound without waiting for 2,500 ms fallback when nothing is owed", shadowOf(svc).isStoppedBySelf)
+        assertTrue(
+            "service stopped before the 2,500 ms fallback (elapsed=${SystemClock.elapsedRealtime() - startMs} ms)",
+            SystemClock.elapsedRealtime() - startMs < 2_500L,
+        )
+        assertNull("no queue save when nothing is owed", awaitWhileSyncingMain(saves, 200))
     }
 
     @Test
@@ -344,11 +419,11 @@ class LeftPlaceServiceTest {
         startLocalPlayback(svc)
 
         svc.onTaskRemoved(null)
-        assertNotNull("final save must arrive", awaitWhileIdlingMain(saves, 4_000))
+        assertNotNull("final save must arrive", awaitWhileSyncingMain(saves, 4_000))
         svc.onDestroy()
         service = null
         shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
-        assertNull("onDestroy must not send a second save", awaitWhileIdlingMain(saves, 300))
+        assertNull("onDestroy must not send a second save", awaitWhileSyncingMain(saves, 300))
     }
 
     @Test
@@ -377,7 +452,7 @@ class LeftPlaceServiceTest {
             )
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (svc.linkRouting?.steering != true) {
-                shadowOf(Looper.getMainLooper()).idleFor(25, TimeUnit.MILLISECONDS)
+                syncClockAndIdle()
                 Thread.sleep(10)
                 if (System.nanoTime() > deadline) {
                     val r = svc.linkRouting
@@ -385,12 +460,153 @@ class LeftPlaceServiceTest {
                 }
             }
             svc.onTaskRemoved(null)
-            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
-            assertNull("following phone's swipe must send no queue save", awaitWhileIdlingMain(saves, 400))
+            // Hold the following route past the 3 s settle timer with wall & elapsed synced 1:1
+            // (so SharingClock stays valid the whole time) and past destruction; zero saves may arrive.
+            val pastSettleWall = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4_000)
+            while (System.nanoTime() < pastSettleWall) {
+                syncClockAndIdle()
+                Thread.sleep(25)
+            }
+            svc.onDestroy()
+            service = null
+            val pastDestroyWall = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+            while (System.nanoTime() < pastDestroyWall) {
+                syncClockAndIdle()
+                Thread.sleep(20)
+            }
+            assertNull(
+                "following phone's swipe must send zero queue saves even past the 3 s settle and destruction",
+                saves.poll(),
+            )
         } finally {
             ReflectionHelpers.setField(app.graph, "phoneLink", originalLink)
             linkScope.cancel()
         }
+    }
+
+    @Test
+    fun a_late_reply_after_a_new_play_does_not_stop_restarted_playback() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("initial swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        // Before the 2,500 ms deadline, the user starts a new song on the same bound service.
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        startLocalPlayback(svc)
+        assertTrue("restarted playback must be playing", exo.playWhenReady)
+
+        // Cross the earlier swipe's 2,500 ms deadline, then release the earlier swipe's held HTTP reply.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertFalse(
+            "restarted playback must not be stopped by the earlier swipe's deadline or late reply",
+            shadowOf(svc).isStoppedBySelf,
+        )
+        assertTrue("restarted playback must still be playing", exo.playWhenReady)
+    }
+
+    @Test
+    fun car_connecting_during_swipe_wait_cancels_pending_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        // Android Auto connects during the 2,500 ms swipe wait.
+        attachCarController(svc, callOnConnect = true)
+
+        // Pass the 2,500 ms deadline and release the held reply: the pending stop must be cancelled.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertFalse(
+            "a car connecting during the swipe wait must cancel the pending stop",
+            shadowOf(svc).isStoppedBySelf,
+        )
+    }
+
+    @Test
+    fun swipe_with_car_controller_connected_does_nothing_at_all() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        startLocalPlayback(svc)
+        attachCarController(svc, callOnConnect = true)
+
+        svc.onTaskRemoved(null)
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+
+        assertTrue("playback carries on when a car controller is connected", exo.playWhenReady)
+        assertFalse("service does not stop when a car controller is connected", shadowOf(svc).isStoppedBySelf)
+        assertNull("no final save is sent when a car controller is connected", saves.poll())
+    }
+
+    @Test
+    fun error_skip_passTo_triggers_songMovedOn_save() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+
+        // Play [songA, songB] and wait for the initial press save to settle and be acknowledged
+        // with wall & elapsed synced 1:1 so SharingClock stays valid across the 3 s settle.
+        startLocalPlayback(svc)
+        val initialSave = awaitWhileSyncingMain(saves, 7_000)
+        assertNotNull("initial save for songA must arrive and settle", initialSave)
+        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < ackUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+
+        // Error-skip via PlaybackService.passTo(1): moves cursor from songA (0) to songB (1)
+        // without a user press and without Media3 AUTO transition.
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "passTo",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
+        )
+        syncClockAndIdle()
+        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
+
+        // Pause without a new press (wasPlaying = false) and swipe: a save is owed ONLY if passTo marked songMovedOn().
+        exo.playWhenReady = false
+        syncClockAndIdle()
+        svc.onTaskRemoved(null)
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        assertNotNull("error skip passTo must trigger songMovedOn so the new song is saved", save)
+        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+    }
+
+    @Test
+    fun delayed_autoplay_found_notifies_songMovedOn_when_resuming() {
+        val source = File("src/main/kotlin/org/medianexus/music/playback/PlaybackService.kt").readText()
+        val foundBlock = source.substringAfter("found = { seed, songs, resume ->").substringBefore("intent = { player.intent }")
+        assertTrue(
+            "delayed autoplay found block must call songMovedOn() when resume advances the cursor",
+            foundBlock.contains("player.carriedOn(seed, songs, resume)") &&
+                foundBlock.contains("resume") &&
+                foundBlock.contains("songMovedOn()"),
+        )
     }
 
     @Test
