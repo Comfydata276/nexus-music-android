@@ -905,10 +905,15 @@ thread_local! {
 /// as off.
 fn write_off(root: &Path, scope: &Scope) -> io::Result<()> {
     let folder = scope.folder(root)?;
+    keep_off(&folder.join(recap::OFF_FILE), &recap::SwitchedOff { life: scope.life })?;
+    journal::remove(&folder.join(recap::SWITCH_FILE))
+}
+
+/// The marker's write alone: a test can make it fail (as a full disk would) to see the switch file stay.
+fn keep_off(path: &Path, marker: &recap::SwitchedOff) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_OFF_WRITES.get() { return Err(io::Error::other("the test stopped this write")); }
-    keep(&folder.join(recap::OFF_FILE), &recap::SwitchedOff { life: scope.life })?;
-    journal::remove(&folder.join(recap::SWITCH_FILE))
+    keep(path, marker)
 }
 
 fn retry_offs(root: &Path) {
