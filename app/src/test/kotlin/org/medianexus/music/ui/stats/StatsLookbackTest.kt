@@ -147,6 +147,14 @@ class StatsLookbackTest {
 
     private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
+    /** Robolectric does not drive Android's ViewRootImpl traversal on post-mount Compose
+     *  requestLayout() calls, so Compose tests run measureAndLayoutForTest() after frames()
+     *  (matching ShellRotationTest, RequestsLargeTextTest, HeldHistoryQuestionTest, etc.). */
+    private fun settle(activity: ComponentActivity, millis: Long = 100) {
+        frames(millis)
+        composeRoot(activity.window.decorView)?.measureAndLayoutForTest()
+    }
+
     private fun <T : Any> found(what: String, seconds: Long = 15, diag: () -> String = { "" }, look: () -> T?): T = runBlocking {
         withTimeoutOrNull(seconds * 1_000) {
             var got = look()
@@ -708,12 +716,20 @@ class StatsLookbackTest {
     @Test
     @Config(qualifiers = "w360dp-h2400dp-mdpi")
     fun firstSongLineRendersUnderSixTilesPerPeriodAndShowsLookbackAbout() {
+        val saveShots = System.getenv("NEXUS_SHOTS") == "1"
+        val out = File("build/shots/phone-s5").apply { if (saveShots) mkdirs() }
         val (ui, route) = signedIn()
         val longToday = runsOf(
             "First song today: ",
             "An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) Extended Opus 99",
             " by The Maritime Chamber Orchestra",
             ", 7:42 am",
+        )
+        val monthRuns = runsOf(
+            "First song this month: ",
+            "Harbour Fog",
+            " by Juniper Static",
+            ", Tue 1 Dec, 8:05 am",
         )
         val allTimeRuns = runsOf(
             "First song recorded: ",
@@ -724,64 +740,102 @@ class StatsLookbackTest {
         val views = mapOf(
             0 to sampleLookbackView(period = 0, firstSong = longToday),
             1 to sampleLookbackView(period = 1, firstSong = null),
+            2 to sampleLookbackView(period = 2, firstSong = monthRuns),
             StatsWords.all to sampleLookbackView(period = StatsWords.all, firstSong = allTimeRuns),
         )
-        RuntimeEnvironment.setFontScale(1.3f)
-        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        controllers += controller
-        controller.get().setContent {
-            NexusTheme(THEMES[0]) {
-                CompositionLocalProvider(LocalUi provides ui) {
-                    Box(Modifier.width(360.dp).height(2400.dp)) {
-                        StatsPage(route, viewOverride = { views[it] })
+        fun saveTapShot(activity: ComponentActivity, name: String) {
+            if (!saveShots) return
+            val view = activity.window.decorView
+            val cropH = minOf(view.height, (800f * activity.resources.displayMetrics.density).toInt())
+            val full = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(full))
+            val cropped = Bitmap.createBitmap(full, 0, 0, view.width, cropH)
+            File(out, "$name.png").outputStream().use { cropped.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        fun waitLaidOut(activity: ComponentActivity, runs: FirstSongRuns): List<SemanticsNode> = found(
+            "laid-out first-song '${runs.leadIn}'",
+            diag = { seenWords(activity) },
+        ) {
+            settle(activity, 100)
+            val owner = composeRoot(activity.window.decorView)?.semanticsOwner ?: return@found null
+            val merged = nodes(owner.rootSemanticsNode)
+            if (merged.none { descriptions(it) == runs.sentence }) return@found null
+            val unmerged = nodes(owner.unmergedRootSemanticsNode)
+            val laidOut = unmerged.any { node ->
+                val action = node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action ?: return@any false
+                if (runs.leadIn !in words(node)) return@any false
+                val results = mutableListOf<TextLayoutResult>()
+                action.invoke(results)
+                results.isNotEmpty()
+            }
+            merged.takeIf { laidOut }
+        }
+
+        for (fontScale in listOf(1.0f, 1.3f)) {
+            val scaleTag = if (fontScale == 1.0f) "1.0x" else "1.3x"
+            RuntimeEnvironment.setFontScale(fontScale)
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(2400.dp).background(Theme.colors.base)) {
+                            StatsPage(route, viewOverride = { views[it] })
+                        }
                     }
                 }
             }
-        }
-        val todayNodes = found(
-            "Today page with first-song sentence and '${StatsWords.groups[1]}'",
-            diag = { seenWords(controller.get()) },
-        ) {
+            val density = controller.get().resources.displayMetrics.density
+
+            // 1. Opened on Today.
+            val todayNodes = waitLaidOut(controller.get(), longToday)
+            val renderedToday = assertTimePaintedInsideBounds("tap-today@$scaleTag", controller.get(), longToday, 360f * density, 2400f * density)
+            assertTrue("Today block below 6 tiles", renderedToday.boundsInRoot.top >= todayNodes.first { "3" in words(it) && "playlists" in words(it) }.boundsInRoot.bottom)
+            assertTrue("Today block above Top artists", renderedToday.boundsInRoot.bottom <= todayNodes.first { words(it) == StatsWords.groups[1] }.boundsInRoot.top + 0.5f)
+            assertTrue("Today About carries 30-second sentence", todayNodes.any { LOOKBACK_ABOUT in words(it) })
+            saveTapShot(controller.get(), "tap-01-today-$scaleTag")
+
+            // 2. Tap All time.
+            todayNodes.first { words(it) == StatsWords.periods[StatsWords.all] }.config[SemanticsActions.OnClick].action!!.invoke()
+            val allTimeNodes = waitLaidOut(controller.get(), allTimeRuns)
+            assertTrue("All time filter chip 'Everything' appeared after tap", allTimeNodes.any { words(it) == "Everything" })
+            assertFalse("no stale Today line after tapping All time", allTimeNodes.any { "First song today:" in descriptions(it) })
+            val renderedAllTime = assertTimePaintedInsideBounds("tap-alltime@$scaleTag", controller.get(), allTimeRuns, 360f * density, 2400f * density)
+            assertTrue("All time block below 6 tiles", renderedAllTime.boundsInRoot.top >= allTimeNodes.first { "3" in words(it) && "playlists" in words(it) }.boundsInRoot.bottom)
+            assertTrue("All time block above Top artists", renderedAllTime.boundsInRoot.bottom <= allTimeNodes.first { words(it) == StatsWords.groups[1] }.boundsInRoot.top + 0.5f)
+            assertTrue("All time About carries 30-second sentence", allTimeNodes.any { LOOKBACK_ABOUT in words(it) })
+            saveTapShot(controller.get(), "tap-02-alltime-$scaleTag")
+
+            // 3. Tap This week (firstSong = null).
+            allTimeNodes.first { words(it) == StatsWords.periods[1] }.config[SemanticsActions.OnClick].action!!.invoke()
+            val weekNodes = found("This week with no first-song block", diag = { seenWords(controller.get()) }) {
+                settle(controller.get(), 100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                list.takeIf { it.none { n -> "First song" in descriptions(n) || "First song" in words(n) } && it.none { n -> words(n) == "Everything" } }
+            }
+            assertTrue("This week About still carries 30-second sentence when no song qualifies", weekNodes.any { LOOKBACK_ABOUT in words(it) })
+            saveTapShot(controller.get(), "tap-03-week-$scaleTag")
+
+            // 4. Tap This month.
+            weekNodes.first { words(it) == StatsWords.periods[2] }.config[SemanticsActions.OnClick].action!!.invoke()
+            val monthNodes = waitLaidOut(controller.get(), monthRuns)
+            val renderedMonth = assertTimePaintedInsideBounds("tap-month@$scaleTag", controller.get(), monthRuns, 360f * density, 2400f * density)
+            assertTrue("This month block below 6 tiles", renderedMonth.boundsInRoot.top >= monthNodes.first { "3" in words(it) && "playlists" in words(it) }.boundsInRoot.bottom)
+            assertTrue("This month block above Top artists", renderedMonth.boundsInRoot.bottom <= monthNodes.first { words(it) == StatsWords.groups[1] }.boundsInRoot.top + 0.5f)
+            assertTrue("This month About carries 30-second sentence", monthNodes.any { LOOKBACK_ABOUT in words(it) })
+            saveTapShot(controller.get(), "tap-04-month-$scaleTag")
+
+            // 5. Tap back to Today.
+            monthNodes.first { words(it) == StatsWords.periods[0] }.config[SemanticsActions.OnClick].action!!.invoke()
+            val backNodes = waitLaidOut(controller.get(), longToday)
+            assertFalse("no stale This month line after tapping back to Today", backNodes.any { "First song this month:" in descriptions(it) })
+            assertTimePaintedInsideBounds("tap-back-today@$scaleTag", controller.get(), longToday, 360f * density, 2400f * density)
+            saveTapShot(controller.get(), "tap-05-back-today-$scaleTag")
+
+            controller.pause().stop().destroy()
             frames(100)
-            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
-            val list = nodes(root)
-            list.takeIf { it.any { n -> descriptions(n) == longToday.sentence } && it.any { n -> words(n) == StatsWords.groups[1] } }
         }
-        val lastTile = todayNodes.first { "3" in words(it) && "playlists" in words(it) }
-        val topArtists = todayNodes.first { words(it) == StatsWords.groups[1] }
-        val density = controller.get().resources.displayMetrics.density
-        val renderedToday = assertTimePaintedInsideBounds("page-today@1.3x", controller.get(), longToday, 360f * density, 2400f * density)
-
-        assertTrue("first-song block sits below the 6 figure tiles", renderedToday.boundsInRoot.top >= lastTile.boundsInRoot.bottom)
-        assertTrue("first-song block sits above Top artists without overlapping", renderedToday.boundsInRoot.bottom <= topArtists.boundsInRoot.top + 0.5f)
-        assertTrue("look-back Today About carries 30-second sentence", todayNodes.any { LOOKBACK_ABOUT in words(it) })
-
-        // Switch to "All time": time run changes to the longer All time date and stays painted inside bounds.
-        todayNodes.first { words(it) == StatsWords.periods[StatsWords.all] }.config[SemanticsActions.OnClick].action!!.invoke()
-        val allTimeNodes = found(
-            "All time first-song sentence",
-            diag = { seenWords(controller.get()) },
-        ) {
-            frames(100)
-            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
-            val list = nodes(root)
-            list.takeIf { it.any { n -> descriptions(n) == allTimeRuns.sentence } }
-        }
-        assertTimePaintedInsideBounds("page-alltime@1.3x", controller.get(), allTimeRuns, 360f * density, 2400f * density)
-
-        // Switch to "This week" (firstSong = null): no first-song block emitted, look-back About still carries 30-second note.
-        allTimeNodes.first { words(it) == StatsWords.periods[1] }.config[SemanticsActions.OnClick].action!!.invoke()
-        frames(300)
-        val weekRoot = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
-        val weekNodes = nodes(weekRoot)
-        assertFalse(
-            "first-song block omitted when absent",
-            weekNodes.any { "First song" in descriptions(it) || "First song" in words(it) },
-        )
-        assertTrue(
-            "look-back About still carries 30-second sentence when no song qualifies",
-            weekNodes.any { LOOKBACK_ABOUT in words(it) },
-        )
     }
 
     @Test
