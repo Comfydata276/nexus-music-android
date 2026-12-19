@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -71,12 +71,16 @@ fun Shelf(
             contentPadding = PaddingValues(horizontal = Theme.dimens.pagePad),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(cards, key = { "${it.kind}/${it.id}" }, contentType = { it.kind }) { card ->
+            itemsIndexed(
+                cards,
+                key = { index, card -> if (card.id.isNotEmpty()) "${card.kind}/${card.id}" else "${card.kind}/#$index" },
+                contentType = { _, card -> card.kind },
+            ) { _, card ->
                 MediaCard(
                     card,
-                    onClick = { onOpen(card) },
+                    onClick = if (card.id.isNotEmpty()) ({ onOpen(card) }) else null,
                     modifier = Modifier.width(cardWidth),
-                    onPlay = onPlay?.takeIf { playable(card) }?.let { play -> { play(card) } },
+                    onPlay = onPlay?.takeIf { card.id.isNotEmpty() && playable(card) }?.let { play -> { play(card) } },
                     adds = adds,
                     playLabel = playLabel?.invoke(card),
                 )

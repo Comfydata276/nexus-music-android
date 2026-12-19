@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -64,7 +65,7 @@ val LocalCardMenu = androidx.compose.runtime.staticCompositionLocalOf<((CardData
 @Composable
 fun MediaCard(
     card: CardData,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     onPlay: (() -> Unit)? = null,
@@ -80,27 +81,35 @@ fun MediaCard(
     // A long press opens the card's menu (Windows' right-click on a card), where the shell
     // gives one.
     val cardMenu = LocalCardMenu.current
-    // (Not for something that isn't in the library, whose picture is a web address: there is
-    // nothing of it to play or queue.)
-    val onLongClick = onLongClick ?: cardMenu?.let { menu -> { menu(card) } }.takeIf { card.kind != CardKind.GENRE && !card.web }
+    // (Not for something that isn't in the library, whose picture is a web address, or an
+    // unmatched stats card with no id: there is nothing of it to play or queue.)
+    val onLongClick = (onLongClick ?: cardMenu?.let { menu -> { menu(card) } }.takeIf { card.kind != CardKind.GENRE && !card.web && card.id.isNotEmpty() })
+        .takeIf { onClick != null }
     if (card.kind == CardKind.GENRE) {
-        Box(
+        Column(
             modifier
-                .height(96.dp)
+                .heightIn(min = 96.dp)
                 .clip(shape)
                 .background(colors.raised)
                 .border(1.dp, colors.line, shape)
-                .whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
-                .semantics(mergeDescendants = true) { role = Role.Button }
+                .then(if (onClick != null) Modifier.whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) } else Modifier)
+                .semantics(mergeDescendants = true) { if (onClick != null) role = Role.Button }
                 .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            BasicText(card.title, style = Theme.type.tile.copy(color = colors.text), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            BasicText(
+                card.title,
+                Modifier.padding(bottom = if (card.subtitle.isNotEmpty()) 8.dp else 0.dp),
+                style = Theme.type.tile.copy(color = colors.text),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (card.subtitle.isNotEmpty()) {
                 BasicText(
                     card.subtitle,
-                    Modifier.align(Alignment.BottomStart),
                     style = Theme.type.caption.copy(color = colors.muted),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -110,8 +119,8 @@ fun MediaCard(
     Column(
         modifier
             .clip(shape)
-            .whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) }
-            .semantics(mergeDescendants = true) { role = Role.Button }
+            .then(if (onClick != null) Modifier.whenContentInteractive { combinedClickable(onLongClick = onLongClick, onClick = onClick) } else Modifier)
+            .semantics(mergeDescendants = true) { if (onClick != null) role = Role.Button }
             .padding(bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
