@@ -1,7 +1,6 @@
 package org.medianexus.music.ui.stats
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -23,41 +21,132 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.medianexus.music.R
+import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.AccountListening
+import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.HeldWords
 import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.ui.downloads.RowMark
+import org.medianexus.music.ui.downloads.rememberDownloadMarks
+import org.medianexus.music.ui.downloads.rowMark
 import org.medianexus.music.ui.held.openHeld
+import org.medianexus.music.ui.lists.LARGE_TYPE
+import org.medianexus.music.ui.parts.CardData
+import org.medianexus.music.ui.parts.CardKind
 import org.medianexus.music.ui.parts.Chip
 import org.medianexus.music.ui.parts.ChipRow
+import org.medianexus.music.ui.parts.Refreshable
 import org.medianexus.music.ui.parts.SectionTitle
+import org.medianexus.music.ui.parts.Shelf
 import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.TitleBar
+import org.medianexus.music.ui.parts.TrackRow
+import org.medianexus.music.ui.parts.TrackRowData
+import org.medianexus.music.ui.parts.clock
+import org.medianexus.music.ui.player.paintedListPlayback
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.SongMenu
+import org.medianexus.music.ui.shell.likedSongs
 import org.medianexus.music.ui.shell.rememberPageFeed
 import org.medianexus.music.ui.theme.Theme
+
+internal fun statsSourceKey(period: Int): String = "stats-$period"
+
+/** Returns the single element matching [predicate], or null if none or more than one match
+ *  (matching Windows' `stats::unique`). */
+internal fun <T> uniqueMatch(rows: Iterable<T>, predicate: (T) -> Boolean): T? {
+    var found: T? = null
+    for (row in rows) {
+        if (predicate(row)) {
+            if (found != null) return null
+            found = row
+        }
+    }
+    return found
+}
+
+/** Windows' album card subtitle: `"<starts> • <artist>"`, or `"<starts>"` when artist is blank. */
+internal fun statsAlbumSubtitle(row: ListeningOverview.Rank): String =
+    if (row.detail.isBlank()) row.starts else "${row.starts} • ${row.detail}"
+
+internal fun statsSongSubtitle(row: ListeningOverview.Rank): String =
+    listOf(row.detail, row.album).filter(String::isNotBlank).joinToString(" • ")
+
+/** Earliest recorded play time across any loaded period for [scope], so year filters stay steady
+ *  while switching to "All time" (matching Windows' `previous` overview). */
+internal fun statsFirstMs(
+    pages: Map<Int, AccountListening.Page>,
+    scope: AppScope?,
+    all: Int,
+    overview: ListeningOverview?,
+    online: Boolean,
+    capable: Boolean,
+    held: Boolean,
+): Long? {
+    if (!online || !capable || held || scope == null) return null
+    return pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs
+        ?: overview?.firstMs
+        ?: pages.values.firstNotNullOfOrNull { it.takeIf { p -> p.scope == scope }?.stats?.firstMs }
+}
+
+/** The top notice shown above the figures: a refresh error supersedes the partial-cap note
+ *  (matching Windows' `pages::stats_page`). */
+internal fun statsNotice(error: String?, overview: ListeningOverview?): String? = when {
+    overview == null -> null
+    error != null -> error
+    overview.starts > 0L -> overview.partial
+    else -> null
+}
+
+/** The standalone centered message shown when there are no figures (loading, error, account state,
+ *  or empty period). */
+internal fun statsEmpty(status: String?, overview: ListeningOverview?, period: Int): String? = when {
+    overview != null && overview.starts == 0L -> StatsWords.empty(period)
+    overview == null -> status
+    else -> null
+}
+
+private data class StatsMatches(
+    val songsByKey: Map<String, Song> = emptyMap(),
+    val playableTracks: List<Song> = emptyList(),
+    val playableIndexByKey: Map<String, Int> = emptyMap(),
+    val artistsByName: Map<String, Artist> = emptyMap(),
+    val albumsById: Map<String, Album> = emptyMap(),
+    val albumsByRank: Map<Pair<String, String>, Album> = emptyMap(),
+)
 
 @Composable
 fun StatsPage(route: Route.Stats) {
@@ -76,8 +165,10 @@ fun StatsPage(route: Route.Stats) {
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && online
     val overview = page?.stats?.takeIf { online && capable && !held }
     val all = StatsWords.all
-    val first = pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs ?: overview?.firstMs
+    val first = statsFirstMs(pages, scope, all, overview, online, capable, held)
     val filters = remember(first) { StatsCalendar().filters(first) }
+    var refreshing by remember { mutableStateOf(false) }
+    val work = rememberCoroutineScope()
 
     // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
     // start the timed read again. M3.)
@@ -104,69 +195,201 @@ fun StatsPage(route: Route.Stats) {
         !session.statsOverview -> StatsWords["update_server"]
         page?.words != null -> page.words
         overview == null -> StatsWords["checking"]
-        overview.starts == 0L -> StatsWords.empty(period)
         else -> null
     }
+    val notice = if (held) null else statsNotice(page?.words, overview)
+    val empty = if (held) null else statsEmpty(status, overview, period)
+
     val playlists = if (visible && overview?.playlists?.isNotEmpty() == true) {
         rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
     } else emptyMap()
     val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
-    val rankedSongs = overview?.songs.orEmpty()
-    val tracks by produceState(emptyList<Song>(), library, rankedSongs) {
-        value = emptyList()
-        if (library != null && rankedSongs.isNotEmpty()) value = withContext(Dispatchers.Default) {
-            val ids = rankedSongs.mapTo(HashSet()) { it.key }
-            val songs = library.songs
-            val found = HashMap<String, Song>()
-            for (i in 0 until songs.size) {
-                val id = songs.id(i)
-                if (ids.remove(id)) found[id] = songs.song(i)
-                if (ids.isEmpty()) break
+    val matches by produceState(StatsMatches(), library, overview) {
+        value = StatsMatches()
+        if (library != null && overview != null && overview.starts > 0L) value = withContext(Dispatchers.Default) {
+            val songsByKey = HashMap<String, Song>()
+            if (overview.songs.isNotEmpty()) {
+                val ids = overview.songs.mapTo(HashSet()) { it.key }
+                val table = library.songs
+                for (i in 0 until table.size) {
+                    val id = table.id(i)
+                    if (ids.remove(id)) songsByKey[id] = table.song(i)
+                    if (ids.isEmpty()) break
+                }
             }
-            rankedSongs.mapNotNull { found[it.key] }
+            val playableTracks = ArrayList<Song>(songsByKey.size)
+            val playableIndexByKey = HashMap<String, Int>(songsByKey.size)
+            for (row in overview.songs) {
+                val song = songsByKey[row.key] ?: continue
+                playableIndexByKey[row.key] = playableTracks.size
+                playableTracks += song
+            }
+            val artistsByName = HashMap<String, Artist>()
+            for (row in overview.artists) {
+                uniqueMatch(library.artists) { it.name == row.name }?.let { artistsByName[row.name] = it }
+            }
+            val albumsByRank = HashMap<Pair<String, String>, Album>()
+            val albumsById = HashMap<String, Album>()
+            for (row in overview.albums) {
+                uniqueMatch(library.albums) { it.name == row.name && it.artistLabel == row.detail }?.let { album ->
+                    albumsByRank[row.name to row.detail] = album
+                    albumsById[album.id] = album
+                }
+            }
+            StatsMatches(songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank)
+        }
+    }
+
+    val likedSet = likedSongs()
+    val marks = rememberDownloadMarks()
+    val playback = paintedListPlayback()
+    val sourceKey = statsSourceKey(period)
+    val rowFrom = remember(playback.from, matches.playableTracks, sourceKey) {
+        playback.from.placedOnPage(sourceKey, matches.playableTracks.size) { matches.playableTracks[it].id }
+    }
+    val large = LocalDensity.current.fontScale >= LARGE_TYPE
+    val groups = StatsWords.groups
+
+    val artistCards = remember(overview?.artists, matches.artistsByName) {
+        overview?.artists.orEmpty().map { row ->
+            val known = matches.artistsByName[row.name]
+            CardData(CardKind.ARTIST, known?.id.orEmpty(), row.name, row.starts, known?.coverArt.orEmpty())
+        }
+    }
+    val albumCards = remember(overview?.albums, matches.albumsByRank) {
+        overview?.albums.orEmpty().map { row ->
+            val known = matches.albumsByRank[row.name to row.detail]
+            CardData(CardKind.ALBUM, known?.id.orEmpty(), row.name, statsAlbumSubtitle(row), known?.coverArt.orEmpty())
+        }
+    }
+    val playlistCards = remember(overview?.playlists, playlists) {
+        overview?.playlists.orEmpty().map { row ->
+            val known = playlists[row.key]
+            CardData(
+                CardKind.PLAYLIST,
+                known?.id.orEmpty(),
+                known?.name ?: StatsWords["unnamed_playlist"],
+                row.starts,
+                known?.coverArt.orEmpty(),
+            )
+        }
+    }
+    val genreCards = remember(overview?.genres) {
+        overview?.genres.orEmpty().map { row ->
+            CardData(CardKind.GENRE, "", row.name, row.starts)
+        }
+    }
+
+    val onRefresh: () -> Unit = {
+        if (nexus != null && scope != null && online && capable && !held && !refreshing) {
+            refreshing = true
+            work.launch {
+                try {
+                    nexus.listening.read(scope, period, checkRevision = false)
+                } finally {
+                    refreshing = false
+                }
+            }
         }
     }
 
     Column(Modifier.fillMaxSize()) {
         TitleBar(StatsWords["title"], onBack = ui.navigator::backPressed)
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-            item(key = "periods") {
-                StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })
-            }
-            if (period >= all) item(key = "filters") {
-                ChipRow(filters.map { it.first }, filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
-                    onChoose = { ui.waitingForServer(); period = filters[it].second })
-            }
-            if (status != null) item(key = "status") { Note(status) }
-            if (held) item(key = "answer") {
-                TextButton(HeldWords.answer, onClick = { openHeld(ui.graph) }, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp))
-            }
-            if (overview != null && overview.starts > 0L) {
-                item(key = "figures") { Figures(overview.figures) }
-                overview.partial?.let { item(key = "partial") { Note(it) } }
-                item(key = "about") { Note(StatsWords["about"]) }
-                val groups = StatsWords.groups
-                ranking("songs", groups[0], overview.songs, open = { row ->
-                    val index = tracks.indexOfFirst { it.id == row.key }
-                    if (index < 0) null else ({ ui.play(tracks, index, groups[0], route.key) })
-                })
-                ranking("artists", groups[1], overview.artists, open = { row ->
-                    library?.artists?.firstOrNull { it.name == row.name }?.let { artist ->
-                        { ui.open(Route.Artist(artist.id, artist.name, artist.coverArt)) }
+        Refreshable(refreshing, onRefresh) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                item(key = "periods") {
+                    StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })
+                }
+                if (period >= all) item(key = "filters") {
+                    ChipRow(
+                        filters.map { it.first },
+                        filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
+                        onChoose = { ui.waitingForServer(); period = filters[it].second },
+                    )
+                }
+                if (notice != null) item(key = "notice") { Note(notice) }
+                if (held) {
+                    item(key = "held") { Note(HeldWords.stats) }
+                    item(key = "answer") {
+                        TextButton(HeldWords.answer, onClick = { openHeld(ui.graph) }, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp))
                     }
-                })
-                ranking("albums", groups[2], overview.albums, open = { row ->
-                    library?.albums?.firstOrNull { it.name == row.name && it.artistLabel == row.detail }?.let { album ->
-                        { ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt)) }
+                }
+                if (empty != null) item(key = "empty") { EmptyNote(empty) }
+                if (overview != null && overview.starts > 0L) {
+                    item(key = "figures") { Figures(overview.figures) }
+                    if (artistCards.isNotEmpty()) item(key = "artists", contentType = "shelf") {
+                        Shelf(
+                            groups[1],
+                            artistCards,
+                            onOpen = { card ->
+                                matches.artistsByName[card.title]?.let { artist ->
+                                    ui.open(Route.Artist(artist.id, artist.name, artist.coverArt))
+                                }
+                            },
+                            cardWidth = 128.dp,
+                        )
                     }
-                })
-                ranking("playlists", groups[3], overview.playlists,
-                    name = { playlists[it.key]?.name ?: StatsWords["unnamed_playlist"] },
-                    open = { row -> playlists[row.key]?.let { playlist ->
-                        { ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt)) }
-                    } },
-                )
-                ranking("genres", StatsWords["top_genres"], overview.genres, open = { null })
+                    if (overview.songs.isNotEmpty()) {
+                        item(key = "songs-heading", contentType = "title") { SectionTitle(groups[0]) }
+                        itemsIndexed(overview.songs, key = { index, row -> "song/$index/${row.key}" }, contentType = { _, _ -> "song" }) { index, row ->
+                            val matched = matches.songsByKey[row.key]
+                            val playIndex = matches.playableIndexByKey[row.key]
+                            val current = matched != null && playIndex != null && rowFrom.isRow(sourceKey, playIndex, matched.id)
+                            val track = TrackRowData(
+                                id = matched?.id.orEmpty(),
+                                title = row.name,
+                                artist = statsSongSubtitle(row),
+                                cover = matched?.coverArt.orEmpty(),
+                                number = (index + 1).toString(),
+                                duration = matched?.duration?.takeIf { it > 0 }?.let(::clock).orEmpty(),
+                                liked = matched != null && matched.id in likedSet,
+                                current = current,
+                                paused = current && playback.from.paused,
+                            )
+                            TrackRow(
+                                track,
+                                onClick = if (matched != null && playIndex != null) ({ ui.play(matches.playableTracks, playIndex, groups[0], sourceKey) }) else null,
+                                onMore = matched?.let { song -> { ui.menu = SongMenu(song) } },
+                                showCover = true,
+                                showNumber = true,
+                                showDuration = matched != null && matched.duration > 0,
+                                mark = if (matched != null) marks.rowMark(matched) else RowMark.NONE,
+                                note = row.starts,
+                                titleLines = if (large) 2 else 1,
+                                queueSong = matched,
+                            )
+                        }
+                    }
+                    if (albumCards.isNotEmpty()) item(key = "albums", contentType = "shelf") {
+                        Shelf(
+                            groups[2],
+                            albumCards,
+                            onOpen = { card ->
+                                matches.albumsById[card.id]?.let { album ->
+                                    ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt))
+                                }
+                            },
+                        )
+                    }
+                    if (playlistCards.isNotEmpty()) item(key = "playlists", contentType = "shelf") {
+                        Shelf(
+                            groups[3],
+                            playlistCards,
+                            onOpen = { card ->
+                                playlists[card.id]?.let { playlist ->
+                                    ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt))
+                                }
+                            },
+                        )
+                    }
+                    if (genreCards.isNotEmpty()) item(key = "genres", contentType = "shelf") {
+                        Shelf(StatsWords["top_genres"], genreCards, onOpen = {}, cardWidth = 160.dp)
+                    }
+                    item(key = "about-heading", contentType = "title") {
+                        SectionTitle(stringResource(R.string.about), Modifier.padding(top = 8.dp))
+                    }
+                    item(key = "about") { Note(StatsWords["about"]) }
+                }
             }
         }
     }
@@ -181,26 +404,6 @@ internal fun StatsPeriods(selected: Int, onChoose: (Int) -> Unit) {
     ) {
         StatsWords.periods.forEachIndexed { index, name ->
             Chip(name, selected = index == selected, onClick = { onChoose(index) })
-        }
-    }
-}
-
-private fun LazyListScope.ranking(
-    key: String,
-    title: String,
-    rows: List<ListeningOverview.Rank>,
-    name: (ListeningOverview.Rank) -> String = { it.name },
-    open: (ListeningOverview.Rank) -> (() -> Unit)?,
-) {
-    if (rows.isEmpty()) return
-    item(key = "$key-heading") { SectionTitle(title) }
-    itemsIndexed(rows, key = { index, _ -> "$key/$index" }) { _, row ->
-        val action = open(row)
-        val click = if (action != null) Modifier.clickable(onClick = action) else Modifier
-        Column(Modifier.fillMaxWidth().then(click).padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
-            BasicText(name(row), style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-            val subtitle = listOf(row.detail, row.album, row.starts).filter(String::isNotBlank).joinToString(" · ")
-            BasicText(subtitle, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
         }
     }
 }
@@ -230,7 +433,7 @@ private fun Figure(value: String, label: String, modifier: Modifier) {
             .background(Theme.colors.raised)
             .semantics(mergeDescendants = true) {}
             .padding(start = 18.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp, androidx.compose.ui.Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
     ) {
         BasicText(value, style = Theme.type.hero.copy(color = Theme.colors.text, fontSize = 28.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         BasicText(label, style = Theme.type.rowDetail.copy(color = Theme.colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -239,5 +442,24 @@ private fun Figure(value: String, label: String, modifier: Modifier) {
 
 @Composable
 private fun Note(text: String) {
-    BasicText(text, Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = Theme.colors.muted))
+    BasicText(
+        text,
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        style = Theme.type.body.copy(color = Theme.colors.muted),
+    )
+}
+
+@Composable
+private fun EmptyNote(text: String) {
+    BasicText(
+        text,
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 32.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        style = Theme.type.body.copy(color = Theme.colors.muted, textAlign = TextAlign.Center),
+    )
 }
