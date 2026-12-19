@@ -188,6 +188,23 @@ internal object HabitFixtures {
         },
     )
 
+    /** Active month with both links (`1–30 Apr 2024`) from core's `month_links` test. */
+    val aprilWithBothLinksChart = HabitChart(
+        title = "Song starts by day",
+        range = "1–30 Apr 2024",
+        scale = "Full height · 4 starts",
+        previous = MonthLink("Previous month", "2024-03"),
+        next = MonthLink("Next month", "2024-05"),
+        bars = List(30) { index ->
+            val day = index + 1
+            val date = java.time.LocalDate.of(2024, 4, day)
+            val wd = arrayOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[date.dayOfWeek.value - 1]
+            val tick = if (day in setOf(1, 8, 15, 22, 30)) day.toString() else ""
+            val (height, starts) = if (day == 15) 16 to "1 start" else 0 to "0 starts"
+            HabitBar(tick = tick, text = "$wd $day Apr 2024 · $starts", height = height, today = false)
+        },
+    )
+
     /** Active month with both links (`1–30 Apr 2024`) and a 2-out-of-3 43-step bar (`1–30 Nov 2026`). */
     val twoOutOfThreeChart = HabitChart(
         title = "Song starts by day",

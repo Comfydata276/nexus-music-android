@@ -37,7 +37,7 @@ internal data class HabitBarGeometry(
     val barHeight: Float get() = barBottom - barTop
 }
 internal data class TickInput(val slotIndex: Int, val label: String, val width: Float)
-internal data class PlacedTick(val slotIndex: Int, val label: String, val left: Float, val right: Float, val row: Int)
+internal data class PlacedTick(val slotIndex: Int, val label: String, val left: Float, val right: Float, val row: Int, val inputIndex: Int = -1)
 internal data class TickLayout(val ticks: List<PlacedTick>, val rowCount: Int)
 internal data class ButtonRect(val left: Float, val top: Float, val width: Float, val height: Float) {
     val right: Float get() = left + width
@@ -105,9 +105,10 @@ internal fun layoutTicks(inputs: List<TickInput>, slots: List<HabitSlot>, plotWi
 internal fun layoutMonthButtons(
     availableWidth: Float, previousWidth: Float?, previousHeight: Float?,
     nextWidth: Float?, nextHeight: Float?, gap: Float = HABIT_BUTTON_GAP_DP, minSize: Float = HABIT_BUTTON_MIN_DP,
+    showPrevious: Boolean = previousWidth != null, showNext: Boolean = nextWidth != null,
 ): MonthButtonLayout {
-    val prev = if (previousWidth != null && previousHeight != null) maxOf(previousWidth, minSize) to maxOf(previousHeight, minSize) else null
-    val next = if (nextWidth != null && nextHeight != null) maxOf(nextWidth, minSize) to maxOf(nextHeight, minSize) else null
+    val prev = if (showPrevious && previousWidth != null && previousHeight != null) maxOf(previousWidth, minSize) to maxOf(previousHeight, minSize) else null
+    val next = if (showNext && nextWidth != null && nextHeight != null) maxOf(nextWidth, minSize) to maxOf(nextHeight, minSize) else null
     val cap = availableWidth.coerceAtLeast(0f)
     return when {
         prev != null && next != null -> {

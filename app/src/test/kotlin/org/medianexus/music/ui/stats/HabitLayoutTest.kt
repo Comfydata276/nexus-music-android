@@ -2,6 +2,7 @@ package org.medianexus.music.ui.stats
 
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -337,6 +338,92 @@ class HabitLayoutTest {
         assertEquals(1, chart.bars[1].height)
         assertFalse(chart.bars[1].today)
         assertEquals("Custom notice — kept verbatim.", unusual.habitsNote)
+    }
+
+    @Test
+    fun stackedMonthButtonsKeepSlotWhenEitherHidden() {
+        for (available in listOf(328f, 288f)) {
+            val prevW = 225f
+            val prevH = 54f
+            val nextW = 176f
+            val nextH = 54f
+            val both = layoutMonthButtons(available, prevW, prevH, nextW, nextH, showPrevious = true, showNext = true)
+            assertTrue("stacked at $available", both.stacked)
+            val prevBoth = assertNotNullAndGet(both.previous)
+            val nextBoth = assertNotNullAndGet(both.next)
+
+            // Hide Previous: Next stays on row 2 at the exact same bounds and totalHeight.
+            val noPrev = layoutMonthButtons(available, prevW, prevH, nextW, nextH, showPrevious = false, showNext = true)
+            assertNull(noPrev.previous)
+            assertTrue(noPrev.stacked)
+            assertEquals(nextBoth, noPrev.next)
+            assertEquals(both.totalHeight, noPrev.totalHeight, 0f)
+
+            // Hide Next: Previous stays on row 1 at the exact same bounds and totalHeight.
+            val noNext = layoutMonthButtons(available, prevW, prevH, nextW, nextH, showPrevious = true, showNext = false)
+            assertNull(noNext.next)
+            assertTrue(noNext.stacked)
+            assertEquals(prevBoth, noNext.previous)
+            assertEquals(both.totalHeight, noNext.totalHeight, 0f)
+        }
+    }
+
+    @Test
+    fun ticksCarryOriginalInputIndexAcrossBlanks() {
+        val slots = layoutSlots(328f, 7)
+        val inputs = listOf(
+            TickInput(0, "", 0f),
+            TickInput(1, "Tue", 24f),
+            TickInput(2, "   ", 10f),
+            TickInput(99, "OutOfRange", 30f),
+            TickInput(6, "Sun", 24f),
+        )
+        val layout = layoutTicks(inputs, slots, 328f)
+        assertEquals(listOf("Tue", "Sun"), layout.ticks.map { it.label })
+        assertEquals(listOf(1, 4), layout.ticks.map { it.inputIndex })
+    }
+
+    @Test
+    fun missingBarsFailsDecoding() {
+        val missingBarsJson =
+            """{"title":"Song starts by day","range":"31 Aug 2026","scale":"Full height · 2 starts","previous":null,"next":null}"""
+        for (decoder in listOf(json, Json { ignoreUnknownKeys = true })) {
+            val failed = runCatching { decoder.decodeFromString<HabitChart>(missingBarsJson) }.exceptionOrNull()
+            assertTrue("missing 'bars' must fail decoding (got $failed)", failed is SerializationException)
+        }
+    }
+
+    @Test
+    fun fixturesMatchCoreWordingAndLinkRules() {
+        val dayPattern = Regex("""^(Today, )?(Mon|Tue|Wed|Thu|Fri|Sat|Sun) [1-9][0-9]? (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} · [0-9,]+ starts?$""")
+        val dayCharts = listOf(
+            HabitFixtures.weekCrossingNewYearChart,
+            HabitFixtures.thisMonthDayChart,
+            HabitFixtures.thirtyOneDayMonthChart,
+            HabitFixtures.aprilWithBothLinksChart,
+            HabitFixtures.oneDayFirstMonthChart,
+            HabitFixtures.leapDayChart,
+            HabitFixtures.midMonthPartialChart,
+            HabitFixtures.quietMonthChart,
+            HabitFixtures.twoOutOfThreeChart,
+            HabitFixtures.lastMonthChart,
+        )
+        for (chart in dayCharts) {
+            for (bar in chart.bars) {
+                assertTrue("core date wording for '${chart.range}': '${bar.text}'", dayPattern.matches(bar.text))
+                assertEquals("Today prefix matches bar.today in '${chart.range}': '${bar.text}'", bar.today, bar.text.startsWith("Today, "))
+            }
+            if (chart.bars.any { it.today }) {
+                assertNull("month containing today cannot offer Next link: ${chart.range}", chart.next)
+            }
+        }
+        assertEquals("Thu 3 Dec 2026 · 1 start", HabitFixtures.thisMonthDayChart.bars[2].text)
+        assertEquals("Today, Sun 20 Dec 2026 · 0 starts", HabitFixtures.thisMonthDayChart.bars[19].text)
+        assertEquals("Today, Tue 31 Aug 2027 · 0 starts", HabitFixtures.thirtyOneDayMonthChart.bars[30].text)
+        assertNull(HabitFixtures.thirtyOneDayMonthChart.next)
+        assertEquals("Mon 2 Nov 2026 · 2 starts", HabitFixtures.twoOutOfThreeChart.bars[1].text)
+        assertNull(HabitFixtures.twoOutOfThreeChart.previous)
+        assertEquals("Mon 15 Apr 2024 · 1 start", HabitFixtures.aprilWithBothLinksChart.bars[14].text)
     }
 
     private fun assertTicksValid(layout: TickLayout, plotWidth: Float, minGap: Float) {
