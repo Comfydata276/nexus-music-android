@@ -37,6 +37,9 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
     private val controllers = HashSet<Any>()
     private val seen = MutableStateFlow(Seen(false, 0, 0))
     val state: StateFlow<Seen> = seen.asStateFlow()
+    private val firstRead = MutableStateFlow(false)
+    /** True once the initial read of Android Auto's provider has finished (whatever its outcome). */
+    val settled: StateFlow<Boolean> = firstRead.asStateFlow()
 
     /** Recap distinguishes absence of evidence from an answer of no connection. */
     fun recordedConnection(): Boolean? = synchronized(lock) {
@@ -95,6 +98,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         }
         retry = next?.let { later(it, again) }
         reads++
+        firstRead.value = true
     }
 
     /** Reads whose outcome has been taken, and the next planned (for the tests). */

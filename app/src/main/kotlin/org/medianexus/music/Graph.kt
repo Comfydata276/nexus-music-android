@@ -795,6 +795,7 @@ class Graph(
     init {
         quietMedia3(BuildConfig.DEBUG)
         carLog.processBegan(android.os.Process.getStartElapsedRealtime())
+        DebugHosts.load(context)
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }
@@ -833,7 +834,6 @@ class Graph(
         }
         // A debug build logs what each download did (by song id; never an address).
         if (BuildConfig.DEBUG) org.medianexus.music.downloads.CrashPoints.log = { android.util.Log.d("NexusDownloads", it) }
-        DebugHosts.load(context)
         // The shared core, loaded now, off the main thread, so that it is there by the time
         // anything asks (core/Core.kt). And the person's changes to what is shared, made in
         // turn (see [choose]).

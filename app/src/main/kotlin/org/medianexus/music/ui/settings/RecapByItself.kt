@@ -6,6 +6,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
@@ -72,9 +73,27 @@ internal class RecapOffer {
 internal fun recapOffered(status: RecapStatus?): Boolean =
     status != null && status.readable && !status.confirmed && status.row != "accepted" && status.notice != null
 
-/** Whether Android Auto's car state allows the recap notice to open by itself: false while
- *  connected to the car, true when not connected or unknown (unknown behaves as today). */
-internal fun recapCarAllows(carConnected: Boolean?): Boolean = carConnected != true
+internal const val CAR_SETTLE_WAIT_MS = 2_000L
+
+/** Outcome of checking Android Auto's connection state before opening the recap notice by itself. */
+internal enum class RecapCarGate { BLOCK, WAIT_SETTLE, ALLOW }
+
+/** Pure decision for opening the recap notice by itself given Android Auto's state:
+ *  - connected (`true`): BLOCK (never open, never spend the once)
+ *  - not connected (`false`): ALLOW
+ *  - unknown (`null`) after the initial read settled or after [boundMs]: ALLOW (behaves as today)
+ *  - unknown (`null`) before the initial read settles and within [boundMs]: WAIT_SETTLE. */
+internal fun recapCarGate(
+    carConnected: Boolean?,
+    carSettled: Boolean,
+    unknownElapsedMs: Long = 0L,
+    boundMs: Long = CAR_SETTLE_WAIT_MS,
+): RecapCarGate = when {
+    carConnected == true -> RecapCarGate.BLOCK
+    carConnected == false -> RecapCarGate.ALLOW
+    carSettled || unknownElapsedMs >= boundMs -> RecapCarGate.ALLOW
+    else -> RecapCarGate.WAIT_SETTLE
+}
 
 @Composable
 internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boolean) {
@@ -83,11 +102,12 @@ internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boole
     val records by nexus.recordsNow.collectAsStateWithLifecycle()
     val held by nexus.held.collectAsStateWithLifecycle()
     val car by graph.car.state.collectAsStateWithLifecycle()
-    val carConnected = remember(car) { graph.car.recordedConnection() }
+    val carSettled by graph.car.settled.collectAsStateWithLifecycle()
+    val carConnected = remember(car, carSettled) { graph.car.recordedConnection() }
     val told = remember(nexus) { NexusRecapTold(nexus) }
     // After the sign-in form, its bar and the sign-in notice, as the held-history question waits.
     val signedIn = shown?.screen == "signed_in" && shown.notice == null && !formUp
-    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told, carConnected)
+    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told, carConnected, carSettled)
 }
 
 /** [first]: nothing of the sign-in's is in front, and the device records. [heldQuiet]: the
@@ -101,6 +121,7 @@ internal fun RecapNoticeByItself(
     place: HeldPlace,
     told: RecapNoticeTold,
     carConnected: Boolean? = null,
+    carSettled: Boolean = true,
 ) {
     LaunchedEffect(status, offer) { offer.says(status) }
     // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made
@@ -114,18 +135,24 @@ internal fun RecapNoticeByItself(
     if (status == null || !first) return
     val text = recapNoticeText(status)
     if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed, survivesRecreation = true)
-    if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up || !recapCarAllows(carConnected)) return
+    if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up || carConnected == true) return
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val latestCarConnected by rememberUpdatedState(carConnected)
+    val latestCarSettled by rememberUpdatedState(carSettled)
     LaunchedEffect(status.scope, offer, view, lifecycle) {
-        // In front, over the plain window, with nobody touching it (as the held-history question):
-        // a press meant for what was there never answers it.
+        // In front, over the plain window, with nobody touching it (as the held-history question),
+        // and after CarPresence's initial read settles (or CAR_SETTLE_WAIT_MS elapses): a press
+        // meant for what was there never answers it, and cold-starting in a car never spends the once.
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             withContext(Dispatchers.Main.immediate) {
                 var plain = 0
+                val settleStart = SystemClock.uptimeMillis()
                 while (plain < 2) {
                     delay(250)
-                    if (plainWindow(view) && place.handsOff(SystemClock.uptimeMillis())) plain++ else plain = 0
+                    val now = SystemClock.uptimeMillis()
+                    val gate = recapCarGate(latestCarConnected, latestCarSettled, now - settleStart)
+                    if (gate == RecapCarGate.ALLOW && plainWindow(view) && place.handsOff(now)) plain++ else plain = 0
                 }
                 offer.opens(status.scope)
             }

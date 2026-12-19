@@ -18,7 +18,6 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -77,6 +76,7 @@ class RecapByItselfTest {
     private val first = mutableStateOf(true)
     private val heldQuiet = mutableStateOf(true)
     private val carConnected = mutableStateOf<Boolean?>(null)
+    private val carSettled = mutableStateOf(true)
     private val made = mutableListOf<ActivityController<out ComponentActivity>>()
 
     private class RecreatingActivity : ComponentActivity() {
@@ -143,7 +143,7 @@ class RecapByItselfTest {
             NexusTheme(THEMES[0]) {
                 // (With Settings' row beside it, as About shows it, Read wired as the app wires it.)
                 if (read) RecordingSetting(status.value, told, seen = offer::seen)
-                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told, carConnected.value)
+                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told, carConnected.value, carSettled.value)
             }
         }
         frames()
@@ -295,12 +295,16 @@ class RecapByItselfTest {
         assertNull("not again by itself this run", dialog())
     }
 
-    /** RECAP-A1c (pure decision): connected blocks auto-open; not connected and unknown both allow. */
+    /** RECAP-A1c (pure decision): connected blocks; not connected allows; unknown waits while
+     *  unsettled within the bound, then allows once settled or after the bound. */
     @Test
     fun carStateDecisionBlocksConnectedAndAllowsNotConnectedOrUnknown() {
-        assertFalse("connected to Android Auto must block opening by itself", recapCarAllows(true))
-        assertTrue("not connected to Android Auto allows opening by itself", recapCarAllows(false))
-        assertTrue("unknown car state behaves as today (allows opening by itself)", recapCarAllows(null))
+        assertEquals(RecapCarGate.BLOCK, recapCarGate(carConnected = true, carSettled = true, unknownElapsedMs = 0L))
+        assertEquals(RecapCarGate.BLOCK, recapCarGate(carConnected = true, carSettled = false, unknownElapsedMs = CAR_SETTLE_WAIT_MS))
+        assertEquals(RecapCarGate.ALLOW, recapCarGate(carConnected = false, carSettled = true, unknownElapsedMs = 0L))
+        assertEquals(RecapCarGate.ALLOW, recapCarGate(carConnected = null, carSettled = true, unknownElapsedMs = 0L))
+        assertEquals(RecapCarGate.WAIT_SETTLE, recapCarGate(carConnected = null, carSettled = false, unknownElapsedMs = CAR_SETTLE_WAIT_MS - 1L))
+        assertEquals(RecapCarGate.ALLOW, recapCarGate(carConnected = null, carSettled = false, unknownElapsedMs = CAR_SETTLE_WAIT_MS))
     }
 
     /** RECAP-A1c: while a car is connected the notice does not open by itself and the once is not
@@ -414,5 +418,43 @@ class RecapByItselfTest {
         first.value = false
         frames()
         assertEquals(listOf("later", "hidden"), told.said)
+    }
+
+    /** RECAP-A1c: at cold start while the first car read has not yet settled (`carConnected = null`,
+     *  `carSettled = false`), the self-opening wait does not start. When the read answers connected,
+     *  the notice stays closed without spending the once and opens once the car leaves. */
+    @Test
+    fun coldStartWaitsForCarStateToSettleBeforeOpening() {
+        carConnected.value = null
+        carSettled.value = false
+        app()
+        status.value = offered()
+        frames(1_500)
+        assertNull("must not open before initial car read settles", dialog())
+
+        // Initial read answers connected: stays closed and does not spend the once.
+        carConnected.value = true
+        carSettled.value = true
+        frames(3_000)
+        assertNull("still closed once initial read answers connected", dialog())
+
+        // Car leaves: now opens through the normal wait.
+        carConnected.value = false
+        frames(2_000)
+        assertNotNull("opens after car leaves", dialog())
+    }
+
+    /** RECAP-A1c: if the car provider hangs past CAR_SETTLE_WAIT_MS at cold start, the notice falls
+     *  back to unknown and opens through the normal plain-window wait. */
+    @Test
+    fun coldStartFallsBackToUnknownAfterSettleBound() {
+        carConnected.value = null
+        carSettled.value = false
+        app()
+        status.value = offered()
+        frames(1_500)
+        assertNull("does not open before CAR_SETTLE_WAIT_MS bound", dialog())
+        frames(CAR_SETTLE_WAIT_MS + 1_500)
+        assertNotNull("falls back to unknown and opens after CAR_SETTLE_WAIT_MS bound", dialog())
     }
 }
