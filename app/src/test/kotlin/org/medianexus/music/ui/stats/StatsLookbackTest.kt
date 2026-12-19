@@ -22,6 +22,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.TimeUnit
@@ -101,6 +102,10 @@ class StatsLookbackTest {
     companion object {
         @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
         @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()
+
+        /** Matches core `stats::ABOUT_WITH_FIRST_SONG` (lookback.rs:1299 / stats.rs:57). */
+        private const val LOOKBACK_ABOUT =
+            "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song. The first song is the first one you listened to for 30 seconds or more."
     }
 
     private val app = RuntimeEnvironment.getApplication()
@@ -162,9 +167,10 @@ class StatsLookbackTest {
 
     private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
     private fun words(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.Text).orEmpty().joinToString(" ") { it.text }
+    private fun descriptions(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().joinToString(" ")
     private fun seenWords(activity: ComponentActivity): String =
         composeRoot(activity.window.decorView)?.semanticsOwner?.rootSemanticsNode?.let { root ->
-            nodes(root).map(::words).filter(String::isNotBlank).take(60).joinToString(" | ")
+            nodes(root).map { words(it).ifEmpty { descriptions(it) } }.filter(String::isNotBlank).take(60).joinToString(" | ")
         } ?: "<no compose root>"
 
     private fun textLayout(node: SemanticsNode): TextLayoutResult {
@@ -173,6 +179,69 @@ class StatsLookbackTest {
         val results = mutableListOf<TextLayoutResult>()
         action.invoke(results)
         return results.single()
+    }
+
+    /** Verifies via the child BasicText's real TextLayoutResult (not the merged TalkBack string)
+     *  that every character of [runs.time] is painted inside layout and viewport bounds without
+     *  ellipsis or clipping, and that TalkBack receives [runs.sentence]. */
+    private fun assertTimePaintedInsideBounds(
+        label: String,
+        activity: ComponentActivity,
+        runs: FirstSongRuns,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float,
+    ): SemanticsNode {
+        val owner = checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner
+        val merged = nodes(owner.rootSemanticsNode)
+        val accessible = merged.firstOrNull { descriptions(it) == runs.sentence }
+            ?: throw AssertionError("$label: TalkBack sentence missing (${seenWords(activity)})")
+
+        val unmerged = nodes(owner.unmergedRootSemanticsNode)
+        val textNode = unmerged.firstOrNull {
+            it.config.getOrNull(SemanticsActions.GetTextLayoutResult) != null && runs.leadIn in words(it)
+        } ?: throw AssertionError("$label: rendered first-song BasicText missing")
+
+        val rendered = words(textNode)
+        val at = rendered.indexOf(runs.time)
+        assertTrue("$label: time run '${runs.time}' must appear in rendered text '$rendered'", at >= 0)
+
+        val layout = textLayout(textNode)
+        assertFalse("$label: first-song block must not overflow vertically", layout.didOverflowHeight)
+        val firstLine = layout.getLineForOffset(at)
+        val lastLine = layout.getLineForOffset(at + runs.time.length - 1)
+        for (line in firstLine..lastLine) {
+            assertFalse("$label: time line $line must not be ellipsized", layout.isLineEllipsized(line))
+            assertTrue(
+                "$label: time line $line right (${layout.getLineRight(line)}) inside layout width (${layout.size.width})",
+                layout.getLineRight(line) <= layout.size.width + 0.5f,
+            )
+            assertTrue(
+                "$label: time line $line bottom (${layout.getLineBottom(line)}) inside layout height (${layout.size.height})",
+                layout.getLineBottom(line) <= layout.size.height + 0.5f,
+            )
+        }
+        for (offset in at until (at + runs.time.length)) {
+            if (rendered[offset].isWhitespace()) continue
+            val box = layout.getBoundingBox(offset)
+            assertTrue(
+                "$label: char '${rendered[offset]}' at $offset right (${box.right}) inside layout width (${layout.size.width})",
+                box.right <= layout.size.width + 0.5f,
+            )
+            assertTrue(
+                "$label: char '${rendered[offset]}' at $offset bottom (${box.bottom}) inside layout height (${layout.size.height})",
+                box.bottom <= layout.size.height + 0.5f,
+            )
+        }
+        assertTrue(
+            "$label: rendered node (${textNode.boundsInRoot}) fits inside viewport width ($viewportWidthPx)",
+            textNode.boundsInRoot.right <= viewportWidthPx + 0.5f,
+        )
+        assertTrue(
+            "$label: rendered node (${textNode.boundsInRoot}) fits inside viewport height ($viewportHeightPx)",
+            textNode.boundsInRoot.bottom <= viewportHeightPx + 0.5f,
+        )
+        assertTrue("$label: accessible node bounds non-empty", accessible.boundsInRoot.height > 0f)
+        return textNode
     }
 
     private fun signedIn(
@@ -272,13 +341,27 @@ class StatsLookbackTest {
         Album(id = "alb-copper-deluxe", name = "Copper Rooms", artist = "Marrow Lane Ensemble", displayArtist = "Marrow Lane Ensemble"),
     )
 
-    /** Fake of core's final look-back view: carries final names, final subtitles, and final section order. */
+    private fun runsOf(
+        leadIn: String,
+        title: String,
+        artist: String?,
+        time: String,
+    ) = FirstSongRuns(
+        leadIn = leadIn,
+        title = title,
+        artist = artist,
+        time = time,
+        sentence = leadIn + title + artist.orEmpty() + time,
+    )
+
+    /** Fake of core's final look-back view: carries ready-to-place first-song runs, core's About
+     *  body, final names, final subtitles, and final section order. */
     private fun sampleLookbackView(
         period: Int = 0,
-        firstSongLine: String? = when (period) {
-            0 -> "First song today: Glass Lantern by Juniper Static, 9:16 am"
-            StatsWords.all -> "First song recorded: Glass Lantern by Juniper Static, Sat 19 Dec 2026, 9:16 am"
-            else -> "First song this month: Glass Lantern by Juniper Static, Sat 19 Dec, 9:16 am"
+        firstSong: FirstSongRuns? = when (period) {
+            0 -> runsOf("First song today: ", "Glass Lantern", " by Juniper Static", ", 9:16 am")
+            StatsWords.all -> runsOf("First song recorded: ", "Glass Lantern", " by Juniper Static", ", Sat 19 Dec 2026, 9:16 am")
+            else -> runsOf("First song this month: ", "Glass Lantern", " by Juniper Static", ", Sat 19 Dec, 9:16 am")
         },
         figures: List<Pair<String, String>> = listOf(
             "1" to "minute listened",
@@ -288,14 +371,16 @@ class StatsLookbackTest {
             "2" to "albums",
             "3" to "playlists",
         ),
+        about: String = LOOKBACK_ABOUT,
     ): StatsView {
         val groups = StatsWords.groups
         return StatsView(
             starts = 4,
             firstMs = 1_796_074_920_000L,
             figures = figures,
-            firstSongLine = firstSongLine,
+            firstSong = firstSong,
             partial = null,
+            about = about,
             legacyOverview = false,
             sections = listOf(
                 StatsSection.Shelf(
@@ -374,7 +459,11 @@ class StatsLookbackTest {
     )
 
     @Test
-    fun figureGridColumnsMatchWindowsRulesAndKeepLegacyFourTileLayout() {
+    fun figureGridColumnsMatchWindowsRulesKeepLegacyFourTilesAndGuardEmpty() {
+        // Empty figures list never returns 0 (guards chunked(0)).
+        assertEquals(1, statsFigureColumns(availableWidthDp = 328f, count = 0))
+        assertEquals(1, statsFigureColumns(availableWidthDp = 608f, count = 0))
+
         // Legacy 4-tile layout unchanged: 2x2 on narrow phones, 4 across once 512 dp is available.
         assertEquals(2, statsFigureColumns(availableWidthDp = 328f, count = 4))
         assertEquals(4, statsFigureColumns(availableWidthDp = 512f, count = 4))
@@ -384,6 +473,30 @@ class StatsLookbackTest {
         assertEquals(2, statsFigureColumns(availableWidthDp = 328f, count = 6))
         assertEquals(3, statsFigureColumns(availableWidthDp = 608f, count = 6))
         assertEquals(6, statsFigureColumns(availableWidthDp = 960f, count = 6))
+
+        // Empty figures list renders cleanly without crashing for both legacy and look-back.
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                Box(Modifier.width(360.dp).height(200.dp)) {
+                    Figures(emptyList(), legacy = false)
+                    Figures(emptyList(), legacy = true)
+                }
+            }
+        }
+        frames(200)
+    }
+
+    @Test
+    fun fitTitleToLinesShortensOnlyWhenNeededAndPreservesSurrogatePairs() {
+        assertEquals("", fitTitleToLines("") { true })
+        assertEquals("Glass Lantern", fitTitleToLines("Glass Lantern") { it.length <= 20 })
+        assertEquals("Glass\u2026", fitTitleToLines("Glass Lantern") { it.length <= 6 })
+        val withEmoji = "A\uD83D\uDE00BCDEF"
+        val fitted = fitTitleToLines(withEmoji) { it.length <= 3 }
+        assertEquals("A\u2026", fitted)
+        assertFalse("must not end with unpaired high surrogate", Character.isHighSurrogate(fitted[fitted.length - 2]))
     }
 
     @Test
@@ -423,7 +536,7 @@ class StatsLookbackTest {
             controller.get().setContent {
                 NexusTheme(THEMES[0]) {
                     Box(Modifier.width(case.widthDp.dp).height(case.heightDp.dp).background(Theme.colors.base)) {
-                        Figures(bigFigures)
+                        Figures(bigFigures, legacy = false)
                     }
                 }
             }
@@ -467,14 +580,151 @@ class StatsLookbackTest {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h1600dp-mdpi")
-    fun firstSongLineRendersUnderSixTilesPerPeriodCapsAtThreeLinesAndOmitsWhenAbsent() {
+    fun legacyFourFigureGridKeepsFixed28spEllipsisAndUnequalHeightsFor32000AtLargeType() {
+        // 544 dp total width - 32 dp page padding = 512 dp usable width -> 4 cards x 119 dp (89 dp inner width).
+        val legacyFigures = listOf(
+            "32,000" to "minutes listened",
+            "32,000" to "song starts",
+            "4,500" to "different songs",
+            "800" to "artists",
+        )
+        RuntimeEnvironment.setQualifiers("w544dp-h360dp-mdpi")
+        RuntimeEnvironment.setFontScale(1.3f)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                Box(Modifier.width(544.dp).height(360.dp).background(Theme.colors.base)) {
+                    Figures(legacyFigures, legacy = true)
+                }
+            }
+        }
+        frames(500)
+        val owner = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner
+        val unmerged = nodes(owner.unmergedRootSemanticsNode)
+        val merged = nodes(owner.rootSemanticsNode)
+        val tiles = merged.filter { node ->
+            val text = words(node)
+            legacyFigures.any { (v, l) -> v in text && l in text }
+        }
+        assertEquals("all 4 legacy tiles rendered", 4, tiles.size)
+        assertEquals("4 legacy tiles sit on one row at 512 dp usable width", 4, tiles.map { it.boundsInRoot.left.toInt() }.distinct().size)
+
+        // Fixed 28 sp value with ellipsis on the old page (no auto-size shrinking).
+        val cappedNodes = unmerged.filter { words(it) == "32,000" }
+        assertEquals(2, cappedNodes.size)
+        for (node in cappedNodes) {
+            val layout = textLayout(node)
+            assertEquals("legacy value keeps fixed 28 sp without auto-sizing", 28.sp, layout.layoutInput.style.fontSize)
+            assertTrue("legacy '32,000' ellipsizes at 28 sp / 1.3x in 89 dp inner width", layout.isLineEllipsized(0))
+        }
+
+        // No equalised row heights on the old page: a wrapped 2-line label does not grow its 1-line neighbour.
+        val minutesTile = tiles.first { "minutes listened" in words(it) }
+        val artistsTile = tiles.first { "artists" in words(it) }
+        assertTrue(
+            "wrapped 'minutes listened' tile (${minutesTile.boundsInRoot.height}) stays taller than 1-line 'artists' tile (${artistsTile.boundsInRoot.height})",
+            minutesTile.boundsInRoot.height > artistsTile.boundsInRoot.height + 1f,
+        )
+    }
+
+    @Test
+    fun firstSongRunsKeepTimePaintedInsideBoundsAcrossAllCasesAt360dpAndLargeType() {
+        data class Case(
+            val name: String,
+            val runs: FirstSongRuns,
+            val expectTitleShortened: Boolean,
+        )
+        val longTitle = "An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) Extended Opus 99"
+        val longArtist = " by The Maritime Philharmonic Chamber Orchestra Featuring Special Guest Soloists and Choir"
+        val cases = listOf(
+            Case(
+                name = "long-title",
+                runs = runsOf("First song today: ", longTitle, " by Juniper Static", ", 7:42 am"),
+                expectTitleShortened = true,
+            ),
+            Case(
+                name = "long-artist",
+                runs = runsOf("First song today: ", "Glass Lantern", longArtist, ", 7:42 am"),
+                expectTitleShortened = false,
+            ),
+            Case(
+                name = "long-title-and-long-artist",
+                runs = runsOf("First song today: ", longTitle, longArtist, ", 7:42 am"),
+                expectTitleShortened = true,
+            ),
+            Case(
+                name = "no-artist",
+                runs = runsOf("First song today: ", "Glass Lantern", null, ", 7:42 am"),
+                expectTitleShortened = false,
+            ),
+            Case(
+                name = "about-time",
+                runs = runsOf("First song today: ", longTitle, " by Juniper Static", ", about 7:42 am"),
+                expectTitleShortened = true,
+            ),
+            Case(
+                name = "all-time-long-date",
+                runs = runsOf("First song recorded: ", longTitle, longArtist, ", Sat 19 Dec 2026, 9:16 am"),
+                expectTitleShortened = true,
+            ),
+        )
+        for (fontScale in listOf(1.0f, 1.3f)) {
+            RuntimeEnvironment.setQualifiers("w360dp-h800dp-mdpi")
+            RuntimeEnvironment.setFontScale(fontScale)
+            for (case in cases) {
+                val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+                controllers += controller
+                controller.get().setContent {
+                    NexusTheme(THEMES[0]) {
+                        Box(Modifier.width(360.dp).height(800.dp).background(Theme.colors.base)) {
+                            FirstSongLine(case.runs)
+                        }
+                    }
+                }
+                frames(300)
+                val density = controller.get().resources.displayMetrics.density
+                val tag = "${case.name}@${fontScale}x"
+                val textNode = assertTimePaintedInsideBounds(tag, controller.get(), case.runs, 360f * density, 800f * density)
+                val rendered = words(textNode)
+                if (case.expectTitleShortened && fontScale >= 1.3f) {
+                    assertTrue("$tag: long title should be shortened with ellipsis in '$rendered'", "\u2026" in rendered)
+                    assertFalse("$tag: full long title should not remain unshortened", case.runs.title in rendered)
+                }
+                if (!case.expectTitleShortened) {
+                    assertTrue("$tag: short title kept whole in '$rendered'", case.runs.title in rendered)
+                }
+                if (case.runs.artist == null) {
+                    assertFalse("$tag: no-artist case must not insert ' by '", " by " in rendered)
+                } else {
+                    assertTrue("$tag: artist run must stay whole in '$rendered'", case.runs.artist in rendered)
+                }
+                controller.pause().stop().destroy()
+                frames(100)
+            }
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun firstSongLineRendersUnderSixTilesPerPeriodAndShowsLookbackAbout() {
         val (ui, route) = signedIn()
-        val longLine = "First song today: An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) by The Maritime Chamber Orchestra, 7:42 am"
+        val longToday = runsOf(
+            "First song today: ",
+            "An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) Extended Opus 99",
+            " by The Maritime Chamber Orchestra",
+            ", 7:42 am",
+        )
+        val allTimeRuns = runsOf(
+            "First song recorded: ",
+            "Glass Lantern",
+            " by Juniper Static",
+            ", Sat 19 Dec 2026, 9:16 am",
+        )
         val views = mapOf(
-            0 to sampleLookbackView(period = 0, firstSongLine = longLine),
-            1 to sampleLookbackView(period = 1, firstSongLine = null),
-            StatsWords.all to sampleLookbackView(period = StatsWords.all),
+            0 to sampleLookbackView(period = 0, firstSong = longToday),
+            1 to sampleLookbackView(period = 1, firstSong = null),
+            StatsWords.all to sampleLookbackView(period = StatsWords.all, firstSong = allTimeRuns),
         )
         RuntimeEnvironment.setFontScale(1.3f)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -482,56 +732,61 @@ class StatsLookbackTest {
         controller.get().setContent {
             NexusTheme(THEMES[0]) {
                 CompositionLocalProvider(LocalUi provides ui) {
-                    Box(Modifier.width(360.dp).height(1600.dp)) {
+                    Box(Modifier.width(360.dp).height(2400.dp)) {
                         StatsPage(route, viewOverride = { views[it] })
                     }
                 }
             }
         }
         val todayNodes = found(
-            "Today page with 'First song today:' and '${StatsWords.groups[1]}'",
+            "Today page with first-song sentence and '${StatsWords.groups[1]}'",
             diag = { seenWords(controller.get()) },
         ) {
             frames(100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
-            list.takeIf { it.any { n -> "First song today:" in words(n) } && it.any { n -> words(n) == StatsWords.groups[1] } }
+            list.takeIf { it.any { n -> descriptions(n) == longToday.sentence } && it.any { n -> words(n) == StatsWords.groups[1] } }
         }
         val lastTile = todayNodes.first { "3" in words(it) && "playlists" in words(it) }
-        val firstSong = todayNodes.first { "First song today:" in words(it) }
         val topArtists = todayNodes.first { words(it) == StatsWords.groups[1] }
+        val density = controller.get().resources.displayMetrics.density
+        val renderedToday = assertTimePaintedInsideBounds("page-today@1.3x", controller.get(), longToday, 360f * density, 2400f * density)
 
-        assertTrue("first-song line sits below the 6 figure tiles", firstSong.boundsInRoot.top >= lastTile.boundsInRoot.bottom)
-        assertTrue("first-song line sits above Top artists", firstSong.boundsInRoot.bottom <= topArtists.boundsInRoot.top)
-        val layout = textLayout(firstSong)
-        assertEquals("long first-song line wraps to 3 lines before ellipsizing", 3, layout.lineCount)
+        assertTrue("first-song block sits below the 6 figure tiles", renderedToday.boundsInRoot.top >= lastTile.boundsInRoot.bottom)
+        assertTrue("first-song block sits above Top artists without overlapping", renderedToday.boundsInRoot.bottom <= topArtists.boundsInRoot.top + 0.5f)
+        assertTrue("look-back Today About carries 30-second sentence", todayNodes.any { LOOKBACK_ABOUT in words(it) })
 
-        // Switch to "All time": line changes to "First song recorded: …, <date>, <time>".
+        // Switch to "All time": time run changes to the longer All time date and stays painted inside bounds.
         todayNodes.first { words(it) == StatsWords.periods[StatsWords.all] }.config[SemanticsActions.OnClick].action!!.invoke()
         val allTimeNodes = found(
-            "All time 'First song recorded:' line",
+            "All time first-song sentence",
             diag = { seenWords(controller.get()) },
         ) {
             frames(100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
-            list.takeIf { it.any { n -> "First song recorded: Glass Lantern by Juniper Static, Sat 19 Dec 2026, 9:16 am" in words(n) } }
+            list.takeIf { it.any { n -> descriptions(n) == allTimeRuns.sentence } }
         }
-        assertNotNull(allTimeNodes.firstOrNull { "First song recorded:" in words(it) })
+        assertTimePaintedInsideBounds("page-alltime@1.3x", controller.get(), allTimeRuns, 360f * density, 2400f * density)
 
-        // Switch to "This week" (firstSongLine = null): no first-song line emitted.
+        // Switch to "This week" (firstSong = null): no first-song block emitted, look-back About still carries 30-second note.
         allTimeNodes.first { words(it) == StatsWords.periods[1] }.config[SemanticsActions.OnClick].action!!.invoke()
         frames(300)
         val weekRoot = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
+        val weekNodes = nodes(weekRoot)
         assertFalse(
-            "first-song line omitted when absent",
-            nodes(weekRoot).any { "First song" in words(it) },
+            "first-song block omitted when absent",
+            weekNodes.any { "First song" in descriptions(it) || "First song" in words(it) },
+        )
+        assertTrue(
+            "look-back About still carries 30-second sentence when no song qualifies",
+            weekNodes.any { LOOKBACK_ABOUT in words(it) },
         )
     }
 
     @Test
     @Config(qualifiers = "w360dp-h2400dp-mdpi")
-    fun lookbackPageMatchesByIdShowsFinalNamesAndFollowsViewSectionOrder() {
+    fun lookbackPageMatchesByIdShowsFinalNamesCoreAboutAndFollowsViewSectionOrder() {
         val (ui, route) = signedIn()
         val livePlaylists = mapOf(
             "pl-live" to Playlist(id = "pl-live", name = "Renamed Live Playlist", songCount = 5, duration = 600),
@@ -552,7 +807,7 @@ class StatsLookbackTest {
             }
         }
         val all = found(
-            "look-back page with ID-matched Pine, Copper Rooms, and Renamed Live Playlist",
+            "look-back page with ID-matched Pine, Copper Rooms, Renamed Live Playlist, and look-back About",
             diag = { seenWords(controller.get()) },
         ) {
             frames(100)
@@ -569,8 +824,13 @@ class StatsLookbackTest {
         for ((value, label) in sampleLookbackView().figures) {
             assertTrue("figure tile '$value $label' visible", all.any { value in words(it) && label in words(it) })
         }
-        // First-song line present under figures.
-        assertTrue(all.any { "First song today: Glass Lantern by Juniper Static, 9:16 am" in words(it) })
+        // First-song runs painted cleanly and accessible via TalkBack sentence.
+        val expectedRuns = checkNotNull(sampleLookbackView().firstSong)
+        val density = controller.get().resources.displayMetrics.density
+        assertTimePaintedInsideBounds("full-page-today", controller.get(), expectedRuns, 360f * density, 2400f * density)
+
+        // Look-back About carries core's extra 30-second explanation sentence.
+        assertTrue("look-back About shows core 30-second sentence", all.any { LOOKBACK_ABOUT in words(it) })
 
         // Artist "Pine" matched by credit ID opens art-pine (not art-pine-2).
         val pine = all.first { "Pine" in words(it) && "1 start" in words(it) }
@@ -637,15 +897,19 @@ class StatsLookbackTest {
         val topArtists = all.first { words(it) == StatsWords.groups[1] }
         val aboveShelves = all.filter { it.boundsInRoot.bottom <= topArtists.boundsInRoot.top + 1f }
 
-        // Exactly 4 legacy figures: no albums/playlists figure tiles above Top artists, no first-song line, partial notice stays above figures.
+        // Exactly 4 legacy figures: no albums/playlists figure tiles above Top artists, no first-song block, partial notice stays above figures.
         assertTrue(aboveShelves.any { "45" in words(it) && "minutes listened" in words(it) })
         assertTrue(aboveShelves.any { "12" in words(it) && "song starts" in words(it) })
         assertTrue(aboveShelves.any { "2" in words(it) && "different songs" in words(it) })
         assertTrue(aboveShelves.any { "2" in words(it) && "artists" in words(it) })
         assertFalse("legacy page has no albums figure tile", aboveShelves.any { "albums" in words(it) })
         assertFalse("legacy page has no playlists figure tile", aboveShelves.any { "playlists" in words(it) })
-        assertFalse("legacy page has no first-song line", all.any { "First song" in words(it) })
+        assertFalse("legacy page has no first-song block", all.any { "First song" in words(it) || "First song" in descriptions(it) })
         assertTrue("partial notice shown on legacy overview", aboveShelves.any { "Showing the latest 32,000 song starts" in words(it) })
+
+        // Old-server About keeps today's constant untouched (no 30-second sentence).
+        assertTrue("legacy About uses StatsWords['about']", all.any { StatsWords["about"] in words(it) })
+        assertFalse("legacy About must not add 30-second sentence", all.any { "30 seconds" in words(it) })
 
         // Duplicate artist "Pine" with blank key stays inert on legacy overview.
         val pine = all.first { "Pine" in words(it) && "5 starts" in words(it) }
@@ -660,7 +924,12 @@ class StatsLookbackTest {
         val livePlaylists = mapOf(
             "pl-live" to Playlist(id = "pl-live", name = "Renamed Live Playlist", songCount = 5, duration = 600),
         )
-        val longLine = "First song today: An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) by The Maritime Chamber Orchestra, 7:42 am"
+        val longRuns = runsOf(
+            "First song today: ",
+            "An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) Extended Opus 99",
+            " by The Maritime Chamber Orchestra",
+            ", 7:42 am",
+        )
         val bigFigures = listOf(
             "12,345" to "hours listened",
             "109,500" to "song starts",
@@ -680,10 +949,10 @@ class StatsLookbackTest {
         )
         val shots = listOf(
             Shot("01-lookback-today-360dp", "w360dp-h800dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "First song today:"),
-            Shot("02-lookback-today-360dp-1.3x", "w360dp-h800dp-xhdpi", 1.3f, 0, sampleLookbackView(period = 0, firstSongLine = longLine, figures = bigFigures), "First song today:"),
+            Shot("02-lookback-today-360dp-1.3x", "w360dp-h800dp-xhdpi", 1.3f, 0, sampleLookbackView(period = 0, firstSong = longRuns, figures = bigFigures), "First song today:"),
             Shot("03-lookback-today-landscape-640x360dp", "w640dp-h360dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "First song today:"),
             Shot("04-lookback-alltime-360dp", "w360dp-h800dp-xhdpi", 1.0f, StatsWords.all, sampleLookbackView(period = StatsWords.all), "First song recorded:"),
-            Shot("05-lookback-shelves-360dp", "w360dp-h1900dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "Night Drive"),
+            Shot("05-lookback-shelves-360dp", "w360dp-h1900dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), LOOKBACK_ABOUT),
             Shot("06-legacy-no-capability-360dp", "w360dp-h800dp-xhdpi", 1.0f, 0, null, "Showing the latest 32,000 song starts"),
         )
         for (shot in shots) {
@@ -712,7 +981,12 @@ class StatsLookbackTest {
             ) {
                 frames(150)
                 val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
-                nodes(root).takeIf { list -> list.any { shot.expectText in words(it) } }
+                nodes(root).takeIf { list -> list.any { shot.expectText in words(it) || shot.expectText in descriptions(it) } }
+            }
+            val runs = shot.view?.firstSong
+            if (runs != null) {
+                val view = controller.get().window.decorView
+                assertTimePaintedInsideBounds(shot.name, controller.get(), runs, view.width.toFloat(), view.height.toFloat())
             }
             if (saveShots) {
                 val view = controller.get().window.decorView

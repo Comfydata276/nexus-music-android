@@ -38,10 +38,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -112,10 +117,30 @@ internal fun statsSongSubtitle(row: StatsView.Rank): String =
     listOf(row.detail, row.album).filter(String::isNotBlank).joinToString(" • ")
 
 internal fun statsFigureColumns(availableWidthDp: Float, count: Int): Int = when {
+    count <= 0 -> 1
     count <= 4 -> if (availableWidthDp >= 128f * count) count else 2
     availableWidthDp >= 156f * count -> count
     availableWidthDp >= 3 * 136f -> 3
     else -> 2
+}
+
+private const val FIRST_SONG_TITLE_MAX_LINES = 2
+
+/** Shortens [title] with a trailing ellipsis only when [fits] is false, returning the longest
+ *  prefix (never splitting a UTF-16 surrogate pair) whose ellipsized form fits. */
+internal fun fitTitleToLines(title: String, fits: (String) -> Boolean): String {
+    if (title.isEmpty() || fits(title)) return title
+    var lo = 0
+    var hi = title.length
+    while (lo < hi) {
+        val mid = (lo + hi + 1) / 2
+        val cut = if (mid < title.length && Character.isHighSurrogate(title[mid - 1])) mid - 1 else mid
+        val candidate = title.substring(0, cut).trimEnd() + "\u2026"
+        if (fits(candidate)) lo = mid else hi = mid - 1
+    }
+    val cut = if (lo > 0 && lo < title.length && Character.isHighSurrogate(title[lo - 1])) lo - 1 else lo
+    val trimmed = title.substring(0, cut).trimEnd()
+    return if (trimmed.isEmpty()) "\u2026" else "$trimmed\u2026"
 }
 
 /** Stable LazyRow key for a stats shelf item: uses the stats view's rank slot, row key, and
@@ -206,7 +231,7 @@ internal fun StatsPage(
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && online
     val overview = page?.stats?.takeIf { online && capable && !held }
     val view = remember(overview, viewOverride, period) {
-        viewOverride?.invoke(period) ?: overview?.let(StatsView::fromOverview)
+        viewOverride?.invoke(period) ?: overview?.let { StatsView.fromOverview(it) }
     }
     val all = StatsWords.all
     val first = if (viewOverride != null) {
@@ -389,9 +414,11 @@ internal fun StatsPage(
                 }
                 if (empty != null) item(key = "empty") { EmptyNote(empty) }
                 if (view != null && view.starts > 0L) {
-                    item(key = "figures") { Figures(view.figures) }
-                    if (!view.firstSongLine.isNullOrBlank()) {
-                        item(key = "first-song") { FirstSongLine(view.firstSongLine) }
+                    if (view.figures.isNotEmpty()) {
+                        item(key = "figures") { Figures(view.figures, legacy = view.legacyOverview) }
+                    }
+                    if (view.firstSong != null) {
+                        item(key = "first-song") { FirstSongLine(view.firstSong) }
                     }
                     for (section in view.sections) {
                         when (section) {
@@ -466,10 +493,12 @@ internal fun StatsPage(
                             }
                         }
                     }
-                    item(key = "about-heading", contentType = "title") {
-                        SectionTitle(stringResource(R.string.about), Modifier.padding(top = 8.dp))
+                    if (view.about.isNotBlank()) {
+                        item(key = "about-heading", contentType = "title") {
+                            SectionTitle(stringResource(R.string.about), Modifier.padding(top = 8.dp))
+                        }
+                        item(key = "about") { Note(view.about) }
                     }
-                    item(key = "about") { Note(StatsWords["about"]) }
                 }
             }
         }
@@ -489,21 +518,30 @@ internal fun StatsPeriods(selected: Int, onChoose: (Int) -> Unit) {
     }
 }
 
-/** The figures: 2x3 at phone width and 3x2 in landscape for 6 tiles (matching Windows), and
- *  today's exact 4-tile rule for legacy servers. Rows share height so wrapped labels never clip
- *  or overlap at large text, and large numbers auto-scale rather than cutting off. */
+/** The figures: for the six-figure look-back page, 2x3 at phone width and 3x2 in landscape
+ *  (matching Windows) with equalised row heights and auto-sized numbers so large counts never
+ *  cut off or overlap at large text. For legacy four-figure servers ([legacy] = true), measures
+ *  and draws identically to 6e9fc982 (fixed 28 sp with ellipsis, no equalised row heights). */
 @Composable
-internal fun Figures(figures: List<Pair<String, String>>) {
+internal fun Figures(figures: List<Pair<String, String>>, legacy: Boolean = false) {
+    if (figures.isEmpty()) return
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
         val across = statsFigureColumns(maxWidth.value, figures.size)
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             for (line in figures.chunked(across)) {
-                Row(
-                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    for ((value, label) in line) Figure(value, label, Modifier.weight(1f).fillMaxHeight())
-                    repeat(across - line.size) { Spacer(Modifier.weight(1f)) }
+                if (legacy) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        for ((value, label) in line) LegacyFigure(value, label, Modifier.weight(1f))
+                        repeat(across - line.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        for ((value, label) in line) LookbackFigure(value, label, Modifier.weight(1f).fillMaxHeight())
+                        repeat(across - line.size) { Spacer(Modifier.weight(1f)) }
+                    }
                 }
             }
         }
@@ -511,7 +549,23 @@ internal fun Figures(figures: List<Pair<String, String>>) {
 }
 
 @Composable
-private fun Figure(value: String, label: String, modifier: Modifier) {
+private fun LegacyFigure(value: String, label: String, modifier: Modifier) {
+    Column(
+        modifier
+            .heightIn(min = 92.dp)
+            .clip(RoundedCornerShape(Theme.dimens.radius))
+            .background(Theme.colors.raised)
+            .semantics(mergeDescendants = true) {}
+            .padding(start = 18.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+        BasicText(value, style = Theme.type.hero.copy(color = Theme.colors.text, fontSize = 28.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        BasicText(label, style = Theme.type.rowDetail.copy(color = Theme.colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun LookbackFigure(value: String, label: String, modifier: Modifier) {
     Column(
         modifier
             .heightIn(min = 92.dp)
@@ -537,17 +591,47 @@ private fun Figure(value: String, label: String, modifier: Modifier) {
     }
 }
 
+/** Places core's ready-to-place first-song runs directly with zero Kotlin punctuation or joining:
+ *  only [FirstSongRuns.title] may shorten (at most two lines' worth with an ellipsis), while
+ *  [FirstSongRuns.artist] and [FirstSongRuns.time] wrap freely downward with no overall line cap.
+ *  TalkBack reads [FirstSongRuns.sentence]. */
 @Composable
-private fun FirstSongLine(text: String) {
-    BasicText(
-        text,
+internal fun FirstSongLine(runs: FirstSongRuns) {
+    val style = Theme.type.body.copy(color = Theme.colors.muted)
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp),
-        style = Theme.type.body.copy(color = Theme.colors.muted),
-        maxLines = 3,
-        overflow = TextOverflow.Ellipsis,
-    )
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp)
+            .clearAndSetSemantics { contentDescription = runs.sentence },
+    ) {
+        val room = constraints.maxWidth
+        val displayText = remember(runs, style, room, measurer) {
+            val shownTitle = if (!constraints.hasBoundedWidth || room <= 0) {
+                runs.title
+            } else {
+                fitTitleToLines(runs.title) { candidate ->
+                    !measurer.measure(
+                        text = candidate,
+                        style = style,
+                        maxLines = FIRST_SONG_TITLE_MAX_LINES,
+                        constraints = Constraints(maxWidth = room),
+                    ).hasVisualOverflow
+                }
+            }
+            buildAnnotatedString {
+                append(runs.leadIn)
+                append(shownTitle)
+                if (!runs.artist.isNullOrEmpty()) append(runs.artist)
+                append(runs.time)
+            }
+        }
+        BasicText(
+            text = displayText,
+            modifier = Modifier.fillMaxWidth(),
+            style = style,
+        )
+    }
 }
 
 @Composable

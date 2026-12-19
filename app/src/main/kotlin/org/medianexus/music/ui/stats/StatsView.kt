@@ -5,6 +5,25 @@ import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.parts.CardKind
 
 /**
+ * Ready-to-place runs for the "First song …" block under the six look-back figures, supplied by
+ * core. Kotlin joins and punctuates nothing: only [title] may be shortened (to at most two lines'
+ * worth with an ellipsis), while [artist] and [time] wrap freely with no overall line cap so the
+ * clock is never lost. [sentence] is the complete accessible sentence read by TalkBack.
+ */
+internal data class FirstSongRuns(
+    /** Lead-in including its colon and trailing space, e.g. `"First song today: "`. */
+    val leadIn: String,
+    /** Song title run (the only run that may be shortened). */
+    val title: String,
+    /** Ready-to-place artist run including its leading separator, e.g. `" by Juniper Static"`, or null when absent. */
+    val artist: String?,
+    /** Ready-to-place date/time run including its leading separator, e.g. `", 9:16 am"` or `", Sat 19 Dec 2026, about 9:16 am"`. */
+    val time: String,
+    /** Complete accessible sentence from core for TalkBack. */
+    val sentence: String,
+)
+
+/**
  * One section of "Your stats", in the order given by the view: either a horizontal shelf of
  * ranked cards or the numbered list of top songs.
  */
@@ -28,9 +47,9 @@ internal sealed interface StatsSection {
 
 /**
  * What the "Your stats" page renders for one period, whether backed by legacy `/events/overview`
- * (4 figures, optional partial-cap notice, no first-song line, legacy name-matching) or
- * `/events/lookback` (6 figures, optional first-song line, final names/subtitles/section order
- * from core, ID-only library matching).
+ * (4 figures, optional partial-cap notice, no first-song runs, legacy About text and name-matching)
+ * or `/events/lookback` (6 figures, optional ready-to-place first-song runs, core About text with
+ * the 30-second note, final names/subtitles/section order from core, ID-only library matching).
  *
  * Stage 1 renders look-back views from a small fake in tests; Stage 2 maps core's real view
  * directly into this type without changing page layout.
@@ -39,11 +58,13 @@ internal data class StatsView(
     val starts: Long,
     val firstMs: Long?,
     val figures: List<Pair<String, String>>,
-    val firstSongLine: String? = null,
+    val firstSong: FirstSongRuns? = null,
     val partial: String? = null,
+    val about: String = "",
     val sections: List<StatsSection> = emptyList(),
     /** True only for legacy `/events/overview` responses that carry blank artist/album IDs and
-     *  blank playlist names and therefore keep today's existing name-matching path untouched. */
+     *  blank playlist names and therefore keep today's existing name-matching and four-figure
+     *  sizing untouched. */
     val legacyOverview: Boolean = false,
 ) {
     data class Rank(
@@ -69,6 +90,7 @@ internal data class StatsView(
             overview: ListeningOverview,
             groups: List<String> = StatsWords.groups,
             topGenresTitle: String = StatsWords["top_genres"],
+            about: String = StatsWords["about"],
         ): StatsView {
             val sections = buildList {
                 if (overview.artists.isNotEmpty()) {
@@ -114,8 +136,9 @@ internal data class StatsView(
                 starts = overview.starts,
                 firstMs = overview.firstMs,
                 figures = overview.figures,
-                firstSongLine = null,
+                firstSong = null,
                 partial = overview.partial,
+                about = about,
                 sections = sections,
                 legacyOverview = true,
             )
