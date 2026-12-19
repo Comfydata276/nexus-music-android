@@ -3,6 +3,7 @@ package org.medianexus.music.ui.settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -12,6 +13,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.medianexus.music.R
 import org.medianexus.music.nexus.JournalScope
 import org.medianexus.music.nexus.RecapChoiceView
@@ -22,8 +26,19 @@ import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.parts.Toggle
 
 /** A2: what the person pressed, told to core for this account and life. */
-internal fun interface RecapChooser {
+internal interface RecapChooser {
     fun choose(scope: JournalScope, press: RecapPress)
+
+    /** A write press of this phone's is out and not yet answered ([org.medianexus.music.nexus.RecapPressGate]):
+     *  the notice's OK and Switch off and both switches take no press meanwhile. */
+    val busy: StateFlow<Boolean> get() = NOT_BUSY
+
+    companion object {
+        val NOT_BUSY: StateFlow<Boolean> = MutableStateFlow(false)
+        val NONE: RecapChooser = object : RecapChooser {
+            override fun choose(scope: JournalScope, press: RecapPress) {}
+        }
+    }
 }
 
 /**
@@ -34,13 +49,17 @@ internal fun interface RecapChooser {
  * comes. While the state is not known the row has no position, with core's why under it.
  */
 @Composable
-internal fun RecapChoiceSetting(view: RecapChoiceView, choose: RecapChooser) {
+internal fun RecapChoiceSetting(view: RecapChoiceView, choose: RecapChooser, noticeUp: Boolean = false) {
     val words = view.words
     val scope = view.scope
-    // (Under the switch: core's line, then whichever of its passing lines applies now.)
+    val busy by choose.busy.collectAsStateWithLifecycle()
+    val takes = !view.working && !busy
+    // (Under the switch: core's line, then whichever of its passing lines applies now. A failure
+    // line is said on the notice while the notice is up, as that is where its press was made.)
     val passing = when {
         view.switchOn == null -> view.unknownLine
         view.working -> words.saving
+        noticeUp -> null
         else -> view.line
     }
     SettingRow(words.recordingRow, listOfNotNull(words.recordingLine, passing).joinToString("\n")) {
@@ -50,7 +69,7 @@ internal fun RecapChoiceSetting(view: RecapChoiceView, choose: RecapChooser) {
                 { want -> choose.choose(scope, if (want) RecapPress.SWITCH_ON else RecapPress.SWITCH_OFF) },
                 words.recordingRow,
                 Modifier.semantics { stateDescription = if (on) words.on else words.off },
-                enabled = !view.working,
+                enabled = takes,
             )
         }
     }
@@ -61,14 +80,15 @@ internal fun RecapChoiceSetting(view: RecapChoiceView, choose: RecapChooser) {
                 { want -> choose.choose(scope, if (want) RecapPress.REJOIN_COMPARISONS else RecapPress.LEAVE_COMPARISONS) },
                 words.comparisonsRow,
                 Modifier.semantics { stateDescription = if (isIn) words.on else words.off },
-                enabled = !view.working,
+                enabled = takes,
             )
         }
     }
     var reading by remember(scope) { mutableStateOf(false) }
-    // (Stacked: the button's words are long, and at large text they would squeeze the row's name.)
-    SettingRow(recordedHeading(words), "", stacked = true) {
-        TextButton(words.read, onClick = { reading = true })
+    // (Named with core's word, as the notice's button is: the page it opens keeps its own heading.
+    // The button is the row's existing "Read".)
+    SettingRow(words.read, "") {
+        TextButton(stringResource(R.string.nexus_records_read), onClick = { reading = true })
     }
     if (reading) RecapRecorded(words, close = { reading = false })
 }
@@ -95,12 +115,15 @@ private fun recordedBody(words: RecapWords) = words.recorded.substringAfter("\n\
  * failure shows core's line and the notice stays.
  *
  * The activity finishing for good is a close too ("the app closing"), but a recreation (text size,
- * language) is not: the notice comes straight back in the new screen with the press still out.
+ * language) is not: the press stays out in core, and the new screen shows the notice again at
+ * once if nothing is in the way, or through the wait if something is (see [RecapChoiceByItself]).
  */
 @Composable
 internal fun RecapChoiceNotice(view: RecapChoiceView, choose: RecapChooser, close: () -> Unit) {
     val words = view.words
     val scope = view.scope
+    val busy by choose.busy.collectAsStateWithLifecycle()
+    val takes = !view.working && !busy
     val recreating = rememberRecreating(survives = true)
     val finishing = rememberFinishing()
     val latestChoose by rememberUpdatedState(choose)
@@ -109,10 +132,10 @@ internal fun RecapChoiceNotice(view: RecapChoiceView, choose: RecapChooser, clos
     }
     val dismiss = { choose.choose(scope, RecapPress.CLOSED); close() }
     var reading by remember(scope) { mutableStateOf(false) }
-    ListeningDialogFrame(words.title, dismiss, status = if (view.working) words.saving else view.line, actions = {
+    ListeningDialogFrame(words.title, dismiss, status = if (view.working || busy) words.saving else view.line, scrollText = true, actions = {
         TextButton(words.read, onClick = { reading = true }, maxLines = 2)
-        TextButton(words.switchOff, onClick = { choose.choose(scope, RecapPress.SWITCH_OFF) }, enabled = !view.working)
-        TextButton(words.ok, onClick = { choose.choose(scope, RecapPress.OK) }, enabled = !view.working, primary = true)
+        TextButton(words.switchOff, onClick = { choose.choose(scope, RecapPress.SWITCH_OFF) }, enabled = takes)
+        TextButton(words.ok, onClick = { choose.choose(scope, RecapPress.OK) }, enabled = takes, primary = true)
     }) {
         words.body.split("\n\n").forEach { ListeningText(it) }
     }
@@ -124,6 +147,13 @@ internal fun RecapChoiceNotice(view: RecapChoiceView, choose: RecapChooser, clos
  * core (`notice_wanted`: this run's `not_told`, not put off), after the sign-in's own screens and
  * the held-history question, over the plain window with nobody touching it, never while a car is
  * connected. Whether it is wanted is core's alone; the host only finds the moment.
+ *
+ * R-A2P must fix 1: **a window is only ever made with nothing in the way.** Every blocker (a car
+ * connected or not yet known, the held-history question, its place up) is checked again in the very
+ * composition that would make the window, including one restored after a recreation from Graph's
+ * [RecapOffer.choiceOpen]. Blocked there, the ownership is let go (nothing is told: no Closed, and a
+ * press that is out stays out in core) and it comes back only through the wait. A window already
+ * up in this screen is not closed by a car arriving.
  */
 @Composable
 internal fun RecapChoiceByItself(
@@ -136,17 +166,37 @@ internal fun RecapChoiceByItself(
     carConnected: Boolean?,
     carSettled: Boolean,
 ) {
-    LaunchedEffect(view, offer) { offer.choiceSays(view) }
-    val showing = first && view.noticeWanted && offer.choiceOpen == view.scope
-    // Up in this screen and then hidden by `first` going false under it: it comes back only
-    // through the wait (as A1b's notice). A screen made anew starts with nothing up.
+    val owned = first && view.noticeWanted && offer.choiceOpen == view.scope
+    // Up in THIS screen: made with nothing in the way, it stays (a screen made anew starts with
+    // nothing up, so a restored notice is checked again).
     val wasUp = remember(offer) { mutableStateOf(false) }
-    LaunchedEffect(showing, view.scope) {
-        if (showing) wasUp.value = true
-        else if (wasUp.value) { wasUp.value = false; offer.choiceHidden(view.scope) }
+    // Opened by this screen's own wait, which has just found the car settled (or waited out its
+    // bound): a car not known yet is not in the way then; restored from Graph, it is.
+    val waited = remember(offer) { mutableStateOf(false) }
+    val carInTheWay = carConnected == true || carConnected == null && !carSettled && !waited.value
+    val blocked = !heldQuiet || place.up || carInTheWay
+    val showing = owned && (wasUp.value || !blocked)
+    SideEffect { if (showing && !wasUp.value) wasUp.value = true }
+    // Not shown while this screen holds its ownership (hidden by the sign-in's screens, blocked at
+    // its making, or no longer wanted): let go, so it comes back only through the wait.
+    LaunchedEffect(showing, owned, view.scope) {
+        if (!showing && (wasUp.value || owned)) {
+            wasUp.value = false
+            waited.value = false
+            offer.choiceHidden(view.scope)
+        }
     }
     if (!first) return
-    if (showing) return RecapChoiceNotice(view, choose, close = { offer.choiceClosed(view) })
-    if (!view.noticeWanted || offer.choiceDismissed(view) || !heldQuiet || place.up || carConnected == true) return
-    OpensByItself(view.scope, offer, place, carConnected, carSettled) { offer.choiceOpens(view.scope) }
+    if (showing) {
+        DisposableEffect(view.scope) {
+            offer.choiceShows(view.scope)
+            onDispose { offer.choiceShows(null) }
+        }
+        return RecapChoiceNotice(view, choose, close = { offer.choiceClosed(view) })
+    }
+    if (!view.noticeWanted || offer.choiceDismissed(view) || carConnected == true || !heldQuiet || place.up) return
+    OpensByItself(view.scope, offer, place, carConnected, carSettled) {
+        waited.value = true
+        offer.choiceOpens(view.scope)
+    }
 }

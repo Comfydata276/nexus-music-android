@@ -82,14 +82,58 @@ internal data class RecapStatus(
 
 /** A2: a press on the one-time notice or a recap switch in Settings, About, as core's bridge takes
  *  it (`{"recap_choose":{"press":"ok"}}`). Every press is told; core decides whether anything is sent. */
-internal enum class RecapPress(val wire: String) {
+internal enum class RecapPress(val wire: String, val writes: Boolean = true) {
     OK("ok"),
     SWITCH_OFF("switch_off"),
     SWITCH_ON("switch_on"),
     LEAVE_COMPARISONS("leave_comparisons"),
     REJOIN_COMPARISONS("rejoin_comparisons"),
     /** The notice went away without OK or Switch off (back, a tap outside, the app closing). */
-    CLOSED("closed"),
+    CLOSED("closed", writes = false),
+}
+
+/**
+ * A2 (R-A2P must fix 2): **one write press at a time from this phone.** A press that asks the
+ * server to write (all but Closed) is let through only while none is out; it is out from the tap
+ * until a view of core's from that press's own turn or later says no press is working: the turn
+ * itself when core sent nothing, else the answer's, failed or not, even a view equal to the one
+ * before. A view from an earlier turn, published late behind the journal, does not free it.
+ * Taken on the main thread (two quick taps: the second is not told); the rest on the worker.
+ */
+internal class RecapPressGate {
+    private val out = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val kept = kotlinx.coroutines.flow.MutableStateFlow(false)
+    /** A write press is out: the notice's OK and Switch off and both switches take no press. */
+    val busy: kotlinx.coroutines.flow.StateFlow<Boolean> = kept
+    /** The core turn the press out was told in; 0 until told (set on the worker). */
+    @Volatile private var turn = 0L
+
+    /** On a tap: whether this press may be told now. */
+    fun take(press: RecapPress): Boolean {
+        if (!press.writes) return true
+        if (!out.compareAndSet(false, true)) return false
+        turn = 0L
+        kept.value = true
+        return true
+    }
+
+    /** Worker: the press is being told in core turn [turn] (the next one made). */
+    fun told(turn: Long) { this.turn = turn }
+
+    /** Worker: the press was not told after all (another account's view, no machine, no turn). */
+    fun dropped() = free()
+
+    /** Worker: core's view as a turn's effects publish it. */
+    fun published(turn: Long, view: RecapChoiceView?) {
+        if (!out.get() || this.turn == 0L || turn < this.turn) return
+        if (view?.working != true) free()
+    }
+
+    private fun free() {
+        turn = 0L
+        out.set(false)
+        kept.value = false
+    }
 }
 
 /** A2: every word of the one-time notice and the two Settings rows, core's (`RecapWords`). */
@@ -139,8 +183,6 @@ internal data class RecapChoiceView(
     val scope: JournalScope,
     /** `accepted`, `on`, `off`, `not_told`, or null while not known. For information only. */
     val recording: String?,
-    /** `as_kept`, `recap` or `old`: for the journal (stage 2). */
-    val form: String,
     /** The one-time notice is to be on screen. */
     val noticeWanted: Boolean,
     /** A press's call is out: no button or switch takes a press; [RecapWords.saving] shows. */
@@ -164,7 +206,6 @@ internal data class RecapChoiceView(
             return RecapChoiceView(
                 scope,
                 recording = text("recording"),
-                form = text("form") ?: "as_kept",
                 noticeWanted = flag("notice_wanted") == true,
                 working = flag("working") == true,
                 switchOn = flag("switch_on"),

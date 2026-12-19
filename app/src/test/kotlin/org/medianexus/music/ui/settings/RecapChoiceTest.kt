@@ -16,7 +16,6 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
 import java.util.concurrent.TimeUnit
-import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +30,7 @@ import org.medianexus.music.nexus.FakeRecapBridge
 import org.medianexus.music.nexus.JournalScope
 import org.medianexus.music.nexus.RecapChoiceView
 import org.medianexus.music.nexus.RecapPress
+import org.medianexus.music.nexus.RecapPressGate
 import org.medianexus.music.nexus.RecapStatus
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.held.HeldPlace
@@ -54,7 +54,7 @@ import org.robolectric.shadows.ShadowDialog
 @Config(application = Application::class, qualifiers = "w360dp-h640dp-mdpi")
 class RecapChoiceTest {
     @get:Rule val composeAwake = ComposeAwake()
-    private val scope = JournalScope(JsonPrimitive("b0"), JsonPrimitive("7"), JsonPrimitive(1))
+    private val scope = FakeRecapBridge.SCOPE
     private val words = FakeRecapBridge.words
     private fun state(recording: String?, putOff: Boolean = false, working: Boolean = false, notSaved: Boolean = false, inComparisons: Boolean = true) =
         FakeRecapBridge.State(scope, recording, putOff, working, notSaved, inComparisons)
@@ -72,13 +72,26 @@ class RecapChoiceTest {
 
     private val told = Told()
     private val pressed = mutableListOf<RecapPress>()
-    private val chooser = RecapChooser { on, press -> if (on == scope) pressed += press }
+    /** As Nexus: a write press is let through by the gate, told in the next core turn, and freed by
+     *  a view published from a later turn ([show]) with nothing working. */
+    private val gate = RecapPressGate()
+    private var turn = 0L
+    private val chooser = object : RecapChooser {
+        override fun choose(scope: JournalScope, press: RecapPress) {
+            if (scope != this@RecapChoiceTest.scope || !gate.take(press)) return
+            if (press.writes) gate.told(++turn)
+            pressed += press
+        }
+        override val busy = gate.busy
+    }
     private val offer = RecapOffer()
     private val place = HeldPlace()
     private val status = mutableStateOf<RecapStatus?>(null)
     private val choice = mutableStateOf<RecapChoiceView?>(null)
     private val first = mutableStateOf(true)
+    private val heldQuiet = mutableStateOf(true)
     private val carConnected = mutableStateOf<Boolean?>(null)
+    private val carSettled = mutableStateOf(true)
     private val made = mutableListOf<ActivityController<out ComponentActivity>>()
 
     private class RecreatingActivity : ComponentActivity() {
@@ -162,8 +175,9 @@ class RecapChoiceTest {
         made += controller
         controller.get().setContent {
             NexusTheme(THEMES[0]) {
-                if (settings) RecordingSetting(status.value, told, seen = offer::seen, choice = choice.value, choose = chooser)
-                RecapNoticeByItself(status.value, offer, first.value, true, place, told, carConnected.value, true, choice.value, chooser)
+                if (settings) RecordingSetting(status.value, told, seen = offer::seen, choice = choice.value, choose = chooser,
+                    noticeUp = offer.choiceShown == scope)
+                RecapNoticeByItself(status.value, offer, first.value, heldQuiet.value, place, told, carConnected.value, carSettled.value, choice.value, chooser)
             }
         }
         frames()
@@ -176,6 +190,7 @@ class RecapChoiceTest {
     private fun show(state: FakeRecapBridge.State) {
         status.value = FakeRecapBridge.status(scope, state.recording)
         choice.value = state.view()
+        gate.published(++turn, state.view())
     }
 
     /** Not told: it came up by itself, over the plain window, in front. */
@@ -304,6 +319,8 @@ class RecapChoiceTest {
         frames()
         assertNull("hidden", dialog())
         first.value = true
+        frames(100)
+        assertNull("not at once: through the wait", dialog())
         frames(2_000)
         assertNotNull("back through the wait", dialog())
         assertEquals(emptyList<RecapPress>(), pressed)
@@ -350,6 +367,149 @@ class RecapChoiceTest {
         frames(2_000)
         assertNotNull(dialog())
         assertTrue("Later and Accept, as today", "Later" in texts() && "Accept" in texts())
+    }
+
+    /** R-A2P must fix 1: notice up, Android Auto connects, the text size changes: the new screen
+     *  finds the notice still owned in Graph, and must not make its window in the car. It tells
+     *  nothing (the press out stays out) and comes back only through the wait. */
+    @Test
+    fun aRecreationWithTheCarConnectedMakesNoWindow() {
+        val before = app(RecreatingActivity::class.java, settings = false)
+        show(state("not_told"))
+        frames(2_000)
+        assertNotNull("opened by itself", dialog())
+        focus(up(), true)
+        press(words.ok)
+        show(state("not_told", working = true))
+        frames()
+        pressed.clear()
+        carConnected.value = true
+        before.get().recreating = true
+        before.pause().stop().destroy()
+        frames()
+        app()
+        frames(3_000)
+        assertNull("no window made while the car is connected", dialog())
+        assertNull("the ownership is let go", offer.choiceOpen)
+        assertEquals("nothing told: no Closed, the press stays out", emptyList<RecapPress>(), pressed)
+        carConnected.value = false
+        frames(100)
+        assertNull("not at once: through the wait", dialog())
+        frames(2_000)
+        assertNotNull("back through the wait", dialog())
+        assertTrue("the press is still out", words.saving in texts())
+    }
+
+    /** As above, the held-history question asking when the screen is made anew. */
+    @Test
+    fun aRecreationWhileTheHeldQuestionAsksMakesNoWindow() {
+        val before = app(RecreatingActivity::class.java, settings = false)
+        show(state("not_told"))
+        frames(2_000)
+        assertNotNull("opened by itself", dialog())
+        heldQuiet.value = false
+        before.get().recreating = true
+        before.pause().stop().destroy()
+        frames()
+        app()
+        frames(3_000)
+        assertNull("the held question goes first", dialog())
+        heldQuiet.value = true
+        frames(2_000)
+        assertNotNull("then through the wait", dialog())
+        assertEquals(emptyList<RecapPress>(), pressed)
+    }
+
+    /** The wait ends and, in the same frame, the car connects: the window is not made. */
+    @Test
+    fun theFrameThatWouldMakeTheWindowChecksTheCarAgain() {
+        app()
+        show(state("not_told"))
+        frames(100)
+        assertNull(dialog())
+        carConnected.value = true
+        offer.choiceOpens(scope)
+        frames()
+        assertNull("not made in the car", dialog())
+        assertNull("let go", offer.choiceOpen)
+        carConnected.value = false
+        frames(2_000)
+        assertNotNull(dialog())
+    }
+
+    /** A car state not yet settled at a restore is not "no car": through the wait (bounded). */
+    @Test
+    fun aRestoreBeforeTheCarIsKnownGoesThroughTheWait() {
+        app()
+        carConnected.value = null
+        carSettled.value = false
+        show(state("not_told"))
+        offer.choiceOpens(scope)
+        frames()
+        assertNull("not made before the car is known", dialog())
+        frames(CAR_SETTLE_WAIT_MS + 1_500)
+        assertNotNull("after the bound, through the wait", dialog())
+    }
+
+    /** The view lost (a server answer without choices, another account): what was open goes, and
+     *  the same account's notice comes back only through the wait. */
+    @Test
+    fun aLostViewLetsGoOfTheNotice() {
+        cameUp()
+        choice.value = null
+        frames()
+        assertNull(dialog())
+        assertNull("let go", offer.choiceOpen)
+        show(state("not_told"))
+        frames(100)
+        assertNull("not at once", dialog())
+        frames(2_000)
+        assertNotNull("through the wait", dialog())
+    }
+
+    /** R-A2P must fix 2: two quick taps with the first answer held: told once. A failed answer
+     *  frees it, even when it comes back equal to the view before. */
+    @Test
+    fun twoQuickTapsAreToldOnce() {
+        cameUp()
+        val ok = button(up(), words.ok).config[SemanticsActions.OnClick].action!!
+        ok.invoke()
+        ok.invoke()
+        frames()
+        assertEquals("one write press", listOf(RecapPress.OK), pressed)
+        assertFalse("OK takes no press until the answer", enabled(button(up(), words.ok)))
+        assertTrue("Read still opens", enabled(button(up(), words.read)))
+        show(state("not_told", notSaved = true))
+        frames()
+        assertTrue("answered (failed): OK again", enabled(button(up(), words.ok)))
+        press(words.ok)
+        show(state("not_told", notSaved = true))
+        frames()
+        press(words.ok)
+        assertEquals("freed by an answer equal to the view before", listOf(RecapPress.OK, RecapPress.OK, RecapPress.OK), pressed)
+        dialog()!!.onBackPressedDispatcher.onBackPressed()
+        frames()
+        assertEquals("Closed is never held back", RecapPress.CLOSED, pressed.last())
+    }
+
+    /** The failure line is said on the notice while it is up, and under the switch only when not. */
+    @Test
+    fun theFailureLineIsOnTheNoticeWhileItIsUp() {
+        val decor = app(settings = true).get().window.decorView
+        show(state("not_told"))
+        frames(2_000)
+        assertNotNull(dialog())
+        focus(up(), true)
+        press(words.ok)
+        show(state("not_told", notSaved = true))
+        frames()
+        assertTrue("on the notice", FakeRecapBridge.NOT_SAVED in texts())
+        assertFalse("not under the switch while the notice is up", says(decor, FakeRecapBridge.NOT_SAVED))
+        dialog()!!.onBackPressedDispatcher.onBackPressed()
+        show(state("not_told", putOff = true, notSaved = true))
+        frames()
+        assertNull(dialog())
+        assertTrue("under the switch once the notice is gone", says(decor, FakeRecapBridge.NOT_SAVED))
     }
 
     // Settings, About.
@@ -442,9 +602,10 @@ class RecapChoiceTest {
         val decor = app(settings = true).get().window.decorView
         show(state("on"))
         frames()
-        assertTrue("Read what is recorded, core's word", words.read in texts(decor))
-        press(words.read, decor)
+        assertTrue("the row is named with core's word", words.read in texts(decor))
+        press("Read", decor)
         assertNotNull(dialog())
+        assertTrue("the page keeps its own heading", "What this server records" in texts())
         assertTrue("This server records what you play." in texts())
         assertFalse("Accept" in texts())
         assertEquals(emptyList<RecapPress>(), pressed)

@@ -72,6 +72,15 @@ internal class RecapOffer {
      *  view changes (core puts it off for the run on that close, or, with a press out, answers). */
     private var dismissed: org.medianexus.music.nexus.RecapChoiceView? = null
 
+    /** A2: the account and life whose one-time notice is on screen now (Settings says its failure
+     *  line there, not under the switch). */
+    var choiceShown by mutableStateOf<JournalScope?>(null)
+        private set
+
+    fun choiceShows(scope: JournalScope?) {
+        choiceShown = scope
+    }
+
     fun choiceSays(view: org.medianexus.music.nexus.RecapChoiceView?) {
         if (view == null || !view.noticeWanted || view.scope != choiceOpen) choiceOpen = null
         if (dismissed != view) dismissed = null
@@ -154,9 +163,11 @@ internal fun RecapNoticeByItself(
     carConnected: Boolean? = null,
     carSettled: Boolean = true,
     choice: org.medianexus.music.nexus.RecapChoiceView? = null,
-    choose: RecapChooser = RecapChooser { _, _ -> },
+    choose: RecapChooser = RecapChooser.NONE,
 ) {
     // A2: a server that takes choices has the one-time notice instead (core offers no other there).
+    // Told every view, none included: a view lost lets go of what was open for it (R-A2P must fix 1).
+    LaunchedEffect(choice, offer) { offer.choiceSays(choice) }
     if (choice != null) return RecapChoiceByItself(choice, offer, first, heldQuiet, place, choose, carConnected, carSettled)
     LaunchedEffect(status, offer) { offer.says(status) }
     // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made

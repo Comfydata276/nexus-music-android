@@ -12,7 +12,7 @@ import org.junit.Test
 
 /** A2: core's `recap_choice`, read from the bridge as the A2-CORE report gives it. */
 class RecapChoiceViewTest {
-    private val scope = JournalScope(JsonPrimitive("b0"), JsonPrimitive("7"), JsonPrimitive(1))
+    private val scope = FakeRecapBridge.SCOPE
 
     @Test
     fun everyStateIsReadAsCoreGivesIt() {
@@ -27,9 +27,18 @@ class RecapChoiceViewTest {
             FakeRecapBridge.State(scope, "on", inComparisons = false),
             FakeRecapBridge.State(scope, "accepted"),
             FakeRecapBridge.State(scope, "off"),
-            FakeRecapBridge.State(scope, "off", working = true, notSaved = true),
+            FakeRecapBridge.State(scope, "off", notSaved = true, notSavedLine = FakeRecapBridge.OFFLINE),
+            FakeRecapBridge.State(scope, "off", working = true),
         )
         for (state in states) assertEquals(state.toString(), state.view(), RecapChoiceView.read(state.json()))
+    }
+
+    /** Core's view has no `form` (gone after R-A2C) and the phone needs none. */
+    @Test
+    fun theViewCarriesNoForm() {
+        val json = FakeRecapBridge.State(scope, "on").json()
+        assertNull(json["form"])
+        assertEquals(FakeRecapBridge.State(scope, "on").view(), RecapChoiceView.read(json))
     }
 
     @Test

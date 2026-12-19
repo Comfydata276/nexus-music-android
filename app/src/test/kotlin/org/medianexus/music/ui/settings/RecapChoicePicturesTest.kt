@@ -20,14 +20,12 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import java.io.File
 import java.util.concurrent.TimeUnit
-import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.nexus.FakeRecapBridge
-import org.medianexus.music.nexus.JournalScope
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.theme.NexusTheme
 import org.medianexus.music.ui.theme.THEMES
@@ -50,7 +48,7 @@ import org.robolectric.shadows.ShadowDialog
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class RecapChoicePicturesTest {
     @get:Rule val composeAwake = ComposeAwake()
-    private val scope = JournalScope(JsonPrimitive("b0"), JsonPrimitive("7"), JsonPrimitive(1))
+    private val scope = FakeRecapBridge.SCOPE
     private val words = FakeRecapBridge.words
     // (The report's own words, at their real length: the fake's are short.)
     private val real = words.copy(
@@ -98,7 +96,7 @@ class RecapChoicePicturesTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         made += controller
         val view = FakeRecapBridge.State(scope, "not_told", notSaved = true).view().copy(words = real)
-        controller.get().setContent { NexusTheme(THEMES[0]) { RecapChoiceNotice(view, { _, _ -> }, close = {}) } }
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecapChoiceNotice(view, RecapChooser.NONE, close = {}) } }
         frames(500)
         val box = dialog()!!.window!!.decorView
         val screen = controller.get().window.decorView
@@ -120,7 +118,7 @@ class RecapChoicePicturesTest {
         val view = state.view().copy(words = real)
         controller.get().setContent {
             NexusTheme(THEMES[0]) {
-                Column(Modifier.verticalScroll(rememberScrollState())) { RecapChoiceSetting(view) { _, _ -> } }
+                Column(Modifier.verticalScroll(rememberScrollState())) { RecapChoiceSetting(view, RecapChooser.NONE) }
             }
         }
         frames(500)
@@ -138,6 +136,44 @@ class RecapChoicePicturesTest {
 
     @Test @Config(qualifiers = "w556dp-h313dp-land-xhdpi")
     fun noticeOnASmallPhoneOnItsSideLargeText() = notice("notice-small-landscape-1.3x", 1.3f)
+
+    /** R-A2P must fix 4: the largest text on a small phone on its side, with the failure line: the
+     *  title, text and line scroll together; the three buttons stay whole, full size and pressable;
+     *  the text's last sentence and the whole line can be scrolled to. */
+    @Test @Config(qualifiers = "w480dp-h270dp-land-xhdpi")
+    fun noticeAtTheLargestTextOnASmallPhoneOnItsSide() {
+        RuntimeEnvironment.setFontScale(2f)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        val view = FakeRecapBridge.State(scope, "not_told", notSaved = true).view().copy(words = real)
+        controller.get().setContent { NexusTheme(THEMES[0]) { RecapChoiceNotice(view, RecapChooser.NONE, close = {}) } }
+        frames(500)
+        val box = dialog()!!.window!!.decorView
+        val screen = controller.get().window.decorView
+        assertTrue("the box fits the screen (${box.height} <= ${screen.height})", box.height <= screen.height)
+        val touch = 48f * box.resources.displayMetrics.density
+        for (label in listOf(real.ok, real.switchOff, real.read)) {
+            val button = nodes(box).firstOrNull { it.config.getOrNull(SemanticsActions.OnClick) != null && label in words(it) }
+            assertTrue("$label is there to press", button != null)
+            val bounds = button!!.boundsInWindow
+            assertTrue("$label whole on screen ($bounds in ${box.width}x${box.height})",
+                bounds.top >= 0f && bounds.bottom <= box.height && bounds.left >= 0f && bounds.right <= box.width)
+            assertTrue("$label full size (${bounds.height} >= $touch)", bounds.height >= touch - 1f)
+        }
+        val scroller = nodes(box).firstOrNull { it.config.getOrNull(SemanticsActions.ScrollBy) != null }
+        assertTrue("the text scrolls", scroller != null)
+        scroller!!.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 100_000f)
+        frames()
+        val port = nodes(box).first { it.config.getOrNull(SemanticsActions.ScrollBy) != null }.boundsInWindow
+        fun bottom(node: SemanticsNode) = node.positionInWindow.y + node.size.height
+        val last = nodes(box).first { words(it).any { text -> text.endsWith("Delete my listening data.") } }
+        assertTrue("the last sentence can be read (${bottom(last)} in ${port.top}..${port.bottom})",
+            bottom(last) <= port.bottom + 1f && bottom(last) >= port.top)
+        val line = nodes(box).first { FakeRecapBridge.NOT_SAVED in words(it) }
+        assertTrue("the whole line can be read (${line.positionInWindow.y}..${bottom(line)} in ${port.top}..${port.bottom})",
+            line.positionInWindow.y >= port.top - 1f && bottom(line) <= port.bottom + 1f)
+        picture("notice-small-landscape-2x-scrolled", controller.get(), dialog())
+    }
 
     @Test @Config(qualifiers = "w360dp-h640dp-xhdpi")
     fun settingsOnWithComparisons() = settings("settings-on-360dp", 1f, FakeRecapBridge.State(scope, "on"))

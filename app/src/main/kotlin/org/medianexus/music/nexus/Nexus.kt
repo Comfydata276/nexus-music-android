@@ -299,6 +299,8 @@ class Nexus internal constructor(
     private data class Effects(
         val items: List<JsonObject>, val atStart: Boolean, val signOut: Boolean, val line: LiveDriver.Update?,
         val signInIsError: Boolean, val noticeAcknowledged: JsonObject?,
+        /** The core turn these came from ([turns]); 0 for effects made here. */
+        val turn: Long = 0L,
     )
     private class Awaiting(val rest: Effects, val change: JsonObject)
     private val ready = ArrayDeque<Effects>()
@@ -407,6 +409,11 @@ class Nexus internal constructor(
     /** A2: core's view of recap choices for the account signed in; null at a server without them
      *  (the phone shows what it showed before A2). */
     internal val recapChoice: StateFlow<RecapChoiceView?> = keptRecapChoice
+    private val recapGate = RecapPressGate()
+    /** A2: a write press of this phone's is out (see [RecapPressGate]). */
+    internal val recapChoiceBusy: StateFlow<Boolean> = recapGate.busy
+    /** Core turns whose effects were queued, counted (only touched on [worker]). */
+    private var turns = 0L
     private val keptRecording = MutableStateFlow(false)
     /** This device records for the account signed in (its consent is not NONE): Windows' `journal::recording()`. */
     internal val recordsNow: StateFlow<Boolean> = keptRecording
@@ -448,9 +455,18 @@ class Nexus internal constructor(
 
     /** A2: a press on the one-time notice or a recap switch, told to core for the account and life
      *  it was drawn for (one drawn for another is not told). Core decides whether anything is sent. */
-    internal fun recapChoose(scope: JournalScope, press: RecapPress) = onWorker {
-        if (machine != 0L && keptRecapChoice.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
-            tellAccount(recordingEvent("recap_choose", buildJsonObject { put("press", press.wire) }))
+    internal fun recapChoose(scope: JournalScope, press: RecapPress) {
+        // (On the main thread: a second tap before the first is answered is not told at all.)
+        if (!recapGate.take(press)) return
+        if (stopped.get()) return run { if (press.writes) recapGate.dropped() }
+        onWorker {
+            val before = turns
+            if (machine != 0L && keptRecapChoice.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
+                if (press.writes) recapGate.told(before + 1)
+                tellAccount(recordingEvent("recap_choose", buildJsonObject { put("press", press.wire) }))
+            }
+            // (Not told, or the machine made no turn of it: nothing is out.)
+            if (press.writes && turns == before) recapGate.dropped()
         }
     }
 
@@ -510,8 +526,10 @@ class Nexus internal constructor(
     }
 
 
-    private fun showRecapChoice(body: JsonObject?) {
-        keptRecapChoice.value = body?.let(RecapChoiceView::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
+    private fun showRecapChoice(body: JsonObject?, turn: Long) {
+        val shown = body?.let(RecapChoiceView::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
+        keptRecapChoice.value = shown
+        recapGate.published(turn, shown)
     }
 
     /** Publish consent only after the account state is durable. */
@@ -1116,10 +1134,12 @@ class Nexus internal constructor(
         // The transport still requires a fully published feature session.
         featureOwner.value = nextApp?.scope
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
+        turns++
         ready.addLast(Effects(
             if (recording?.recapEnabled == true) withRecapEffects(does, out) + heldEffects(out) else does, atStart, signOut, line,
             (out["sign_in_is_error"] as? JsonPrimitive)?.booleanOrNull == true,
             out["recording_notice_acknowledged"] as? JsonObject,
+            turn = turns,
         ))
         drain()
     }
@@ -1352,7 +1372,7 @@ class Nexus internal constructor(
                 }
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
                 "recap_status" -> showRecapStatus(value as? JsonObject)
-                "recap_choice" -> showRecapChoice(value as? JsonObject)
+                "recap_choice" -> showRecapChoice(value as? JsonObject, batch.turn)
                 "held_status" -> showHeld(value as? JsonObject)
                 // (How the question ended, core's words: said once, as a passing message for this person.)
                 "held_said" -> (value as? JsonPrimitive)?.contentOrNull?.let { words ->

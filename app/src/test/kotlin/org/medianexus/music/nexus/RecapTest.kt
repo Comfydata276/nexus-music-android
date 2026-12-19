@@ -94,8 +94,10 @@ class RecapTest {
         val ordinary = listOf(recordingEvent("move_legacy", JsonPrimitive(true)),
             recordingEvent("keep_account", JsonPrimitive(true)))
         val result = withRecapEffects(ordinary, reply)
-        assertEquals(listOf("move_legacy", "recap_journal", "keep_account", "recap_journal", "recap_status"),
+        assertEquals(listOf("move_legacy", "recap_journal", "keep_account", "recap_journal", "recap_status", "recap_choice"),
             result.map { it.keys.single() })
+        // A2: core's choice view follows the status; none from this core (a server without choices).
+        assertEquals(kotlinx.serialization.json.JsonNull, result.last().getValue("recap_choice"))
         val life = result[1].getValue("recap_journal").jsonObject.getValue("life_moved").jsonObject
         assertEquals(mapOf("life" to JsonPrimitive(8)), life)
     }

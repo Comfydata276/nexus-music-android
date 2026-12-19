@@ -61,7 +61,8 @@ internal fun RecordingSetting(graph: Graph) {
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
     val choice by nexus.recapChoice.collectAsStateWithLifecycle()
     RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) }, seen = graph.recapOffer::seen,
-        choice = choice, choose = remember(nexus) { NexusRecapChooser(nexus) })
+        choice = choice, choose = remember(nexus) { NexusRecapChooser(nexus) },
+        noticeUp = choice?.scope?.let { it == graph.recapOffer.choiceShown } == true)
 }
 
 @Composable
@@ -70,14 +71,16 @@ internal fun RecordingSetting(
     told: RecapNoticeTold,
     seen: (org.medianexus.music.nexus.JournalScope) -> Unit = {},
     choice: org.medianexus.music.nexus.RecapChoiceView? = null,
-    choose: RecapChooser = RecapChooser { _, _ -> },
+    choose: RecapChooser = RecapChooser.NONE,
+    /** The one-time notice is up over this (its failure line is said there, not here). */
+    noticeUp: Boolean = false,
 ) {
     // (Told as Settings' About section shows, as Windows tells it, row or no row: core asks only
     // when it has something to ask.)
     RecapRowWanted(told)
     // A2: at a server that takes choices, the two switches and Read, from core's view alone (the
     // old row's words are not drawn there: they speak of the old notice).
-    if (choice != null) return RecapChoiceSetting(choice, choose)
+    if (choice != null) return RecapChoiceSetting(choice, choose, noticeUp)
     // P74 R4: no recap status from core (signed out, or no word from the server yet this run:
     // started offline or with the server down), no row, as on Windows: never a title with no
     // words, and never the sign-in notice opened from here. It appears when core gives a status.
@@ -173,6 +176,7 @@ internal interface RecapNoticeTold {
 internal class NexusRecapChooser(private val nexus: org.medianexus.music.nexus.Nexus) : RecapChooser {
     override fun choose(scope: org.medianexus.music.nexus.JournalScope, press: org.medianexus.music.nexus.RecapPress) =
         nexus.recapChoose(scope, press)
+    override val busy: kotlinx.coroutines.flow.StateFlow<Boolean> get() = nexus.recapChoiceBusy
 }
 
 internal class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
@@ -441,6 +445,10 @@ internal fun ListeningDialogFrame(
     // its window fills the screen then, so nothing beside the box is "outside". (Without it
     // Android moves a box up for the keyboard only as far as the field: the buttons stay under.)
     aboveKeyboard: Boolean = false,
+    // A2 (R-A2P must fix 4): the title, the text and the line beside the buttons scroll together,
+    // and only the buttons stay out of the scroll: on a small phone on its side at large text, with
+    // a failure line, there is no height for a fixed title and line above two rows of buttons.
+    scrollText: Boolean = false,
     actions: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
@@ -459,11 +467,19 @@ internal fun ListeningDialogFrame(
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
-            val bodyScroll = if (scrollAll) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
-            Column(bodyScroll, verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
-            // A line beside the buttons, outside the scroll, so it is seen when it changes.
-            status?.let { ListeningText(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+            if (scrollText && !scrollAll) {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
+                    status?.let { ListeningText(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                }
+            } else {
+                BasicText(title, Modifier.semantics { heading() }, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
+                val bodyScroll = if (scrollAll) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
+                Column(bodyScroll, verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
+                // A line beside the buttons, outside the scroll, so it is seen when it changes.
+                status?.let { ListeningText(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+            }
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),

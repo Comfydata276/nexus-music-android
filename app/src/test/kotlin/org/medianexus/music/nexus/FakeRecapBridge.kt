@@ -29,7 +29,12 @@ internal object FakeRecapBridge {
         saving = "Saving…",
     )
     const val NOT_SAVED = "That couldn't be saved, so nothing has changed. Try again when your Nexus server can be reached."
+    /** The line a press ends with while Offline mode is on (R-A2C should-know 7, as core may give it). */
+    const val OFFLINE = "Offline mode is on. Turn it off to change this."
     const val CHECKING = "Checking…"
+
+    /** A backend and account as the phone's journal keeps them (hex backend id, numeric account). */
+    val SCOPE = JournalScope(JsonPrimitive("0123456789abcdef0123456789abcdef"), JsonPrimitive(7), JsonPrimitive(1))
 
     /** One state as the server last answered it (`recording`, null: not known yet), and core's
      *  own facts for this run: the notice put off by a close, a press out, a press not saved. */
@@ -41,7 +46,15 @@ internal object FakeRecapBridge {
         val notSaved: Boolean = false,
         val inComparisons: Boolean = true,
         val unknownLine: String = CHECKING,
+        /** The words of a press not saved: core's generic line, or its Offline one. */
+        val notSavedLine: String = NOT_SAVED,
     ) {
+        init {
+            // (As core: a press clears the last one's line, and none is out while not known.)
+            require(!(working && notSaved)) { "core never shows a press out beside a press not saved" }
+            require(!(working && recording == null)) { "core takes no press while the state is not known" }
+        }
+
         private val recorded get() = recording == "accepted" || recording == "on"
 
         /** The JSON core's bridge puts beside `recap_status`. */
@@ -49,12 +62,11 @@ internal object FakeRecapBridge {
             put("account", scope.account)
             put("life", scope.life)
             put("recording", recording?.let(::JsonPrimitive) ?: JsonNull)
-            put("form", when (recording) { null -> "as_kept"; "accepted", "on" -> "recap"; else -> "old" })
             put("notice_wanted", recording == "not_told" && !putOff)
             put("working", working)
             put("switch_on", recording?.let { JsonPrimitive(recorded) } ?: JsonNull)
             put("comparisons", if (recorded) JsonPrimitive(inComparisons) else JsonNull)
-            put("line", if (notSaved) JsonPrimitive(NOT_SAVED) else JsonNull)
+            put("line", if (notSaved) JsonPrimitive(notSavedLine) else JsonNull)
             put("unknown_line", if (recording == null) JsonPrimitive(unknownLine) else JsonNull)
             put("words", buildJsonObject {
                 put("title", words.title)
@@ -76,21 +88,18 @@ internal object FakeRecapBridge {
         fun view() = RecapChoiceView(
             scope = scope,
             recording = recording,
-            form = when (recording) { null -> "as_kept"; "accepted", "on" -> "recap"; else -> "old" },
             noticeWanted = recording == "not_told" && !putOff,
             working = working,
             switchOn = recording?.let { recorded },
             comparisons = if (recorded) inComparisons else null,
-            line = if (notSaved) NOT_SAVED else null,
+            line = if (notSaved) notSavedLine else null,
             unknownLine = if (recording == null) unknownLine else null,
             words = words,
         )
     }
 
-    /** `recap_status` at a server that takes choices: core no longer offers the old notice. */
+    /** `recap_status` at a server that takes choices: core offers no old notice and gives no row. */
     fun status(scope: JournalScope, recording: String?) = RecapStatus(
         scope, confirmed = recording == "accepted" || recording == "on", notice = null, accepting = false, accountFull = false,
-        row = if (recording == "accepted") "accepted" else "unreached", rowWords = "Couldn't reach your Nexus server.", readable = recording == "accepted",
-        acceptedText = "Accepted, in core's words.",
     )
 }
