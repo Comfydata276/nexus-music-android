@@ -80,6 +80,103 @@ internal data class RecapStatus(
     }
 }
 
+/** A2: a press on the one-time notice or a recap switch in Settings, About, as core's bridge takes
+ *  it (`{"recap_choose":{"press":"ok"}}`). Every press is told; core decides whether anything is sent. */
+internal enum class RecapPress(val wire: String) {
+    OK("ok"),
+    SWITCH_OFF("switch_off"),
+    SWITCH_ON("switch_on"),
+    LEAVE_COMPARISONS("leave_comparisons"),
+    REJOIN_COMPARISONS("rejoin_comparisons"),
+    /** The notice went away without OK or Switch off (back, a tap outside, the app closing). */
+    CLOSED("closed"),
+}
+
+/** A2: every word of the one-time notice and the two Settings rows, core's (`RecapWords`). */
+internal data class RecapWords(
+    val title: String,
+    val body: String,
+    val ok: String,
+    val switchOff: String,
+    val read: String,
+    /** What "Read what is recorded" opens: the existing text, its heading first. */
+    val recorded: String,
+    val recordingRow: String,
+    val on: String,
+    val off: String,
+    val recordingLine: String,
+    val comparisonsRow: String,
+    val saving: String,
+) {
+    companion object {
+        fun read(value: JsonObject): RecapWords? {
+            fun word(key: String) = (value[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            return RecapWords(
+                word("title") ?: return null,
+                word("body") ?: return null,
+                word("ok") ?: return null,
+                word("switch_off") ?: return null,
+                word("read") ?: return null,
+                word("recorded") ?: return null,
+                word("recording_row") ?: return null,
+                word("on") ?: return null,
+                word("off") ?: return null,
+                word("recording_line") ?: return null,
+                word("comparisons_row") ?: return null,
+                word("saving") ?: return null,
+            )
+        }
+    }
+}
+
+/**
+ * A2: what the phone shows about recap recording at a server that takes choices, core's view
+ * (`RecapChoiceView`, beside `recap_status` in each answer; absent at a server without choices,
+ * where the phone shows what it showed before A2). All of it is the server's last answer as core
+ * keeps it, never a press: the phone draws it and tells presses, and decides nothing.
+ */
+internal data class RecapChoiceView(
+    val scope: JournalScope,
+    /** `accepted`, `on`, `off`, `not_told`, or null while not known. For information only. */
+    val recording: String?,
+    /** `as_kept`, `recap` or `old`: for the journal (stage 2). */
+    val form: String,
+    /** The one-time notice is to be on screen. */
+    val noticeWanted: Boolean,
+    /** A press's call is out: no button or switch takes a press; [RecapWords.saving] shows. */
+    val working: Boolean,
+    /** The recording switch's position; null while not known (no position, [unknownLine] under it). */
+    val switchOn: Boolean?,
+    /** The comparisons switch at `in`; null: not shown. */
+    val comparisons: Boolean?,
+    /** After a press that was not saved: core's line, until it goes. */
+    val line: String?,
+    /** While the state is not known: why, under the recording switch. */
+    val unknownLine: String?,
+    val words: RecapWords,
+) {
+    companion object {
+        fun read(value: JsonObject): RecapChoiceView? {
+            val scope = JournalScope.read(value) ?: return null
+            val words = (value["words"] as? JsonObject)?.let(RecapWords::read) ?: return null
+            fun text(key: String) = (value[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            fun flag(key: String) = (value[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+            return RecapChoiceView(
+                scope,
+                recording = text("recording"),
+                form = text("form") ?: "as_kept",
+                noticeWanted = flag("notice_wanted") == true,
+                working = flag("working") == true,
+                switchOn = flag("switch_on"),
+                comparisons = flag("comparisons"),
+                line = text("line"),
+                unknownLine = text("unknown_line"),
+                words = words,
+            )
+        }
+    }
+}
+
 /** The Downloads tab has its own known label even when the player retained only its route. */
 internal fun recapSourceName(source: String?, context: String, downloadsLabel: () -> String): String? = when {
     source == null -> null
@@ -152,5 +249,7 @@ internal fun withRecapEffects(ordinary: List<JsonObject>, out: JsonObject): List
             addAll(effects[index + 1])
         }
         add(recordingEvent("recap_status", out["recap_status"] ?: JsonNull))
+        // A2: core's view of recap choices, beside the status; absent at a server without choices.
+        add(recordingEvent("recap_choice", out["recap_choice"] ?: JsonNull))
     }
 }

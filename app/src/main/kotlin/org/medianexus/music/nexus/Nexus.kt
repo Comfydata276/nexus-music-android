@@ -403,6 +403,10 @@ class Nexus internal constructor(
     internal val recordingWords: StateFlow<String?> = keptRecordingWords
     private val keptRecapStatus = MutableStateFlow<RecapStatus?>(null)
     internal val recapStatus: StateFlow<RecapStatus?> = keptRecapStatus
+    private val keptRecapChoice = MutableStateFlow<RecapChoiceView?>(null)
+    /** A2: core's view of recap choices for the account signed in; null at a server without them
+     *  (the phone shows what it showed before A2). */
+    internal val recapChoice: StateFlow<RecapChoiceView?> = keptRecapChoice
     private val keptRecording = MutableStateFlow(false)
     /** This device records for the account signed in (its consent is not NONE): Windows' `journal::recording()`. */
     internal val recordsNow: StateFlow<Boolean> = keptRecording
@@ -441,6 +445,14 @@ class Nexus internal constructor(
 
     /** The notice's dialog is in front of the person again (C53): a press counts from here. */
     internal fun recapShown() = onWorker { if (machine != 0L) tellAccount(recordingEvent("recap_shown", emptyLine)) }
+
+    /** A2: a press on the one-time notice or a recap switch, told to core for the account and life
+     *  it was drawn for (one drawn for another is not told). Core decides whether anything is sent. */
+    internal fun recapChoose(scope: JournalScope, press: RecapPress) = onWorker {
+        if (machine != 0L && keptRecapChoice.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
+            tellAccount(recordingEvent("recap_choose", buildJsonObject { put("press", press.wire) }))
+        }
+    }
 
     private fun recapPress(scope: JournalScope, action: String) {
         if (machine != 0L && keptRecapStatus.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
@@ -498,11 +510,16 @@ class Nexus internal constructor(
     }
 
 
+    private fun showRecapChoice(body: JsonObject?) {
+        keptRecapChoice.value = body?.let(RecapChoiceView::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
+    }
+
     /** Publish consent only after the account state is durable. */
     private fun publish() {
         val saved = parts.saved
         val notice = saved?.let { safe { Core.nexusRecordingNotice(it) } }
         if (keptRecapStatus.value?.scope != saved?.let(JournalScope::saved)) keptRecapStatus.value = null
+        if (keptRecapChoice.value?.scope != saved?.let(JournalScope::saved)) keptRecapChoice.value = null
         keptRecordingWords.value = (notice?.get("words") as? JsonPrimitive)?.contentOrNull
         val scope = when ((notice?.get("scope") as? JsonPrimitive)?.contentOrNull) {
             "listening" -> RecordingConsent.LISTENING
@@ -1335,6 +1352,7 @@ class Nexus internal constructor(
                 }
                 "hand" -> (value as? JsonObject)?.let { hand(it, batch.atStart) }
                 "recap_status" -> showRecapStatus(value as? JsonObject)
+                "recap_choice" -> showRecapChoice(value as? JsonObject)
                 "held_status" -> showHeld(value as? JsonObject)
                 // (How the question ended, core's words: said once, as a passing message for this person.)
                 "held_said" -> (value as? JsonPrimitive)?.contentOrNull?.let { words ->

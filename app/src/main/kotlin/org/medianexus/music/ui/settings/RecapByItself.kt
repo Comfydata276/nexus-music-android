@@ -63,6 +63,35 @@ internal class RecapOffer {
         offered = null
     }
 
+    /** A2: the one-time notice's account and life, open having come up by itself. Whether it is
+     *  wanted at all is core's (`notice_wanted`); this only keeps it up across a recreation. */
+    var choiceOpen by mutableStateOf<JournalScope?>(null)
+        private set
+
+    /** The view it was closed on (back, a tap outside): it does not come up again until core's
+     *  view changes (core puts it off for the run on that close, or, with a press out, answers). */
+    private var dismissed: org.medianexus.music.nexus.RecapChoiceView? = null
+
+    fun choiceSays(view: org.medianexus.music.nexus.RecapChoiceView?) {
+        if (view == null || !view.noticeWanted || view.scope != choiceOpen) choiceOpen = null
+        if (dismissed != view) dismissed = null
+    }
+
+    fun choiceOpens(scope: JournalScope) {
+        choiceOpen = scope
+    }
+
+    fun choiceClosed(view: org.medianexus.music.nexus.RecapChoiceView) {
+        choiceOpen = null
+        dismissed = view
+    }
+
+    fun choiceDismissed(view: org.medianexus.music.nexus.RecapChoiceView) = dismissed == view
+
+    fun choiceHidden(scope: JournalScope) {
+        if (choiceOpen == scope) choiceOpen = null
+    }
+
     /** Opened from Read in Settings: had this run, as one opened by itself. */
     fun seen(scope: JournalScope) {
         offered = scope
@@ -99,6 +128,8 @@ internal fun recapCarGate(
 internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boolean) {
     val nexus = graph.nexus ?: return
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
+    val choice by nexus.recapChoice.collectAsStateWithLifecycle()
+    val choose = remember(nexus) { NexusRecapChooser(nexus) }
     val records by nexus.recordsNow.collectAsStateWithLifecycle()
     val held by nexus.held.collectAsStateWithLifecycle()
     val car by graph.car.state.collectAsStateWithLifecycle()
@@ -107,7 +138,7 @@ internal fun RecapNoticeByItself(graph: Graph, shown: NexusShown?, formUp: Boole
     val told = remember(nexus) { NexusRecapTold(nexus) }
     // After the sign-in form, its bar and the sign-in notice, as the held-history question waits.
     val signedIn = shown?.screen == "signed_in" && shown.notice == null && !formUp
-    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told, carConnected, carSettled)
+    RecapNoticeByItself(recap, graph.recapOffer, signedIn && records, held?.ask != true, graph.heldPlace, told, carConnected, carSettled, choice, choose)
 }
 
 /** [first]: nothing of the sign-in's is in front, and the device records. [heldQuiet]: the
@@ -122,7 +153,11 @@ internal fun RecapNoticeByItself(
     told: RecapNoticeTold,
     carConnected: Boolean? = null,
     carSettled: Boolean = true,
+    choice: org.medianexus.music.nexus.RecapChoiceView? = null,
+    choose: RecapChooser = RecapChooser { _, _ -> },
 ) {
+    // A2: a server that takes choices has the one-time notice instead (core offers no other there).
+    if (choice != null) return RecapChoiceByItself(choice, offer, first, heldQuiet, place, choose, carConnected, carSettled)
     LaunchedEffect(status, offer) { offer.says(status) }
     // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made
     // anew starts with nothing up, so its first frames, before `shown` arrives, hide nothing.)
@@ -136,14 +171,30 @@ internal fun RecapNoticeByItself(
     val text = recapNoticeText(status)
     if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed, survivesRecreation = true)
     if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up || carConnected == true) return
+    OpensByItself(status.scope, offer, place, carConnected, carSettled) { offer.opens(status.scope) }
+}
+
+/**
+ * The wait both notices open through: in front, over the plain window, with nobody touching it (as
+ * the held-history question), and after CarPresence's initial read settles (or CAR_SETTLE_WAIT_MS
+ * elapses): a press meant for what was there never answers it, and cold-starting in a car never
+ * opens it. A car connecting meanwhile takes the caller out of the composition, and the wait with it.
+ */
+@Composable
+internal fun OpensByItself(
+    key: JournalScope,
+    offer: RecapOffer,
+    place: HeldPlace,
+    carConnected: Boolean?,
+    carSettled: Boolean,
+    opens: () -> Unit,
+) {
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val latestCarConnected by rememberUpdatedState(carConnected)
     val latestCarSettled by rememberUpdatedState(carSettled)
-    LaunchedEffect(status.scope, offer, view, lifecycle) {
-        // In front, over the plain window, with nobody touching it (as the held-history question),
-        // and after CarPresence's initial read settles (or CAR_SETTLE_WAIT_MS elapses): a press
-        // meant for what was there never answers it, and cold-starting in a car never spends the once.
+    val latestOpens by rememberUpdatedState(opens)
+    LaunchedEffect(key, offer, view, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             withContext(Dispatchers.Main.immediate) {
                 var plain = 0
@@ -154,7 +205,7 @@ internal fun RecapNoticeByItself(
                     val gate = recapCarGate(latestCarConnected, latestCarSettled, now - settleStart)
                     if (gate == RecapCarGate.ALLOW && plainWindow(view) && place.handsOff(now)) plain++ else plain = 0
                 }
-                offer.opens(status.scope)
+                latestOpens()
             }
         }
     }

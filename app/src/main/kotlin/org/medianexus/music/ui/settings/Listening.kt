@@ -59,14 +59,25 @@ import org.medianexus.music.ui.theme.Theme
 internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
-    RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) }, seen = graph.recapOffer::seen)
+    val choice by nexus.recapChoice.collectAsStateWithLifecycle()
+    RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) }, seen = graph.recapOffer::seen,
+        choice = choice, choose = remember(nexus) { NexusRecapChooser(nexus) })
 }
 
 @Composable
-internal fun RecordingSetting(recap: org.medianexus.music.nexus.RecapStatus?, told: RecapNoticeTold, seen: (org.medianexus.music.nexus.JournalScope) -> Unit = {}) {
+internal fun RecordingSetting(
+    recap: org.medianexus.music.nexus.RecapStatus?,
+    told: RecapNoticeTold,
+    seen: (org.medianexus.music.nexus.JournalScope) -> Unit = {},
+    choice: org.medianexus.music.nexus.RecapChoiceView? = null,
+    choose: RecapChooser = RecapChooser { _, _ -> },
+) {
     // (Told as Settings' About section shows, as Windows tells it, row or no row: core asks only
     // when it has something to ask.)
     RecapRowWanted(told)
+    // A2: at a server that takes choices, the two switches and Read, from core's view alone (the
+    // old row's words are not drawn there: they speak of the old notice).
+    if (choice != null) return RecapChoiceSetting(choice, choose)
     // P74 R4: no recap status from core (signed out, or no word from the server yet this run:
     // started offline or with the server down), no row, as on Windows: never a title with no
     // words, and never the sign-in notice opened from here. It appears when core gives a status.
@@ -158,6 +169,12 @@ internal interface RecapNoticeTold {
     fun shown()
 }
 
+/** A2: a press, told to core through the bridge (`recap_choose`). */
+internal class NexusRecapChooser(private val nexus: org.medianexus.music.nexus.Nexus) : RecapChooser {
+    override fun choose(scope: org.medianexus.music.nexus.JournalScope, press: org.medianexus.music.nexus.RecapPress) =
+        nexus.recapChoose(scope, press)
+}
+
 internal class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
     override fun wanted() = nexus.recapWanted()
     override fun unwanted() = nexus.recapUnwanted()
@@ -184,12 +201,6 @@ internal class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexu
  * - Later stays pressable while an Accept is out or held; Accept takes no second press then;
  * - the line beside the buttons is `recap_status.words`, core's, exactly.
  */
-private tailrec fun android.content.Context.findActivity(): android.app.Activity? = when (this) {
-    is android.app.Activity -> this
-    is android.content.ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
 @Composable
 internal fun RecapNotice(
     status: org.medianexus.music.nexus.RecapStatus?,
@@ -202,8 +213,7 @@ internal fun RecapNotice(
      *  Accept waiting on the server. */
     survivesRecreation: Boolean = false,
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val recreating: () -> Boolean = { survivesRecreation && context.findActivity()?.isChangingConfigurations == true }
+    val recreating = rememberRecreating(survivesRecreation)
     val edges = remember(told) { RecapNoticeEdges(told) }
     DisposableEffect(edges) { onDispose { if (!recreating()) edges.closed() } }
     val dismiss = { edges.closed(); close() }
