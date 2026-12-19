@@ -84,7 +84,8 @@ class WaitingForServerCallersTest {
         "ui/shell/Shell.kt" to 10,
         // `navigator.open(route)` in `Ui.open`.
         "ui/shell/Ui.kt" to 1,
-        "ui/stats/StatsPage.kt" to 4,
+        // Stats: Back, artist, album, playlist, and genre cards.
+        "ui/stats/StatsPage.kt" to 5,
     )
 
     /** A call's surroundings, as made: always a press's handler. */

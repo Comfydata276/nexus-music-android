@@ -34,7 +34,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
@@ -72,6 +75,7 @@ import org.medianexus.music.playback.PlayingFrom
 import org.medianexus.music.store.SecretBox
 import org.medianexus.music.store.SongTable
 import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.lists.GenrePage
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Navigator
 import org.medianexus.music.ui.shell.Route
@@ -112,6 +116,7 @@ class StatsPageTest {
     @After
     fun stop() {
         try {
+            RuntimeEnvironment.setFontScale(1f)
             for (controller in controllers) runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
             frames()
             retire(app.graph)
@@ -165,11 +170,6 @@ class StatsPageTest {
                 }
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
                 "/nexus/api/events/stats" -> standIn.feature("stats")
-                "/rest/getAlbumList2" -> if (request.url.queryParameter("genre") == "Removed Genre") {
-                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
-                        .body("""{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"albumList2":{}}}""")
-                        .build()
-                } else standIn.there(request)
                 else -> standIn.there(request)
             }
         }
@@ -299,9 +299,12 @@ class StatsPageTest {
                 }
             }
         }
-        frames(600)
-        val root = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
-        val all = nodes(root)
+        val all = found("stats page with matched library") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "3:41" in words(n) } && it.any { n -> words(n) == "About" } }
+        }
 
         val partial = all.first { "Showing the latest 32,000 song starts" in words(it) }
         val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
@@ -399,9 +402,12 @@ class StatsPageTest {
                 }
             }
         }
-        frames(600)
-        val root = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
-        val all = nodes(root)
+        val all = found("stats page at large type") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "Recorded Foghorn" in words(n) } && it.any { n -> StatsWords["about"] in words(n) } }
+        }
         val fig1 = all.first { "45" in words(it) && "minutes listened" in words(it) }
         val fig2 = all.first { "12" in words(it) && "song starts" in words(it) }
         val fig3 = all.first { "2" in words(it) && "different songs" in words(it) }
@@ -460,5 +466,77 @@ class StatsPageTest {
         val from = PlayingFrom(source = statsSourceKey(0), origin = 0, songId = "song-1")
         assertTrue(from.placedOnPage(statsSourceKey(0), ids.size) { ids[it] }.isRow(statsSourceKey(0), 0, "song-1"))
         assertFalse(from.placedOnPage(statsSourceKey(3), ids.size) { ids[it] }.isRow(statsSourceKey(3), 0, "song-1"))
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun tappingTopGenreOpensGenrePageAndRemovedGenreShowsEmptyState() {
+        val overview = sampleOverview(partial = null).copy(
+            genres = listOf(
+                ListeningOverview.Rank(key = "", name = "Chamber Pop", detail = "", album = "", starts = "8 starts"),
+                ListeningOverview.Rank(key = "", name = "Removed Genre", detail = "", album = "", starts = "2 starts"),
+            ),
+        )
+        val (ui, route) = signedInWithStats(overview)
+        val mockServer = BackendStandIn::class.java.getDeclaredField("server").apply { isAccessible = true }
+            .get(standIn) as MockWebServer
+        val baseDispatcher = mockServer.dispatcher
+        mockServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.url.encodedPath.substringAfterLast('/').removeSuffix(".view") == "getAlbumList2" &&
+                    request.url.queryParameter("genre") == "Removed Genre"
+                ) {
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
+                        .body("""{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"albumList2":{}}}""")
+                        .build()
+                } else baseDispatcher.dispatch(request)
+        }
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(2400.dp)) {
+                        StatsPage(route)
+                    }
+                }
+            }
+        }
+        val all = found("genre tiles composed") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "Chamber Pop" in words(n) } && it.any { n -> "Removed Genre" in words(n) } }
+        }
+
+        val genreTile = all.first { "Chamber Pop" in words(it) && "8 starts" in words(it) }
+        assertNotNull("top genre tile is tappable", genreTile.config.getOrNull(SemanticsActions.OnClick))
+        genreTile.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals(Route.Genre("Chamber Pop"), ui.navigator.visible.last().route)
+        ui.navigator.back()
+
+        // Tapping a recorded genre no longer in the library opens GenrePage and shows its empty state (no dead tap).
+        val removedTile = all.first { "Removed Genre" in words(it) && "2 starts" in words(it) }
+        assertNotNull("removed genre tile is tappable", removedTile.config.getOrNull(SemanticsActions.OnClick))
+        removedTile.config[SemanticsActions.OnClick].action!!.invoke()
+        val opened = ui.navigator.visible.last().route as Route.Genre
+        assertEquals(Route.Genre("Removed Genre"), opened)
+
+        val genreController = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += genreController
+        genreController.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    GenrePage(opened)
+                }
+            }
+        }
+        found("removed genre empty state") {
+            frames(100)
+            val genreRoot = composeRoot(genreController.get().window.decorView)?.semanticsOwner?.rootSemanticsNode
+                ?: return@found null
+            val texts = nodes(genreRoot).map(::words)
+            Unit.takeIf { texts.any { "Removed Genre" in it } && texts.any { "No albums are tagged with this genre." in it } }
+        }
     }
 }

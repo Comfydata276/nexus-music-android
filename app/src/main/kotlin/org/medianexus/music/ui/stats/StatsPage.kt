@@ -276,7 +276,7 @@ fun StatsPage(route: Route.Stats) {
     }
     val genreCards = remember(overview?.genres) {
         overview?.genres.orEmpty().map { row ->
-            CardData(CardKind.GENRE, "", row.name, row.starts)
+            CardData(CardKind.GENRE, row.name, row.name, row.starts)
         }
     }
 
@@ -383,7 +383,12 @@ fun StatsPage(route: Route.Stats) {
                         )
                     }
                     if (genreCards.isNotEmpty()) item(key = "genres", contentType = "shelf") {
-                        Shelf(StatsWords["top_genres"], genreCards, onOpen = {}, cardWidth = 160.dp)
+                        Shelf(
+                            StatsWords["top_genres"],
+                            genreCards,
+                            onOpen = { card -> ui.open(Route.Genre(card.id)) },
+                            cardWidth = 160.dp,
+                        )
                     }
                     item(key = "about-heading", contentType = "title") {
                         SectionTitle(stringResource(R.string.about), Modifier.padding(top = 8.dp))
