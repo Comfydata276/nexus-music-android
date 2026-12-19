@@ -156,6 +156,30 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_that_is_not_sounding_names_no_place() {
+        let pending = turn(json!({ "kind": "chose", "at": 1000, "revision": 5 }));
+        let local = json!({
+            "songs": [{ "id": "a" }, { "id": "b" }],
+            "cursor": 0,
+            "position": 18.5,
+            "queued": 0,
+            "context": "Harbour",
+        });
+        let paused = turn(json!({
+            "kind": "capture",
+            "pending": pending,
+            "this_run": true,
+            "local": local,
+            "captured_at": 1003,
+            "sounding": false,
+            "place": "11111111111111111111111111111111",
+        }));
+        assert_eq!(paused["sounding"], false);
+        assert!(paused["place"].is_null());
+        assert_eq!(paused["queue"]["position_ms"], 18500);
+    }
+
+    #[test]
     fn pickup_prefers_the_exact_playable_occurrence_then_a_later_slot() {
         let queue = json!({
             "ids": ["repeat", "repeat", "after"], "current": "repeat", "index": 1,

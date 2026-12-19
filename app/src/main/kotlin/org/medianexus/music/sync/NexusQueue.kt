@@ -109,6 +109,10 @@ internal class NexusQueue(
         pulse.trySend(Unit)
     }
 
+    fun songMovedOn() {}
+
+    fun saveAtLeaving(wasPlaying: Boolean): Job? = null
+
     fun scopeChanged(session: AppScope?) = synchronized(offerLock) {
         if (seen?.scope != session) {
             seen = null
