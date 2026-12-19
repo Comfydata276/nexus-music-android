@@ -87,7 +87,32 @@ class LinkListsTest {
         assertFalse(known("album:al-ours", null))
         assertFalse(known("playlist:pl-theirs"))
         assertFalse(known("album:"))
-        assertFalse(known("liked"))
         assertFalse(known(""))
+    }
+
+    /** PIN-L (core MARK-L): Liked songs is always this account's; an artist's "All songs" is
+     *  known when the starting song is credited to that artist (its artist, a credit, or the
+     *  album artist), as Windows' `remote_source_known` has it. */
+    @Test
+    fun likedSongsAndAnArtistsSongsTheStartIsCreditedToAreKnown() {
+        assertTrue(known("liked"))
+        val credited = Song(id = "s2", artistId = "ar-main",
+            artists = listOf(org.medianexus.music.net.Credit(id = "ar-guest", name = "Guest")),
+            albumArtists = listOf(org.medianexus.music.net.Credit(id = "ar-album", name = "Album")))
+        for (id in listOf("ar-main", "ar-guest", "ar-album")) assertTrue(id, known("artist-songs:$id", credited))
+        assertFalse(known("artist-songs:ar-other", credited))
+        assertFalse(known("artist-songs:", credited))
+        assertFalse(known("artist-songs:ar-main", null))
+    }
+
+    /** PIN-L (core MARK 2): a take names the host's list; its starting song is the queue's
+     *  entry at its beginning, as the bridge hands it (`ready.queue`: entries, begin). */
+    @Test
+    fun aTakesStartingSongIsTheEntryItBeginsAt() {
+        val ready = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"queue": [[["s1", false], ["s2", false], ["s3", true]], 1]}""")
+        org.junit.Assert.assertEquals("s2", LinkLists.takenStart(ready))
+        org.junit.Assert.assertNull(LinkLists.takenStart(kotlinx.serialization.json.Json.parseToJsonElement("{}")))
+        org.junit.Assert.assertNull(LinkLists.takenStart(null))
     }
 }

@@ -1652,7 +1652,7 @@ class PlaybackService : MediaLibraryService() {
             putInt(EXTRA_AHEAD, player.ahead)
             putLong(EXTRA_QUEUE_REVISION, queue.revision)
             putString(EXTRA_SOURCE, queue.playingSource)
-            putInt(EXTRA_ORIGIN, queue.currentOrigin() ?: -1)
+            putInt(EXTRA_ORIGIN, queue.playingPlace())
             putBoolean(EXTRA_CONVERTED, queue.current()?.id?.let { id -> era?.needsConverting?.let { id in it } } == true)
             // The copy the song playing is being read from: what the format line says.
             putInt(EXTRA_PLAYING_KBPS, queue.currentUid()?.let { reading[it]?.kbps } ?: -1)

@@ -182,6 +182,9 @@ internal class PhoneLink(
         /** C48: the list a peer's start named, found in this account's library by the lookup
          *  of that start's songs (`finish`); only then is it installed with the queue. */
         val list: String? = null,
+        /** MARK 2: a take's lookup (`finish_pull`): the list core gives its queue is the host's,
+         *  checked as a start's is when the player is handed it ([PlayerPort]). */
+        val pull: Boolean = false,
         val takeHint: Moving? = null,
         /** After this turn the bridge drives the account of this person (a retirement's own
          *  turn: what it ends is still the retired account's). */
@@ -1070,7 +1073,7 @@ internal class PhoneLink(
         val owned = taken?.let { forAccount(it, sampledAt) }
         val capture = taken?.takeIf { owned != null }
         val snapshot = owned ?: JsonObject(emptyMap())
-        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, capture, continuing.get(), turn.list)
+        val port = PlayerPort(door, oldSide, oldFence, turn.songs, snapshot, capture, continuing.get(), turn.list, turn.pull)
         val markTurn = (turn.event as? JsonObject)?.containsKey("mark_finished") == true
         val event = turn.takeover?.let { decision ->
             effect("takeover") {
@@ -1430,7 +1433,7 @@ internal class PhoneLink(
             mail(Turn(effect(kind) {
                 put("work", handle)
                 put("found", buildJsonArray { songs.keys.forEach { add(JsonPrimitive(it)) } })
-            }, songs, door, lookupFinished = true, list = known))
+            }, songs, door, lookupFinished = true, list = known, pull = kind == "finish_pull"))
         }
     }
 
@@ -1443,6 +1446,7 @@ internal class PhoneLink(
         private var captured: LinkSide.Capture?,
         private val continuing: ContinuePress?,
         private val knownList: String? = null,
+        private val pulled: Boolean = false,
     ) {
         var appliedChoice: LinkSide.ChoiceState? = null
             private set
@@ -1498,7 +1502,8 @@ internal class PhoneLink(
                         if (request.continuing && continuing?.allowed?.invoke() != true) return@carryOut null
                         if (sender != null && !Core.nexusLinkPeerAllowed(source.machine, sender, clock())) return@carryOut null
                         // C48: the list goes in only as this turn's lookup found it.
-                        val checked = request.copy(list = request.list?.takeIf { it == knownList })
+                        val checked = request.copy(list = request.list?.takeIf { it == knownList ||
+                            pulled && LinkLists.known(it, LinkLists.takenStart(request.ready)?.let(songs::get), knowsPlaylist) })
                         val result = side.apply(checked, request.revision, songs, captured)
                         if (result == LinkSide.REFUSED) null else result to side.capture()
                     }

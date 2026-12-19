@@ -82,6 +82,10 @@ class Queue internal constructor(order: MutableList<Int>) {
     /** Where the song playing sits in the list the queue came from, if it came from one. */
     fun currentOrigin(): Int? = order.getOrNull(cursor)?.let { origins.getOrNull(it) }
 
+    /** Its place as the screens are told: [currentOrigin]; for a queue moved here with a list
+     *  of its own ([linkSource]) and no places, found by the song's id (PlayingFrom.BY_ID). */
+    fun playingPlace(): Int = currentOrigin() ?: if (linkSource != null) PlayingFrom.BY_ID else -1
+
     /** The songs in the order they play. */
     fun playingOrder(): List<Song> = order.map { songs[it] }
 

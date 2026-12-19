@@ -95,12 +95,20 @@ data class PlayingFrom(val source: String = "", val origin: Int = -1, val songId
     /** With another device the host ([hostSong], the song its mini player shows): on the page
      *  of the list it plays from, that song's row, by its id, only when the id is in the list
      *  once (the host's state cannot say which of two places). [placeOf] turns a song's place
-     *  in [idAt] into the place the page gives [isRow]. With this phone the host, unchanged. */
+     *  in [idAt] into the place the page gives [isRow]. With this phone the host, a queue moved
+     *  here with its list ([BY_ID]) is found the same way; one started from a page keeps its place. */
     fun placedOnPage(key: String, size: Int, placeOf: (Int) -> Int = { it }, idAt: (Int) -> String): PlayingFrom {
-        if (hostSong.isEmpty() || source != key) return this
+        val id = hostSong.ifEmpty { songId.takeIf { origin == BY_ID }.orEmpty() }
+        if (id.isEmpty() || source != key) return this
         var at = -1
-        for (i in 0 until size) if (idAt(i) == hostSong) { if (at >= 0) return copy(origin = -1); at = i }
-        return if (at < 0) copy(origin = -1) else copy(origin = placeOf(at), songId = hostSong)
+        for (i in 0 until size) if (idAt(i) == id) { if (at >= 0) return copy(origin = -1); at = i }
+        return if (at < 0) copy(origin = -1) else copy(origin = placeOf(at), songId = id)
+    }
+
+    companion object {
+        /** PIN-L: a queue moved here with its list and no places (a take from the host, or a
+         *  start by another device): the page finds its row by the song's id, as for a host. */
+        const val BY_ID = -2
     }
 }
 

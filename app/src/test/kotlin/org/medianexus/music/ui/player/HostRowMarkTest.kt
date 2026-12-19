@@ -67,4 +67,26 @@ class HostRowMarkTest {
         assertEquals(listOf(2), marked(here, north, listOf("song-184", "song-a", "song-184")))
         assertEquals(here, here.placedOnPage(north, 3) { "song-184" })
     }
+
+    /** PIN-L (core MARK 2, Windows' `taken_song`): a queue taken from the host, or started here
+     *  by another device, has its list but no places in it: its row is found by the song's id,
+     *  only when listed once. A queue started from a page here keeps its places. */
+    @Test
+    fun aQueueMovedHereWithItsListIsMarkedBySongIdListedOnce() {
+        val moved = org.medianexus.music.playback.Queue()
+        val songs = listOf("song-a", "song-184", "song-c").map { org.medianexus.music.net.Song(id = it, title = it) }
+        moved.replace(songs, 1, "North")
+        moved.linkSource = north
+        assertEquals(PlayingFrom.BY_ID, moved.playingPlace())
+        val from = PlayingFrom(source = north, origin = moved.playingPlace(), songId = "song-184")
+        assertEquals(listOf(1), marked(from, north, listOf("song-a", "song-184", "song-c")))
+        assertEquals(emptyList<Int>(), marked(from, north, listOf("song-184", "song-a", "song-184")))
+        assertEquals(emptyList<Int>(), marked(from, south, listOf("song-a", "song-184")))
+        // Started from a page here: its place; with no list and no place: none.
+        val page = org.medianexus.music.playback.Queue()
+        page.replace(songs, 2, "North", source = north, origins = listOf(0, 1, 2))
+        assertEquals(2, page.playingPlace())
+        page.replace(songs, 2, "Queue")
+        assertEquals(-1, page.playingPlace())
+    }
 }
