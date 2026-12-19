@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.stats
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -16,11 +18,24 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.annotation.DelicateCoilApi
+import coil3.asImage
+import coil3.decode.DataSource
+import coil3.fetch.FetchResult
+import coil3.fetch.Fetcher
+import coil3.fetch.ImageFetchResult
+import coil3.request.allowHardware
 import java.io.File
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancelAndJoin
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -59,6 +74,7 @@ import org.medianexus.music.library.LibraryCopy
 import org.medianexus.music.library.LibrarySnapshot
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
+import org.medianexus.music.net.Found
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AccountListening
 import org.medianexus.music.nexus.AppScope
@@ -71,11 +87,13 @@ import org.medianexus.music.nexus.PlayOrigin
 import org.medianexus.music.nexus.PlaySound
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.playback.PlayerConnection
 import org.medianexus.music.playback.PlayingFrom
 import org.medianexus.music.store.SecretBox
 import org.medianexus.music.store.SongTable
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.lists.GenrePage
+import org.medianexus.music.ui.parts.CoverArt
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Navigator
 import org.medianexus.music.ui.shell.Route
@@ -141,7 +159,7 @@ class StatsPageTest {
 
     private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
-    private fun <T : Any> found(what: String, seconds: Long = 15, look: () -> T?): T = runBlocking {
+    private fun <T : Any> found(what: String, seconds: Long = 15, diag: () -> String = { "" }, look: () -> T?): T = runBlocking {
         withTimeoutOrNull(seconds * 1_000) {
             var got = look()
             while (got == null) {
@@ -150,7 +168,7 @@ class StatsPageTest {
                 got = look()
             }
             got
-        } ?: throw AssertionError("not found: $what")
+        } ?: throw AssertionError("not found: $what" + diag().takeIf(String::isNotEmpty)?.let { " ($it)" }.orEmpty())
     }
 
     private fun signedInWithStats(overview: ListeningOverview, words: String? = null): Pair<Ui, Route.Stats> {
@@ -197,6 +215,16 @@ class StatsPageTest {
         )
 
         val account = found("account graph") { graph.accounts.state.value }
+        // Wait for AccountGraph's startup copy.open() -> checkCopy() -> likes.refresh() to finish
+        // against standIn before seeding our test snapshot, so it cannot overwrite our fixture.
+        found("startup library copy and likes settled") {
+            Unit.takeIf {
+                account.copy.read.value &&
+                    account.copy.fetching.value == null &&
+                    account.copy.state.value != null &&
+                    account.likes.known.value
+            }
+        }
         val table = SongTable.Builder().apply {
             add(Song(id = "song-1", title = "Library Title", artist = "Lantern Crew", displayArtist = "Lantern Crew", album = "Harbour Lights", duration = 221))
         }.build()
@@ -538,5 +566,269 @@ class StatsPageTest {
             val texts = nodes(genreRoot).map(::words)
             Unit.takeIf { texts.any { "Removed Genre" in it } && texts.any { "No albums are tagged with this genre." in it } }
         }
+    }
+
+    @Test
+    @OptIn(DelicateCoilApi::class)
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun newPlayWhileOpenDoesNotBlinkMatches() {
+        val (ui, route) = signedInWithStats(sampleOverview(partial = null))
+        // Seed cover art, a liked heart, and an active playing highlight on song-1 and alb-unique.
+        val song1 = Song(
+            id = "song-1",
+            title = "Library Title",
+            artist = "Lantern Crew",
+            displayArtist = "Lantern Crew",
+            album = "Harbour Lights",
+            duration = 221,
+            coverArt = "cov-song-1",
+        )
+        val table = SongTable.Builder().apply { add(song1) }.build()
+        @Suppress("UNCHECKED_CAST")
+        val copyState = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
+            .get(ui.account!!.copy) as MutableStateFlow<LibrarySnapshot?>
+        copyState.value = LibrarySnapshot(
+            songs = table,
+            albums = listOf(
+                Album(id = "alb-unique", name = "Harbour Lights", artist = "Lantern Crew", displayArtist = "Lantern Crew", coverArt = "cov-alb-1"),
+            ),
+            artists = listOf(
+                Artist(id = "art-unique", name = "Lantern Crew", coverArt = "cov-art-1"),
+            ),
+            stamp = CopyStamp(2, "", 1),
+            complete = true,
+        )
+        ui.account!!.likes.heard(Found(songs = listOf(song1)), askedAt = Long.MAX_VALUE)
+        @Suppress("UNCHECKED_CAST")
+        val playingFromFlow = PlayerConnection::class.java.getDeclaredField("fromNow").apply { isAccessible = true }
+            .get(ui.player) as MutableStateFlow<PlayingFrom>
+        playingFromFlow.value = PlayingFrom(source = statsSourceKey(0), origin = 0, songId = "song-1")
+
+        val queued = ArrayDeque<Runnable>()
+        val controlled = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                queued.addLast(block)
+            }
+        }
+        fun drainMatches() {
+            while (queued.isNotEmpty()) queued.removeFirst().run()
+        }
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val coverRequests = CopyOnWriteArrayList<String>()
+        val loader = ImageLoader.Builder(controller.get()).allowHardware(false).diskCache(null).components {
+            add(Fetcher.Factory<CoverArt> { art, _, _ ->
+                coverRequests += art.id
+                object : Fetcher {
+                    override suspend fun fetch(): FetchResult {
+                        val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                        bitmap.eraseColor(Color.BLUE)
+                        return ImageFetchResult(bitmap.asImage(), isSampled = false, dataSource = DataSource.MEMORY)
+                    }
+                }
+            })
+        }.build()
+        SingletonImageLoader.setUnsafe(loader)
+        try {
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui, LocalStatsMatchDispatcher provides controlled) {
+                        Box(Modifier.width(360.dp).height(2400.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+            var lastDiag = ""
+            found("initial matched song with heart, duration, playing highlight, and album", diag = { lastDiag }) {
+                frames(100)
+                drainMatches()
+                frames(100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                val song = list.firstOrNull { "Recorded Foghorn" in words(it) && "3:41" in words(it) }
+                val liked = song?.config?.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == "Liked" }
+                val playing = song?.config?.getOrNull(SemanticsProperties.StateDescription) == "Playing"
+                val album = list.firstOrNull { "Harbour Lights" in words(it) && "7 starts • Lantern Crew" in words(it) }
+                val albumReady = album?.config?.getOrNull(SemanticsActions.OnClick) != null
+                lastDiag = "song=${song != null} liked=$liked playing=$playing album=${album != null} albumReady=$albumReady covers=$coverRequests queued=${queued.size} words=${list.map(::words).filter(String::isNotBlank)}"
+                Unit.takeIf { song != null && liked && playing && albumReady }
+            }
+            frames(100)
+            val requestsBeforePlay = coverRequests.toList()
+
+            // A new play arrives while Your stats stays open: overview updates from 7 starts to 8 starts.
+            val nexus = ui.graph.nexus!!
+            val scope = nexus.appSession.value!!.scope
+            @Suppress("UNCHECKED_CAST")
+            val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
+                .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
+            val updated = sampleOverview(partial = null).copy(
+                starts = 13,
+                songs = sampleOverview(partial = null).songs.mapIndexed { idx, row ->
+                    if (idx == 0) row.copy(starts = "8 starts") else row
+                },
+            )
+            kept.value = mapOf(
+                0 to AccountListening.Page(scope = scope, period = 0, stats = updated, change = 1000UL, span = StatsCalendar().span(0)),
+            )
+            // Recompose while the background rematch is still queued (has not completed yet).
+            frames(100)
+            assertTrue("rematch should still be pending on the background dispatcher", queued.isNotEmpty())
+            val rootWhileRematching = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
+            val allWhileRematching = nodes(rootWhileRematching)
+            val seenWords = allWhileRematching.map(::words).filter(String::isNotBlank)
+            val songWhileRematching = allWhileRematching.firstOrNull { "Recorded Foghorn" in words(it) }
+                ?: throw AssertionError("song row missing while rematching; saw: $seenWords")
+            assertTrue("updated start count is already drawn", "8 starts" in words(songWhileRematching))
+            assertTrue("matched song duration must not blink away while rematching", "3:41" in words(songWhileRematching))
+            assertTrue(
+                "liked heart must not blink away while rematching",
+                songWhileRematching.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == "Liked" },
+            )
+            assertEquals(
+                "playing highlight must not blink away while rematching",
+                "Playing",
+                songWhileRematching.config.getOrNull(SemanticsProperties.StateDescription),
+            )
+            assertNotNull("matched song stays playable while rematching", songWhileRematching.config.getOrNull(SemanticsActions.OnClick))
+            val albumWhileRematching = allWhileRematching.firstOrNull { "Harbour Lights" in words(it) && "7 starts • Lantern Crew" in words(it) }
+                ?: throw AssertionError("Harbour Lights album card missing while rematching; saw: $seenWords")
+            assertNotNull("matched album stays clickable while rematching", albumWhileRematching.config.getOrNull(SemanticsActions.OnClick))
+            assertEquals("covers must not restart while rematching", requestsBeforePlay, coverRequests.toList())
+
+            drainMatches()
+            frames(100)
+            val rootAfter = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
+            val allAfter = nodes(rootAfter)
+            val songAfter = allAfter.firstOrNull { "Recorded Foghorn" in words(it) }
+                ?: throw AssertionError("song row missing after rematch")
+            assertTrue("3:41" in words(songAfter) && "8 starts" in words(songAfter))
+            assertTrue(songAfter.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it == "Liked" })
+            assertEquals("Playing", songAfter.config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("covers must stay steady with no re-fetch after rematch", requestsBeforePlay, coverRequests.toList())
+        } finally {
+            SingletonImageLoader.reset()
+        }
+    }
+
+    @Test
+    fun keepStatsMatchesKeepsSameAccountAndPeriodAndDropsOnSwitch() {
+        val scopeA = AppScope(buildJsonObject {
+            put("backend", "backend-a")
+            put("account", 11)
+            put("restore", 1)
+            put("life", 1)
+        })
+        val scopeB = AppScope(buildJsonObject {
+            put("backend", "backend-b")
+            put("account", 22)
+            put("restore", 1)
+            put("life", 1)
+        })
+        val song = Song(id = "song-1", title = "Library Title", artist = "Lantern Crew", album = "Harbour Lights", duration = 221)
+        val artist = Artist(id = "art-unique", name = "Lantern Crew")
+        val album = Album(id = "alb-unique", name = "Harbour Lights", artist = "Lantern Crew", displayArtist = "Lantern Crew")
+        val held = StatsMatches(
+            scope = scopeA,
+            period = 0,
+            songsByKey = mapOf("song-1" to song),
+            playableTracks = listOf(song),
+            playableIndexByKey = mapOf("song-1" to 0),
+            artistsByName = mapOf("Lantern Crew" to artist),
+            albumsById = mapOf("alb-unique" to album),
+            albumsByRank = mapOf(("Harbour Lights" to "Lantern Crew") to album),
+        )
+
+        // Same account and same period: keep showing current matches while rematching.
+        assertEquals(held, keepStatsMatches(held, scope = scopeA, period = 0))
+
+        // Another account: drop every match from the old account immediately.
+        assertEquals(StatsMatches(scope = scopeB, period = 0), keepStatsMatches(held, scope = scopeB, period = 0))
+
+        // Another period: drop the previous period's matches and playable queue immediately.
+        assertEquals(StatsMatches(scope = scopeA, period = StatsWords.all), keepStatsMatches(held, scope = scopeA, period = StatsWords.all))
+
+        // No account (signed out): drop everything.
+        assertEquals(StatsMatches(), keepStatsMatches(held, scope = null, period = 0))
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun tappingTopSongPlaysMatchedQueueFromChosenIndexWithPeriodSourceKey() {
+        val overview = sampleOverview(partial = null).copy(
+            songs = listOf(
+                ListeningOverview.Rank(key = "song-1", name = "Recorded Foghorn", detail = "Lantern Crew", album = "Harbour Lights", starts = "7 starts"),
+                ListeningOverview.Rank(key = "song-gone", name = "Vanished Sea Shanty", detail = "Old Sailor", album = "Lost Tape", starts = "5 starts"),
+                ListeningOverview.Rank(key = "song-3", name = "Third Foghorn", detail = "Lantern Crew", album = "Harbour Lights", starts = "3 starts"),
+            ),
+        )
+        val (ui, _) = signedInWithStats(overview)
+        // Add song-3 to the library snapshot and seed both Today (0) and All time (3).
+        val table = SongTable.Builder().apply {
+            add(Song(id = "song-1", title = "Library Title 1", artist = "Lantern Crew", displayArtist = "Lantern Crew", album = "Harbour Lights", duration = 221))
+            add(Song(id = "song-3", title = "Library Title 3", artist = "Lantern Crew", displayArtist = "Lantern Crew", album = "Harbour Lights", duration = 195))
+        }.build()
+        @Suppress("UNCHECKED_CAST")
+        val copyState = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
+            .get(ui.account!!.copy) as MutableStateFlow<LibrarySnapshot?>
+        copyState.value = LibrarySnapshot(table, emptyList(), emptyList(), CopyStamp(2, "", 1), complete = true)
+
+        val nexus = ui.graph.nexus!!
+        val scope = nexus.appSession.value!!.scope
+        @Suppress("UNCHECKED_CAST")
+        val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
+            .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
+        kept.value = mapOf(
+            0 to AccountListening.Page(scope = scope, period = 0, stats = overview, change = 999UL, span = StatsCalendar().span(0)),
+            StatsWords.all to AccountListening.Page(scope = scope, period = StatsWords.all, stats = overview, change = 999UL, span = StatsCalendar().span(StatsWords.all)),
+        )
+
+        data class Played(val ids: List<String>, val start: Int, val context: String, val source: String)
+        val played = mutableListOf<Played>()
+
+        ui.navigator.open(Route.Stats(period = StatsWords.all))
+        val route = ui.navigator.visible.last().route as Route.Stats
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(2400.dp)) {
+                        StatsPage(route) { songs, start, context, source ->
+                            played += Played(songs.map { it.id }, start, context, source)
+                        }
+                    }
+                }
+            }
+        }
+        val allTimeNodes = found("all-time matched songs") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "3:15" in words(n) } && it.any { n -> "3:41" in words(n) } }
+        }
+        // Tap rank #3 ("Third Foghorn"): unmatched #2 is skipped, so start index in matched queue is 1.
+        val thirdSong = allTimeNodes.first { "Third Foghorn" in words(it) }
+        thirdSong.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals(
+            Played(listOf("song-1", "song-3"), start = 1, context = StatsWords.groups[0], source = statsSourceKey(StatsWords.all)),
+            played.last(),
+        )
+
+        // Switch to Today (period 0) and tap rank #1 ("Recorded Foghorn").
+        allTimeNodes.first { words(it) == StatsWords.periods[0] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val todayNodes = found("today matched songs") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "3:41" in words(n) } }
+        }
+        todayNodes.first { "Recorded Foghorn" in words(it) }.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals(
+            Played(listOf("song-1", "song-3"), start = 0, context = StatsWords.groups[0], source = statsSourceKey(0)),
+            played.last(),
+        )
     }
 }

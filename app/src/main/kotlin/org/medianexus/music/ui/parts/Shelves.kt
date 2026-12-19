@@ -58,6 +58,7 @@ fun Shelf(
     playLabel: ((CardData) -> String)? = null,
     state: LazyListState = rememberLazyListState(),
     playable: (CardData) -> Boolean = { true },
+    key: ((index: Int, card: CardData) -> Any)? = null,
 ) {
     val interactive = LocalContentInteractive.current.value
     if (!interactive && state.isScrollInProgress) LaunchedEffect(state) {
@@ -73,7 +74,7 @@ fun Shelf(
         ) {
             itemsIndexed(
                 cards,
-                key = { index, card -> if (card.id.isNotEmpty()) "${card.kind}/${card.id}" else "${card.kind}/#$index" },
+                key = { index, card -> key?.invoke(index, card) ?: if (card.id.isNotEmpty()) "${card.kind}/${card.id}" else "${card.kind}/#$index" },
                 contentType = { _, card -> card.kind },
             ) { _, card ->
                 MediaCard(

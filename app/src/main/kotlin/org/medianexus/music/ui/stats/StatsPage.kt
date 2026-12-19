@@ -27,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
@@ -139,7 +141,11 @@ internal fun statsEmpty(status: String?, overview: ListeningOverview?, period: I
     else -> null
 }
 
-private data class StatsMatches(
+internal val LocalStatsMatchDispatcher = staticCompositionLocalOf<CoroutineDispatcher> { Dispatchers.Default }
+
+internal data class StatsMatches(
+    val scope: AppScope? = null,
+    val period: Int? = null,
     val songsByKey: Map<String, Song> = emptyMap(),
     val playableTracks: List<Song> = emptyList(),
     val playableIndexByKey: Map<String, Int> = emptyMap(),
@@ -148,8 +154,23 @@ private data class StatsMatches(
     val albumsByRank: Map<Pair<String, String>, Album> = emptyMap(),
 )
 
+/** Decides what matches stay drawn while a background rematch runs: keep for the same account
+ *  and period so new plays do not blink, drop immediately on account switch, period switch,
+ *  or sign-out. */
+internal fun keepStatsMatches(current: StatsMatches, scope: AppScope?, period: Int): StatsMatches = when {
+    scope == null -> StatsMatches()
+    current.scope == scope && current.period == period -> current
+    else -> StatsMatches(scope = scope, period = period)
+}
+
 @Composable
-fun StatsPage(route: Route.Stats) {
+fun StatsPage(route: Route.Stats) = StatsPage(route, onPlay = null)
+
+@Composable
+internal fun StatsPage(
+    route: Route.Stats,
+    onPlay: ((songs: List<Song>, start: Int, context: String, source: String) -> Unit)? = null,
+) {
     val ui = LocalUi.current
     val nexus = ui.graph.nexus
     val session = nexus?.appSession?.collectAsStateWithLifecycle()?.value
@@ -204,9 +225,17 @@ fun StatsPage(route: Route.Stats) {
         rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
     } else emptyMap()
     val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
-    val matches by produceState(StatsMatches(), library, overview) {
-        value = StatsMatches()
-        if (library != null && overview != null && overview.starts > 0L) value = withContext(Dispatchers.Default) {
+    val matchDispatcher = LocalStatsMatchDispatcher.current
+    val matches by produceState(StatsMatches(), scope, period, library, overview, matchDispatcher) {
+        if (scope == null || library == null || overview == null || overview.starts <= 0L) {
+            value = StatsMatches()
+            return@produceState
+        }
+        // Keep the current account's matches for this period while rematching a refreshed
+        // overview so covers, hearts, durations and the playing highlight do not blink on each
+        // new play; drop immediately when switching account or period.
+        value = keepStatsMatches(value, scope, period)
+        value = withContext(matchDispatcher) {
             val songsByKey = HashMap<String, Song>()
             if (overview.songs.isNotEmpty()) {
                 val ids = overview.songs.mapTo(HashSet()) { it.key }
@@ -236,7 +265,7 @@ fun StatsPage(route: Route.Stats) {
                     albumsById[album.id] = album
                 }
             }
-            StatsMatches(songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank)
+            StatsMatches(scope, period, songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank)
         }
     }
 
@@ -327,11 +356,13 @@ fun StatsPage(route: Route.Stats) {
                                 }
                             },
                             cardWidth = 128.dp,
+                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
                         )
                     }
                     if (overview.songs.isNotEmpty()) {
                         item(key = "songs-heading", contentType = "title") { SectionTitle(groups[0]) }
                         itemsIndexed(overview.songs, key = { index, row -> "song/$index/${row.key}" }, contentType = { _, _ -> "song" }) { index, row ->
+                            val playableTracks = matches.playableTracks
                             val matched = matches.songsByKey[row.key]
                             val playIndex = matches.playableIndexByKey[row.key]
                             val current = matched != null && playIndex != null && rowFrom.isRow(sourceKey, playIndex, matched.id)
@@ -348,7 +379,10 @@ fun StatsPage(route: Route.Stats) {
                             )
                             TrackRow(
                                 track,
-                                onClick = if (matched != null && playIndex != null) ({ ui.play(matches.playableTracks, playIndex, groups[0], sourceKey) }) else null,
+                                onClick = if (matched != null && playIndex != null) ({
+                                    if (onPlay != null) onPlay(playableTracks, playIndex, groups[0], sourceKey)
+                                    else ui.play(playableTracks, playIndex, groups[0], sourceKey)
+                                }) else null,
                                 onMore = matched?.let { song -> { ui.menu = SongMenu(song) } },
                                 showCover = true,
                                 showNumber = true,
@@ -369,6 +403,7 @@ fun StatsPage(route: Route.Stats) {
                                     ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt))
                                 }
                             },
+                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
                         )
                     }
                     if (playlistCards.isNotEmpty()) item(key = "playlists", contentType = "shelf") {
@@ -380,6 +415,7 @@ fun StatsPage(route: Route.Stats) {
                                     ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt))
                                 }
                             },
+                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
                         )
                     }
                     if (genreCards.isNotEmpty()) item(key = "genres", contentType = "shelf") {
@@ -388,6 +424,7 @@ fun StatsPage(route: Route.Stats) {
                             genreCards,
                             onOpen = { card -> ui.open(Route.Genre(card.id)) },
                             cardWidth = 160.dp,
+                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
                         )
                     }
                     item(key = "about-heading", contentType = "title") {
