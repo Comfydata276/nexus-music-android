@@ -57,7 +57,11 @@ struct StandInIn {
     account: u64,
     /// The events of an "events_taken".
     #[serde(default)]
-    ids: Vec<String>,
+    ids: Vec<String>,    /// A2: the account's recap recording in a "recap_state" ("accepted", "on", "off", "not_told").
+    #[serde(default)]
+    recording: String,
+    #[serde(default)]
+    in_comparisons: bool,
 }
 
 fn first_life() -> u64 { 1 }
@@ -127,6 +131,21 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 result: events::recap::NoticeStatus { version: events::recap::NOTICE_VERSION, account_full: false },
                 receipt: receipt(&given, count)?,
             }))()),
+            // A2: the account's recap recording, as the server answers a choice or a read of it.
+            "recap_state" => reply!((|| {
+                let recording = match given.recording.as_str() {
+                    "accepted" => events::recap::Recording::Accepted,
+                    "on" => events::recap::Recording::On,
+                    "off" => events::recap::Recording::Off,
+                    "not_told" => events::recap::Recording::NotTold,
+                    _ => return None,
+                };
+                let version = if recording == events::recap::Recording::Accepted { events::recap::NOTICE_VERSION } else { 0 };
+                Some(Reply::Done {
+                    result: events::recap::RecapState { version, account_full: false, recording, in_comparisons: given.in_comparisons },
+                    receipt: receipt(&given, count)?,
+                })
+            })()),
             // H1: what the account's listening history is now: held until the person answers, or open.
             "history_held" | "history_open" => reply!((|| Some(Reply::Done {
                 result: events::held::Now {

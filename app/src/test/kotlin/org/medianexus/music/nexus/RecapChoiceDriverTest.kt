@@ -1,0 +1,344 @@
+package org.medianexus.music.nexus
+
+import java.io.File
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import org.junit.After
+import org.junit.AfterClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.App
+import org.medianexus.music.DatabasesClosed
+import org.medianexus.music.Graph
+import org.medianexus.music.graph
+import org.medianexus.music.store.SecretBox
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+
+/**
+ * **A2: yearly recap recording on by default**, as the app's own driver of the shared core meets
+ * it over HTTPS to the stand-in backend: what the journal records in (core's `recap_form`, in the
+ * native writer: the off marker beside the switch file), when its routing changes, and which
+ * presses reach the machine.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = App::class)
+class RecapChoiceDriverTest {
+    @get:Rule val databasesClosed = DatabasesClosed()
+
+    companion object {
+        @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
+        @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()
+
+        private const val CHOICE = "/nexus/api/events/recap/choice"
+        private const val SEND = "/nexus/api/events/send"
+        private val CHOSEN = Regex("\"choice\"\\s*:\\s*(null|\"([a-z_]+)\")")
+    }
+
+    private val app = RuntimeEnvironment.getApplication()
+    private val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
+
+    @Before
+    fun start() {
+        standIn.start()
+        runBlocking { app.graph.session.restored() }
+    }
+
+    @After
+    fun stop() {
+        try {
+            retire(app.graph)
+        } finally {
+            standIn.stop()
+            File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
+        }
+    }
+
+    private fun retire(graph: Graph) {
+        graph.nexus?.stop()
+        graph.http.dispatcher.cancelAll()
+        val closing = graph.accounts.state.value?.close()
+        runBlocking {
+            withTimeout(30_000) {
+                graph.scope.coroutineContext[Job]?.cancelAndJoin()
+                closing?.join()
+            }
+        }
+        graph.http.connectionPool.evictAll()
+    }
+
+    /** The app's objects made again (a new run), sealing with a box the test runner can open. */
+    private fun plainGraph(): Graph {
+        retire(app.graph)
+        return Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray): ByteArray? = sealed
+        }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+    }
+
+    /** Looks until it is so, the app's clock going on meanwhile. */
+    private fun <T : Any> found(what: String, seconds: Long = 15, look: () -> T?): T = runBlocking {
+        withTimeoutOrNull(seconds * 1_000) {
+            var found = look()
+            while (found == null) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                delay(20)
+                found = look()
+            }
+            found
+        } ?: throw AssertionError("not found: $what; asked ${standIn.asked.toList()}; chosen $chosen")
+    }
+
+    /** Every reply in flight has been taken by core, and the worker has run what it queued. */
+    private fun settleWorker(nexus: Nexus) {
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        runBlocking {
+            withTimeout(15_000) {
+                while (true) {
+                    while (calls.activeCount > 0 || calls.queue.isNotEmpty()) delay(10)
+                    worker.submit {}.get(10, TimeUnit.SECONDS)
+                    if (calls.activeCount == 0 && calls.queue.isEmpty()) break
+                }
+            }
+        }
+    }
+
+    // ---- the stand-in's recap recording -------------------------------------------------------
+
+    /** The account's recording as the server keeps it, the life its answers are stamped with, and
+     *  each choice sent to it in order ("read" for a read). */
+    @Volatile private var recording = "not_told"
+    @Volatile private var life = 1L
+    private val chosen = CopyOnWriteArrayList<String>()
+    @Volatile private var reachable = true
+
+    /** When set, an upload of plays waits at the server until [sendRelease] (its arrival said by
+     *  [sendArrived]), then every play of it is taken. */
+    @Volatile private var holdSend = false
+    private val sendArrived = CountDownLatch(1)
+    private val sendRelease = CountDownLatch(1)
+
+    /** When set, a read (a choice of null) waits at the server until [readRelease], its arrival
+     *  said by [readArrived]; it is answered with the life as it is at the release. */
+    @Volatile private var holdRead = false
+    private val readArrived = CountDownLatch(1)
+    private val readRelease = CountDownLatch(1)
+
+    private fun hello(): MockResponse {
+        val plain = standIn.feature("hello_recap")
+        val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+        val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("recap_choice_1"))))
+        return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+    }
+
+    private fun server() {
+        standIn.answer = { request ->
+            if (!reachable && request.url.encodedPath != "/nexus/api/signin") MockResponse.Builder().code(503).build()
+            else when (request.url.encodedPath) {
+                "/nexus/api/hello" -> hello()
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice", life)
+                CHOICE -> {
+                    val word = CHOSEN.find(request.body!!.utf8())?.groupValues?.get(2).orEmpty()
+                    if (word.isEmpty() && holdRead) {
+                        readArrived.countDown()
+                        readRelease.await(30, TimeUnit.SECONDS)
+                    }
+                    chosen += word.ifEmpty { "read" }
+                    when (word) {
+                        "shown", "on" -> if (recording != "accepted") recording = "on"
+                        "off" -> recording = "off"
+                    }
+                    standIn.recapState(recording, life)
+                }
+                SEND -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    if (holdSend) {
+                        sendArrived.countDown()
+                        sendRelease.await(30, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("events_taken", ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                else -> standIn.there(request)
+            }
+        }
+    }
+
+    private fun signedIn(): Pair<Graph, Nexus> {
+        val graph = plainGraph()
+        graph.resumed.value = true
+        server()
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("the recording notice") { nexus.shown.value?.notice }
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        found("signed in") { nexus.appSession.value?.takeIf { it.verified } }
+        found("the journal's account") { graph.recording.scope() }
+        return graph to nexus
+    }
+
+    private fun recapDirectory(life: Long) =
+        File(app.noBackupFilesDir, "listening-recap/${BackendStandIn.BACKEND_ID}/7/$life")
+
+    private fun segments(folder: File): Map<String, Long> =
+        folder.listFiles().orEmpty().filter { it.extension == "events" }.associate { it.name to it.length() }
+
+    private fun recapFiles(life: Long) = recapDirectory(life).listFiles { file -> file.extension == "events" }.orEmpty().size
+
+    private fun play(id: String) = Listening.Start(
+        org.medianexus.music.net.Song(id = id, title = "Fixture song", genre = "Rock"),
+        PlayOrigin.from("queue"), PlayBegan.HERE, PlaySound.STREAM, 0,
+    )
+
+    /** A play captured now, and the journal's writer past it. */
+    private fun played(graph: Graph, scope: JournalScope, id: String) {
+        graph.recording.capture(play(id))
+        runBlocking { withTimeout(15_000) { graph.recording.continuation(scope, id) } }
+    }
+
+    @Test
+    fun aFirstRunRecordsNothingInTheRecapFormBeforeOkAndSwitchesAtOnceAfterIt() {
+        val (graph, nexus) = signedIn()
+        val view = found("the notice, wanted") { nexus.recapChoice.value?.takeIf { it.noticeWanted && it.recording == "not_told" } }
+        val folder = recapDirectory(1)
+        // Core's Switch off at the server's not_told: the off marker is on disk, and no switch.
+        found("the off marker") { File(folder, "off.json").takeIf(File::isFile) }
+        assertFalse(File(folder, "switch.json").exists())
+        assertFalse(graph.recording.recaps(view.scope))
+        played(graph, view.scope, "before-ok")
+        assertEquals("nothing in the recap form before OK", 0, recapFiles(1))
+
+        nexus.recapChoose(view.scope, RecapPress.OK)
+        found("OK told to the server") { chosen.takeIf { "shown" in it } }
+        // Core's Switch on at the server's yes: the journal's routing changes in this run.
+        found("the journal in the recap form") { true.takeIf { graph.recording.recaps(view.scope) } }
+        assertTrue(File(folder, "switch.json").isFile)
+        assertFalse(File(folder, "off.json").exists())
+        assertEquals(1, nexus.recapChoicesTold.get())
+        assertEquals(1, chosen.count { it == "shown" })
+        played(graph, view.scope, "after-ok")
+        assertEquals("a play after OK is in the recap form", 1, recapFiles(1))
+    }
+
+    @Test
+    fun aSwitchOffRoutesTheJournalAtOnceAndHoldsAcrossARestartWithoutTheServer() {
+        recording = "on"
+        val (graph, nexus) = signedIn()
+        val view = found("the switch on") { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        found("the journal in the recap form") { true.takeIf { graph.recording.recaps(view.scope) } }
+        val folder = recapDirectory(1)
+        played(graph, view.scope, "while-on")
+        assertEquals(1, recapFiles(1))
+
+        nexus.recapChoose(view.scope, RecapPress.SWITCH_OFF)
+        found("Switch off told to the server") { chosen.takeIf { "off" in it } }
+        found("the journal in the old form") { true.takeIf { !graph.recording.recaps(view.scope) } }
+        assertTrue(File(folder, "off.json").isFile)
+        assertFalse(File(folder, "switch.json").exists())
+        val kept = segments(folder)
+        played(graph, view.scope, "after-off")
+        assertEquals("nothing more in the recap form after Switch off",
+            kept, segments(folder))
+
+        // A new run with no server: what is on disk decides, and it is off.
+        reachable = false
+        val again = plainGraph()
+        again.resumed.value = true
+        again.started()
+        val scope = found("the journal's account again") { again.recording.scope() }
+        played(again, scope, "offline-restart")
+        assertFalse(again.recording.recaps(scope))
+        assertEquals(kept, segments(folder))
+    }
+
+    /**
+     * R-A2P must fix 3: while an earlier turn's effects wait on the journal writer (an upload's
+     * Taken, the writer held as by a slow disk), a reply moves the account to a new life. The
+     * machine has moved on; what is published (the view and the kept sign-in) has not. A press on
+     * the still-visible notice is not told to the machine.
+     */
+    @Test
+    fun aPressIsNotToldAcrossALifeTheMachineHasMovedTo() {
+        val (graph, nexus) = signedIn()
+        val view = found("the notice, wanted") { nexus.recapChoice.value?.takeIf { it.noticeWanted && it.scope.life.content == "1" } }
+        settleWorker(nexus)
+        // An upload of a play, held at the server.
+        holdSend = true
+        graph.recording.capture(play("held-upload"))
+        found("the play's upload at the server") { true.takeIf { sendArrived.count == 0L } }
+        // A read, held at the server too: it is answered later, at the next life.
+        holdRead = true
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+        nexus.recapWanted()
+        found("a read at the server") { true.takeIf { readArrived.count == 0L } }
+        val release = CountDownLatch(1)
+        val holding = CountDownLatch(1)
+        graph.recording.recapEffect(buildJsonObject { put("hold", buildJsonObject {}) }, {}) {
+            holding.countDown()
+            release.await(30, TimeUnit.SECONDS)
+        }
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val awaiting = Nexus::class.java.getDeclaredField("awaiting").apply { isAccessible = true }
+        fun waiting() = worker.submit<Boolean> { awaiting.get(nexus) != null }.get(10, TimeUnit.SECONDS)
+        try {
+            assertTrue(holding.await(10, TimeUnit.SECONDS))
+            assertFalse("nothing waits on the writer yet", waiting())
+            sendRelease.countDown()
+            // The upload's answer: its Taken waits on the held writer, and every later batch behind it.
+            found("the upload's Taken waiting on the writer") { true.takeIf { waiting() } }
+            val published = nexus.recapChoice.value?.scope
+            // The read answered at the next life: the machine moves on, what is published does not.
+            life = 2
+            val reads = chosen.count { it == "read" }
+            readRelease.countDown()
+            found("the read answered") { chosen.takeIf { list -> list.count { it == "read" } > reads } }
+            found("the read's answer taken by core") { true.takeIf { calls.activeCount == 0 && calls.queue.isEmpty() } }
+            worker.submit {}.get(10, TimeUnit.SECONDS)
+            assertTrue("still waiting on the writer", waiting())
+            assertEquals("published: still the old life", view.scope, published)
+            assertEquals(view.scope, nexus.recapChoice.value?.scope)
+            val told = nexus.recapChoicesTold.get()
+            nexus.recapChoose(view.scope, RecapPress.OK)
+            worker.submit {}.get(10, TimeUnit.SECONDS)
+            assertEquals("no press told across the life", told, nexus.recapChoicesTold.get())
+            assertEquals(0, chosen.count { it == "shown" })
+        } finally {
+            sendRelease.countDown()
+            readRelease.countDown()
+            release.countDown()
+        }
+        found("the old life's view gone") { true.takeIf { nexus.recapChoice.value?.scope != view.scope } }
+        settleWorker(nexus)
+        assertEquals(0, chosen.count { it == "shown" })
+    }
+}

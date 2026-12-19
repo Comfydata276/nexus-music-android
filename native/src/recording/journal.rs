@@ -870,6 +870,12 @@ pub(super) fn recovered(root: &Path, scope: &Scope) -> io::Result<bool> {
     with_writer(root, |writer| Ok(writer.recovered.contains(scope)))
 }
 
+/// A2: this life no longer records in the recap form in this run (core's Switch off): the
+/// shipped journal plans its own files again, as it does at a start while off.
+pub(super) fn recap_released(root: &Path, scope: &Scope) -> io::Result<()> {
+    with_writer(root, |writer| { writer.recap_owned.remove(scope); Ok(()) })
+}
+
 /// Allocate the next number for a recap row from the shipped journal's own
 /// reservation, so an older app put back over this data continues above every
 /// number either journal has used. `recap` is the highest the recap journal has seen.

@@ -350,6 +350,7 @@ class Nexus internal constructor(
         // thread waits.)
         Core.warm()
         resumeClock?.resumed()
+        machineChoice = null
         machine = Core.nexusMachine(link = phoneLink != null, oneHost = phoneLink?.oneHost == true)
         phoneLink?.open(machine, send = { body ->
             onWorker { tellLine(buildJsonObject { put("peer", body) }) }
@@ -414,6 +415,10 @@ class Nexus internal constructor(
     internal val recapChoiceBusy: StateFlow<Boolean> = recapGate.busy
     /** Core turns whose effects were queued, counted (only touched on [worker]). */
     private var turns = 0L
+
+    /** Worker only: whose recap choice the machine's latest answer holds (A2), whether or not
+     *  that answer's effects are published yet. */
+    private var machineChoice: JournalScope? = null
     private val keptRecording = MutableStateFlow(false)
     /** This device records for the account signed in (its consent is not NONE): Windows' `journal::recording()`. */
     internal val recordsNow: StateFlow<Boolean> = keptRecording
@@ -461,9 +466,14 @@ class Nexus internal constructor(
         if (stopped.get()) return run { if (press.writes) recapGate.dropped() }
         onWorker {
             val before = turns
-            if (machine != 0L && keptRecapChoice.value?.scope == scope && parts.saved?.let(JournalScope::saved) == scope) {
+            // (The machine's own latest choice too: its newest turn may not be published yet,
+            // while an earlier turn's effects wait on the journal writer.)
+            if (machine != 0L && machineChoice == scope && keptRecapChoice.value?.scope == scope &&
+                parts.saved?.let(JournalScope::saved) == scope
+            ) {
                 if (press.writes) recapGate.told(before + 1)
                 tellAccount(recordingEvent("recap_choose", buildJsonObject { put("press", press.wire) }))
+                recapChoicesTold.incrementAndGet()
             }
             // (Not told, or the machine made no turn of it: nothing is out.)
             if (press.writes && turns == before) recapGate.dropped()
@@ -837,6 +847,8 @@ class Nexus internal constructor(
 
     /** How many times the person's waiting was told to core (for the tests). */
     internal val waitingTold = java.util.concurrent.atomic.AtomicInteger()
+    /** Presses of the recap choice told to the machine (for the tests: its inputs). */
+    internal val recapChoicesTold = java.util.concurrent.atomic.AtomicInteger()
 
     internal fun featureOnline(scope: AppScope): Boolean =
         !stopped.get() && !offlineNow() && appSession.value?.let { it.scope == scope && it.verified && !it.offline } == true
@@ -1025,6 +1037,7 @@ class Nexus internal constructor(
                     if (number != 0L) {
                         quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("close", true) }) }
                         machine = 0L
+                        machineChoice = null
                     }
                 }.get(STOP_SECONDS, TimeUnit.SECONDS)
             }
@@ -1134,6 +1147,7 @@ class Nexus internal constructor(
         // The transport still requires a fully published feature session.
         featureOwner.value = nextApp?.scope
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
+        machineChoice = (out["recap_choice"] as? JsonObject)?.let(JournalScope::read)
         turns++
         ready.addLast(Effects(
             if (recording?.recapEnabled == true) withRecapEffects(does, out) + heldEffects(out) else does, atStart, signOut, line,

@@ -42,6 +42,10 @@ class Phone:
         # "later" (the default) presses Later, so the account stays as it was, not accepted;
         # "accept" presses Accept, then Done, for a walk that wants the account accepted; "leave"
         # touches nothing, for a walk about the notice. Set here, or by sign_in/clear_notices.
+        # A2 (a server that takes recap choices): the notice has Read what is recorded, Switch off
+        # and OK, and no Later. "later" presses nothing and closes it with Back, which sends
+        # nothing (the account stays not told; the notice is back at the next start); "accept" or
+        # "ok" presses OK (on); "off" presses Switch off; "leave" touches nothing.
         self.recap = "later"
         # The kit's faults (walks/run --break): asked before every press, hook(kind, what)
         # returns None (press it), "drop" (a press that never arrives) or, for typing, other
@@ -153,12 +157,37 @@ class Phone:
 
     @staticmethod
     def recap_up(screen):
-        """The yearly recap notice with Later and Accept (the sign-in notice has OK)."""
-        return "Later" in screen and "Accept" in screen and any("records" in line for line in screen)
+        """The yearly recap notice with Later and Accept (the sign-in notice has OK), or A2's with
+        Switch off and OK under "Your yearly recap"."""
+        return ("Later" in screen and "Accept" in screen and any("records" in line for line in screen)) \
+            or Phone.recap_choice_up(screen)
+
+    @staticmethod
+    def recap_choice_up(screen):
+        """A2's yearly recap notice: Read what is recorded, Switch off and OK (no Later)."""
+        return "Your yearly recap" in screen and "Switch off" in screen and "OK" in screen
 
     def recap_answer(self, screen):
         """The recap notice, if it is up, answered as `recap` says; True if it was."""
-        if self.recap not in ("later", "accept") or not self.recap_up(screen):
+        if self.recap not in ("later", "accept", "ok", "off") or not self.recap_up(screen):
+            return False
+        if self.recap_choice_up(screen):
+            if self.recap == "later":
+                self.note("the yearly recap notice (A2): Back, nothing pressed")
+                self.back()
+            elif self.recap == "off":
+                self.note("the yearly recap notice (A2): Switch off (the walk asked for it)")
+                self.tap("Switch off")
+            else:
+                self.note("the yearly recap notice (A2): OK (the walk asked for it)")
+                self.tap("OK")
+            end = time.monotonic() + 20
+            while self.recap_choice_up(self.labels()):
+                if time.monotonic() > end:
+                    raise PhoneError("the A2 recap notice did not go: " + " | ".join(self.labels()[:8]))
+                time.sleep(.5)
+            return True
+        if self.recap in ("ok", "off"):
             return False
         if self.recap == "later":
             self.note("the yearly recap notice: Later")
@@ -384,7 +413,7 @@ class Phone:
             self.recap = recap
         for _ in range(3):
             screen = self.labels()
-            if not any("records" in line for line in screen):
+            if not any("records" in line for line in screen) and not self.recap_choice_up(screen):
                 return
             if self.recap_up(screen):
                 if not self.recap_answer(screen):

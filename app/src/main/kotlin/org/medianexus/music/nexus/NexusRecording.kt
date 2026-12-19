@@ -721,7 +721,7 @@ internal class ListeningJournal(
             }))
             return true
         }
-        return safe {
+        val made = safe {
             recapWaiting = recapCall("recap_change", buildJsonObject {
                 put("effect", job.effect)
                 put("active", active?.wire() ?: JsonNull)
@@ -730,6 +730,13 @@ internal class ListeningJournal(
             sentRecapWaiting = null
             true
         } ?: false
+        // A2: the journal's Switch on or off for this life changes where its next records go:
+        // decided again on this writer before any later capture is written (core's recap_form,
+        // in the native writer).
+        if ((kind == "switch_on" || kind == "switch_off") && JournalScope.read(body)?.let { it == active } == true) {
+            activate(now)
+        }
+        return made
     }
 
     private fun readRecapSwitch(scope: JournalScope): Boolean? = safe {

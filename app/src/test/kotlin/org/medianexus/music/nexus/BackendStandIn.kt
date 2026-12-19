@@ -315,6 +315,19 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             put("kind", kind)
         }))
 
+    /** A2: the account's recap recording ("accepted", "on", "off", "not_told"), as the server
+     *  answers a choice or a read of it, at [life]. */
+    internal fun recapState(recording: String, life: Long = 1, inComparisons: Boolean = true): MockResponse =
+        answered(org.medianexus.music.core.Core.nexusStandIn(buildJsonObject {
+            put("backend", BACKEND_ID)
+            put("account", account)
+            put("count", musicCount)
+            put("life", life)
+            put("kind", "recap_state")
+            put("recording", recording)
+            put("in_comparisons", inComparisons)
+        }))
+
     private fun answered(out: org.medianexus.music.core.Core.StandInOut) = MockResponse.Builder().code(out.status).setHeader("Content-Type", "application/json").body(Buffer().write(out.bytes)).build()
 
     private fun music(request: RecordedRequest): MockResponse {

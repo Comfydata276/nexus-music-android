@@ -248,12 +248,16 @@ fn recap_numbers_are_reserved_where_an_older_app_continues_from() {
     assert!(recap_rows(&recap_dir(&root, 1, 1)).last().unwrap().sequence() > shipped[0]);
 }
 
+/// A2 (R-A2P, the lead's ruling): an unreadable switch file is no switch (core's `recap_form`
+/// reads it as absent, records less) and is not repaired as On; a confirmation installs it again.
 #[test]
-fn an_unreadable_switch_still_records_and_is_rewritten() {
+fn an_unreadable_switch_is_no_switch_until_a_confirmation_installs_it_again() {
     let root = TestRoot::new();
     fresh(|| activate(&root, 1, 1, true, NOW));
     fs::write(recap_dir(&root, 1, 1).join("switch.json"), b"{\"li").unwrap();
-    assert_eq!(fresh(|| activate(&root, 1, 1, false, NOW))["switched"], true);
+    assert_eq!(fresh(|| activate(&root, 1, 1, false, NOW))["switched"], false);
+    assert_eq!(fs::read(recap_dir(&root, 1, 1).join("switch.json")).unwrap(), b"{\"li");
+    assert_eq!(fresh(|| activate(&root, 1, 1, true, NOW))["switched"], true);
     let switch: Value = serde_json::from_slice(&fs::read(recap_dir(&root, 1, 1).join("switch.json")).unwrap()).unwrap();
     assert_eq!(switch["life"], 1);
     // An absent switch is not invented: another account without one stays on the old form.

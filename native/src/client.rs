@@ -297,7 +297,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JN
         parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
         parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
         parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
-        recap_row_shown(machine.client.recap_status().map(|status| status.row), &mut parsed);
+        recap_row_shown(machine.client.recap_status().and_then(|status| status.row), &mut parsed);
         let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
             effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
         )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));

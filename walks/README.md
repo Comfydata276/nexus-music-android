@@ -28,6 +28,10 @@ tied to this app's internals.
   account stays not accepted. `recap="accept"` (on `sign_in`, `clear_notices`, or `phone.recap`)
   presses Accept, then Done, for a walk that wants the account accepted; `"leave"` touches
   nothing, for a walk about the notice. Accept is never pressed unless a walk asks for it.
+  At a server that takes recap choices (A2) the notice has Read what is recorded, Switch off and
+  OK, and no Later: `"later"` presses nothing and closes it with Back (nothing is sent; the
+  account stays not told and the notice is back at the next start); `"accept"` or `"ok"` presses
+  OK; `"off"` presses Switch off; `"leave"` touches nothing.
 
 - `car.py`: the car. Installs the car probe (`tools/carprobe`), gives it notification access (so
   the app trusts it as it trusts Android Auto), sets the probe's stand-in for Android Auto's

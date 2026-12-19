@@ -5,7 +5,7 @@ use journal::{Account, Observation, Scope};
 use nexus_core::nexus::events::{
     self, EventId, Kind, Outcome, Placed, Record, Stopped,
     continuation::Continuation,
-    recap::{self, ActionRow, Checkpoint, Credit, LocalTime, RecordingForm, Row, StartFacts},
+    recap::{self, ActionRow, Checkpoint, Credit, LocalTime, OffMarker, OnDisk, RecordingForm, Row, StartFacts},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -112,6 +112,11 @@ enum Change {
     Refused { account: Account, life: u64, ids: Vec<EventId> },
     LifeMoved { account: Account, life: u64 },
     ResendAll { backend_id: String },
+    /// A2: the server answered `accepted` or `on` for this life (core's `RecapJournalDo::SwitchOn`).
+    SwitchOn { account: Account, life: u64 },
+    /// A2: the server answered `off` or `not_told`, or a Switch off is going to it
+    /// (core's `RecapJournalDo::SwitchOff`).
+    SwitchOff { account: Account, life: u64 },
 }
 
 #[derive(Deserialize)]
@@ -710,11 +715,12 @@ impl Writer {
         match effect {
             Change::Taken { account, life, ids, at_ms } => {
                 let scope = Scope { account, life };
-                if self.switch(&scope, false)? { self.lane(&scope, false)?.settle(ids, Outcome::Taken, at_ms)?; }
+                // A2: by id, whatever the form now: rows journalled before an off are settled once.
+                if self.has_lane(&scope)? { self.lane(&scope, false)?.settle(ids, Outcome::Taken, at_ms)?; }
             }
             Change::Refused { account, life, ids } => {
                 let scope = Scope { account, life };
-                if self.switch(&scope, false)? { self.lane(&scope, false)?.settle(ids, Outcome::Refused, now)?; }
+                if self.has_lane(&scope)? { self.lane(&scope, false)?.settle(ids, Outcome::Refused, now)?; }
             }
             Change::LifeMoved { account, life } => self.retire(&account, life)?,
             Change::ResendAll { backend_id } => {
@@ -735,8 +741,30 @@ impl Writer {
                 }
                 self.lane = None;
             }
+            Change::SwitchOn { account, life } => switch_recap(&self.root, &self.legacy, &Scope { account, life }, true)?,
+            Change::SwitchOff { account, life } => switch_recap(&self.root, &self.legacy, &Scope { account, life }, false)?,
         }
         Ok(())
+    }
+
+    /// A2: this life's recap journal, whatever the form: it was not retired and has a file on disk.
+    fn has_lane(&self, scope: &Scope) -> io::Result<bool> {
+        let account = self.root.join(scope.account.key()?);
+        if account.exists() && high_water(&account)? > scope.life { return Ok(false); }
+        Ok(!journal::segment_numbers(&scope.folder(&self.root)?, "events")?.is_empty())
+    }
+
+    /// What core is told is waiting in this life's recap journal: whenever it records in the
+    /// recap form, and while any row of it is pending however it records now (A2: rows
+    /// journalled before an off are still sent, and settled once).
+    fn report(&mut self, scope: &Scope, now: u64) -> io::Result<Value> {
+        if self.switch(scope, false)? {
+            self.retain(scope, now, true)?;
+            return Ok(self.lane(scope, false)?.waiting());
+        }
+        if !self.has_lane(scope)? { return Ok(Value::Null); }
+        let lane = self.lane(scope, false)?;
+        Ok(if lane.pending.is_empty() { Value::Null } else { lane.waiting() })
     }
 
     fn continuation(&mut self, scope: &Scope, song: &str) -> io::Result<Value> {
@@ -830,35 +858,86 @@ fn choose_form(root: &Path, scope: &Scope, confirmed: bool) -> io::Result<bool> 
     let account = root.join(scope.account.key()?);
     let high = if account.exists() { high_water(&account)? } else { 0 };
     if high > scope.life { return Ok(false); }
+    retry_offs(root);
     let folder = scope.folder(root)?;
-    let path = folder.join("switch.json");
-    // Only an accepted notice for this very life writes this file, in this life's own
-    // folder: one present but unreadable still says the switch was made. It is rewritten.
-    let mut kept = match load(&path, 128) {
-        Ok(kept) => kept,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            let switch = recap::Switch { life: scope.life };
-            keep(&path, &switch)?;
-            Some(switch)
-        }
-        Err(error) => return Err(error),
-    };
-    if kept.is_none() {
-        let witness = journal::segment_numbers(&folder, "events")?.into_iter().rev().any(|first| {
-            read(&folder.join(format!("{first}.events")), events::FILE_BYTES).ok()
-                .and_then(|bytes| recap::read_journal(&bytes).ok())
-                .is_some_and(|file| file.life == scope.life)
-        });
-        kept = witness.then_some(recap::Switch { life: scope.life });
+    let mut disk = on_disk(&folder, scope.life)?;
+    // An off not yet on disk holds for this run (A2).
+    if OFFS_UNWRITTEN.with_borrow(|offs| offs.contains(&(root.to_owned(), scope.clone()))) {
+        disk.off = OffMarker::Kept(recap::SwitchedOff { life: scope.life });
+        disk.switch = None;
     }
-    match recap::recording_form(scope.life, kept, confirmed) {
+    // A2: core's one decision for both apps' journals; the phone decides nothing itself.
+    match recap::recap_form(scope.life, disk, confirmed) {
         RecordingForm::Legacy => Ok(false),
         RecordingForm::Recap => Ok(true),
         RecordingForm::InstallSwitch(switch) => {
-            keep(&path, &switch)?;
+            keep(&folder.join(recap::SWITCH_FILE), &switch)?;
             Ok(true)
         }
     }
+}
+
+/// A2: what this life's recap journal directory holds that decides the form, for core's
+/// `recap_form`. A switch file that cannot be read is no switch (records less; a confirmation
+/// rewrites it); an off marker that is there and cannot be read is an off.
+fn on_disk(folder: &Path, life: u64) -> io::Result<OnDisk> {
+    let switch = load::<recap::Switch>(&folder.join(recap::SWITCH_FILE), 128).ok().flatten();
+    let off = match load::<recap::SwitchedOff>(&folder.join(recap::OFF_FILE), 128) {
+        Ok(None) => OffMarker::Absent,
+        Ok(Some(marker)) => OffMarker::Kept(marker),
+        Err(_) => OffMarker::Unreadable,
+    };
+    let recap_file_of_life = journal::segment_numbers(folder, "events")?.into_iter().rev().any(|first| {
+        read(&folder.join(format!("{first}.events")), events::FILE_BYTES).ok()
+            .and_then(|bytes| recap::read_journal(&bytes).ok())
+            .is_some_and(|file| file.life == life)
+    });
+    Ok(OnDisk { switch, off, recap_file_of_life })
+}
+
+thread_local! {
+    /// A2: core's Switch offs whose marker is not on disk yet, by recap root and life: held for
+    /// the rest of this run (the old form) and written again at the next call.
+    static OFFS_UNWRITTEN: RefCell<HashSet<(PathBuf, Scope)>> = RefCell::new(HashSet::new());
+}
+
+/// The off marker first, then the switch file goes: a crash between leaves both, which reads
+/// as off.
+fn write_off(root: &Path, scope: &Scope) -> io::Result<()> {
+    let folder = scope.folder(root)?;
+    #[cfg(test)]
+    if FAIL_OFF_WRITES.get() { return Err(io::Error::other("the test stopped this write")); }
+    keep(&folder.join(recap::OFF_FILE), &recap::SwitchedOff { life: scope.life })?;
+    journal::remove(&folder.join(recap::SWITCH_FILE))
+}
+
+fn retry_offs(root: &Path) {
+    let waiting: Vec<_> = OFFS_UNWRITTEN.with_borrow(|offs| offs.iter().filter(|(at, _)| at == root).cloned().collect());
+    for key in waiting {
+        if write_off(root, &key.1).is_ok() { OFFS_UNWRITTEN.with_borrow_mut(|offs| offs.remove(&key)); }
+    }
+}
+
+/// A2: core's SwitchOn (`on`) or SwitchOff for this life, kept on disk before anything else is
+/// recorded. An off holds in memory from the start, so a marker that cannot be written is still
+/// the old form for the rest of this run; an on holds only once both files are done. One for a
+/// life older than the journal's is not kept.
+fn switch_recap(root: &Path, legacy: &Path, scope: &Scope, on: bool) -> io::Result<()> {
+    let account = root.join(scope.account.key()?);
+    if account.exists() && high_water(&account)? > scope.life { return Ok(()); }
+    let key = (root.to_owned(), scope.clone());
+    if on {
+        let folder = scope.folder(root)?;
+        keep(&folder.join(recap::SWITCH_FILE), &recap::Switch { life: scope.life })?;
+        journal::remove(&folder.join(recap::OFF_FILE))?;
+        OFFS_UNWRITTEN.with_borrow_mut(|offs| offs.remove(&key));
+    } else {
+        OFFS_UNWRITTEN.with_borrow_mut(|offs| offs.insert(key.clone()));
+        // The shipped journal plans its own files again, as at a start while off.
+        journal::recap_released(legacy, scope)?;
+        if write_off(root, scope).is_ok() { OFFS_UNWRITTEN.with_borrow_mut(|offs| offs.remove(&key)); }
+    }
+    Ok(())
 }
 
 /// The highest sequence of any recap row kept on this phone.
@@ -912,6 +991,8 @@ thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new
 thread_local! {
     /// Appends left before the next one fails, as a full phone or a cut process would.
     pub(super) static FAIL_APPENDS_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The off marker cannot be written, as on a disk that refuses writes.
+    pub(super) static FAIL_OFF_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn call(request: Request) -> io::Result<Value> {
@@ -925,14 +1006,24 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
     if let Action::RecapActivate { scope, confirmed, .. } = &action
         && !choose_form(&root.with_file_name(recap::JOURNAL_DIRECTORY), scope, *confirmed)?
     {
-        return Ok(json!({"switched": false}));
+        // A2: not the recap form now, but rows of this life journalled before an off are
+        // still offered to core (read without recovery or anything written).
+        let recap_root = root.with_file_name(recap::JOURNAL_DIRECTORY);
+        if journal::segment_numbers(&scope.folder(&recap_root)?, "events")?.is_empty() {
+            return Ok(json!({"switched": false}));
+        }
     }
     WRITERS.with_borrow_mut(|writers| {
         if !writers.contains_key(&root) { writers.insert(root.clone(), Writer::open(root.clone())?); }
         let writer = writers.get_mut(&root).ok_or_else(|| invalid(()))?;
         match action {
             Action::RecapWords {} | Action::RecapSwitched { .. } => unreachable!(),
-            Action::RecapActivate { scope, now, local, .. } => writer.activate(&scope, now, local),
+            Action::RecapActivate { scope, now, local, .. } => {
+                if !writer.switch(&scope, false)? {
+                    return Ok(json!({"switched": false, "waiting": writer.report(&scope, now)?}));
+                }
+                writer.activate(&scope, now, local)
+            }
             Action::RecapAppend { scope, records } => {
                 if !writer.switch(&scope, false)? { return Err(invalid(())); }
                 let mut now = 0;
@@ -958,11 +1049,9 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
             }
             Action::RecapChange { effect, active, now } => {
                 writer.change(effect, now)?;
-                if let Some(scope) = active.filter(|scope| writer.switch(scope, false).unwrap_or(false)) {
-                    writer.retain(&scope, now, true)?;
-                    Ok(writer.lane(&scope, false)?.waiting())
-                } else {
-                    Ok(Value::Null)
+                match active {
+                    Some(scope) => writer.report(&scope, now),
+                    None => Ok(Value::Null),
                 }
             }
             Action::RecapAction { scope, press, actions, claim, now } => {
@@ -973,7 +1062,8 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
             }
             Action::RecapRead { account, life, from_sequence, max_events, max_bytes } => {
                 let scope = Scope { account, life };
-                if !writer.switch(&scope, false)? { return Ok(json!([])); }
+                // A2: the unsettled rows of the life, whatever the form now.
+                if !writer.has_lane(&scope)? { return Ok(json!([])); }
                 writer.lane(&scope, false)?.batch(from_sequence, max_events, max_bytes)
             }
         }

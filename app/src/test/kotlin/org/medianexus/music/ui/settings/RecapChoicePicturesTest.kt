@@ -162,16 +162,30 @@ class RecapChoicePicturesTest {
         }
         val scroller = nodes(box).firstOrNull { it.config.getOrNull(SemanticsActions.ScrollBy) != null }
         assertTrue("the text scrolls", scroller != null)
-        scroller!!.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 100_000f)
-        frames()
-        val port = nodes(box).first { it.config.getOrNull(SemanticsActions.ScrollBy) != null }.boundsInWindow
+        val port = scroller!!.boundsInWindow
+        fun scroll(by: Float) {
+            nodes(box).first { it.config.getOrNull(SemanticsActions.ScrollBy) != null }.config[SemanticsActions.ScrollBy].action!!.invoke(0f, by)
+            frames(2_000)
+            composeRoots(box).forEach { it.measureAndLayoutForTest() }
+        }
+        fun offset() = nodes(box).first { it.config.getOrNull(SemanticsActions.ScrollBy) != null }
+            .config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange)
+            ?.let { "${it.value()} of ${it.maxValue()}" }
+        fun top(node: SemanticsNode) = node.positionInWindow.y
         fun bottom(node: SemanticsNode) = node.positionInWindow.y + node.size.height
-        val last = nodes(box).first { words(it).any { text -> text.endsWith("Delete my listening data.") } }
-        assertTrue("the last sentence can be read (${bottom(last)} in ${port.top}..${port.bottom})",
-            bottom(last) <= port.bottom + 1f && bottom(last) >= port.top)
-        val line = nodes(box).first { FakeRecapBridge.NOT_SAVED in words(it) }
-        assertTrue("the whole line can be read (${line.positionInWindow.y}..${bottom(line)} in ${port.top}..${port.bottom})",
-            line.positionInWindow.y >= port.top - 1f && bottom(line) <= port.bottom + 1f)
+        fun lastSentence() = nodes(box).first { words(it).any { text -> text.endsWith("Delete my listening data.") } }
+        fun line() = nodes(box).first { FakeRecapBridge.NOT_SAVED in words(it) }
+        fun seen(node: SemanticsNode, what: String, edge: Float) =
+            assertTrue("$what can be scrolled into view ($edge in ${port.top}..${port.bottom}, scrolled ${offset()})", edge >= port.top - 1f && edge <= port.bottom + 1f)
+        // To the end: the failure line's end is reached, and its start can be scrolled back to.
+        scroll(100_000f)
+        seen(line(), "the failure line's end", bottom(line()))
+        scroll(top(line()) - port.top)
+        seen(line(), "the failure line's start", top(line()))
+        picture("notice-small-landscape-2x-line", controller.get(), dialog())
+        // Up to the end of the text (its last sentence, at the end of the one paragraph).
+        scroll(bottom(lastSentence()) - port.bottom)
+        seen(lastSentence(), "the text's last sentence", bottom(lastSentence()))
         picture("notice-small-landscape-2x-scrolled", controller.get(), dialog())
     }
 
