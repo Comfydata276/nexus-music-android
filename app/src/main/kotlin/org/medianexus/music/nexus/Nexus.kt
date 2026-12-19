@@ -403,6 +403,9 @@ class Nexus internal constructor(
     internal val recordingWords: StateFlow<String?> = keptRecordingWords
     private val keptRecapStatus = MutableStateFlow<RecapStatus?>(null)
     internal val recapStatus: StateFlow<RecapStatus?> = keptRecapStatus
+    private val keptRecording = MutableStateFlow(false)
+    /** This device records for the account signed in (its consent is not NONE): Windows' `journal::recording()`. */
+    internal val recordsNow: StateFlow<Boolean> = keptRecording
 
     internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
@@ -507,6 +510,7 @@ class Nexus internal constructor(
             else -> RecordingConsent.NONE
         }
         safe { recording?.publish(saved, scope, sink) }
+        keptRecording.value = saved != null && scope != RecordingConsent.NONE
         tellDiagnostics(toldOffline)
     }
 

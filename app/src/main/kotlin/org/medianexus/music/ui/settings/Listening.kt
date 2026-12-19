@@ -158,7 +158,7 @@ internal interface RecapNoticeTold {
     fun shown()
 }
 
-private class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
+internal class NexusRecapTold(private val nexus: org.medianexus.music.nexus.Nexus) : RecapNoticeTold {
     override fun wanted() = nexus.recapWanted()
     override fun unwanted() = nexus.recapUnwanted()
     override fun refresh(scope: org.medianexus.music.nexus.JournalScope) = nexus.refreshRecap(scope)

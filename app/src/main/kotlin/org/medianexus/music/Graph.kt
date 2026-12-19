@@ -542,6 +542,8 @@ class Graph(
     /** H1: where the question about a held listening history stands on the screen, while the app's
      *  process lives. */
     internal val heldPlace = org.medianexus.music.ui.held.HeldPlace()
+    /** RECAP-A1: the yearly recap notice's one opening by itself, per account and life, this run. */
+    internal val recapOffer = org.medianexus.music.ui.settings.RecapOffer()
 
     /** What the server last said in refusing something asked from the car (see [Refusals]). */
     val refusals = Refusals()
