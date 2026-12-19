@@ -1,0 +1,728 @@
+package org.medianexus.music.ui.stats
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
+import java.io.File
+import java.time.Duration
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import org.junit.After
+import org.junit.AfterClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.App
+import org.medianexus.music.DatabasesClosed
+import org.medianexus.music.Graph
+import org.medianexus.music.graph
+import org.medianexus.music.library.CopyStamp
+import org.medianexus.music.library.LibraryCopy
+import org.medianexus.music.library.LibrarySnapshot
+import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
+import org.medianexus.music.net.Playlist
+import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.AccountListening
+import org.medianexus.music.nexus.BackendStandIn
+import org.medianexus.music.nexus.ListeningOverview
+import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.nexus.StatsCalendar
+import org.medianexus.music.nexus.StatsWords
+import org.medianexus.music.store.SecretBox
+import org.medianexus.music.store.SongTable
+import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.parts.CardKind
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.medianexus.music.ui.theme.Theme
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = App::class, qualifiers = "w360dp-h640dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class StatsLookbackTest {
+    @get:Rule val databasesClosed = DatabasesClosed()
+    @get:Rule val composeAwake = ComposeAwake()
+
+    companion object {
+        @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
+        @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()
+    }
+
+    private val app = RuntimeEnvironment.getApplication()
+    private val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
+    private val controllers = mutableListOf<ActivityController<ComponentActivity>>()
+
+    @Before
+    fun start() {
+        standIn.start()
+        runBlocking { app.graph.session.restored() }
+    }
+
+    @After
+    fun stop() {
+        try {
+            RuntimeEnvironment.setFontScale(1f)
+            RuntimeEnvironment.setQualifiers("w360dp-h640dp-mdpi")
+            for (controller in controllers) runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
+            frames()
+            retire(app.graph)
+        } finally {
+            standIn.stop()
+            File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
+        }
+    }
+
+    private fun retire(graph: Graph) {
+        graph.nexus?.stop()
+        graph.http.dispatcher.cancelAll()
+        val closing = graph.accounts.state.value?.close()
+        runBlocking {
+            withTimeout(30_000) {
+                graph.scope.coroutineContext[Job]?.cancelAndJoin()
+                closing?.join()
+            }
+        }
+        graph.http.connectionPool.evictAll()
+    }
+
+    private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+
+    private fun <T : Any> found(what: String, seconds: Long = 15, diag: () -> String = { "" }, look: () -> T?): T = runBlocking {
+        withTimeoutOrNull(seconds * 1_000) {
+            var got = look()
+            while (got == null) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                delay(20)
+                got = look()
+            }
+            got
+        } ?: throw AssertionError("timed out looking for $what" + diag().takeIf(String::isNotEmpty)?.let { " (saw: $it)" }.orEmpty())
+    }
+
+    private fun composeRoot(view: View): ViewRootForTest? = when (view) {
+        is ViewRootForTest -> view
+        is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { composeRoot(view.getChildAt(it)) }
+        else -> null
+    }
+
+    private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
+    private fun words(node: SemanticsNode) = node.config.getOrNull(SemanticsProperties.Text).orEmpty().joinToString(" ") { it.text }
+    private fun seenWords(activity: ComponentActivity): String =
+        composeRoot(activity.window.decorView)?.semanticsOwner?.rootSemanticsNode?.let { root ->
+            nodes(root).map(::words).filter(String::isNotBlank).take(60).joinToString(" | ")
+        } ?: "<no compose root>"
+
+    private fun textLayout(node: SemanticsNode): TextLayoutResult {
+        val action = node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action
+            ?: throw AssertionError("no GetTextLayoutResult on node: ${words(node)}")
+        val results = mutableListOf<TextLayoutResult>()
+        action.invoke(results)
+        return results.single()
+    }
+
+    private fun signedIn(
+        overview: ListeningOverview? = null,
+        artists: List<Artist> = defaultArtists(),
+        albums: List<Album> = defaultAlbums(),
+        songs: List<Song> = defaultSongs(),
+    ): Pair<Ui, Route.Stats> {
+        retire(app.graph)
+        val graph = Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray): ByteArray? = sealed
+        }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 11
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus: Nexus = graph.nexus!!
+        found("recording notice") { nexus.shown.value?.notice }
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        val session = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+
+        if (overview != null) {
+            @Suppress("UNCHECKED_CAST")
+            val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
+                .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
+            kept.value = mapOf(
+                0 to AccountListening.Page(
+                    scope = session.scope,
+                    period = 0,
+                    stats = overview,
+                    change = 999UL,
+                    span = StatsCalendar().span(0),
+                ),
+            )
+        }
+
+        val account = found("account graph") { graph.accounts.state.value }
+        found("startup library copy and likes settled") {
+            Unit.takeIf {
+                account.copy.read.value &&
+                    account.copy.fetching.value == null &&
+                    account.copy.state.value != null &&
+                    account.likes.known.value
+            }
+        }
+        val table = SongTable.Builder().apply { songs.forEach(::add) }.build()
+        @Suppress("UNCHECKED_CAST")
+        val copyState = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
+            .get(account.copy) as MutableStateFlow<LibrarySnapshot?>
+        copyState.value = LibrarySnapshot(
+            songs = table,
+            albums = albums,
+            artists = artists,
+            stamp = CopyStamp(1, "", 1),
+            complete = true,
+        )
+
+        val ui = Ui(graph, Navigator.fresh())
+        ui.account = account
+        ui.navigator.open(Route.Stats())
+        val route = ui.navigator.visible.last().route as Route.Stats
+        return ui to route
+    }
+
+    private fun defaultSongs() = listOf(
+        Song(id = "song-lantern", title = "Glass Lantern", artist = "Juniper Static", displayArtist = "Juniper Static", album = "Glasswork", duration = 240),
+        Song(id = "song-copper-1", title = "Copper One", artist = "Marrow Lane Ensemble", displayArtist = "Marrow Lane Ensemble feat. Alder Creek", album = "Copper Rooms", duration = 240),
+        Song(id = "song-copper-3", title = "Copper Three", artist = "Marrow Lane Ensemble", displayArtist = "Marrow Lane Ensemble", album = "Copper Rooms", duration = 240),
+    )
+
+    private fun defaultArtists() = listOf(
+        Artist(id = "art-juniper", name = "Juniper Static"),
+        Artist(id = "art-marrow", name = "Marrow Lane Ensemble"),
+        Artist(id = "art-alder", name = "Alder Creek"),
+        // Two library artists share the name "Pine"; core supplies the credit ID, Kotlin looks up by ID.
+        Artist(id = "art-pine", name = "Pine"),
+        Artist(id = "art-pine-2", name = "Pine"),
+    )
+
+    private fun defaultAlbums() = listOf(
+        Album(id = "alb-glasswork", name = "Glasswork", artist = "Juniper Static", displayArtist = "Juniper Static"),
+        Album(id = "alb-copper", name = "Copper Rooms", artist = "Marrow Lane Ensemble", displayArtist = "Marrow Lane Ensemble"),
+        Album(id = "alb-copper-deluxe", name = "Copper Rooms", artist = "Marrow Lane Ensemble", displayArtist = "Marrow Lane Ensemble"),
+    )
+
+    /** Fake of core's final look-back view: carries final names, final subtitles, and final section order. */
+    private fun sampleLookbackView(
+        period: Int = 0,
+        firstSongLine: String? = when (period) {
+            0 -> "First song today: Glass Lantern by Juniper Static, 9:16 am"
+            StatsWords.all -> "First song recorded: Glass Lantern by Juniper Static, Sat 19 Dec 2026, 9:16 am"
+            else -> "First song this month: Glass Lantern by Juniper Static, Sat 19 Dec, 9:16 am"
+        },
+        figures: List<Pair<String, String>> = listOf(
+            "1" to "minute listened",
+            "4" to "song starts",
+            "4" to "different songs",
+            "4" to "artists",
+            "2" to "albums",
+            "3" to "playlists",
+        ),
+    ): StatsView {
+        val groups = StatsWords.groups
+        return StatsView(
+            starts = 4,
+            firstMs = 1_796_074_920_000L,
+            figures = figures,
+            firstSongLine = firstSongLine,
+            partial = null,
+            legacyOverview = false,
+            sections = listOf(
+                StatsSection.Shelf(
+                    id = "artists",
+                    title = groups[1],
+                    kind = CardKind.ARTIST,
+                    rows = listOf(
+                        StatsView.Rank(key = "art-juniper", name = "Juniper Static", subtitle = "2 starts"),
+                        StatsView.Rank(key = "art-pine", name = "Pine", subtitle = "1 start"),
+                        StatsView.Rank(key = "art-marrow", name = "Marrow Lane Ensemble", subtitle = "2 starts"),
+                        StatsView.Rank(key = "art-alder", name = "Alder Creek", subtitle = "1 start"),
+                    ),
+                ),
+                StatsSection.Songs(
+                    id = "songs",
+                    title = groups[0],
+                    rows = listOf(
+                        StatsView.Rank(key = "song-copper-1", name = "Copper One", subtitle = "Marrow Lane Ensemble feat. Alder Creek • Copper Rooms", starts = "1 start"),
+                        StatsView.Rank(key = "song-copper-3", name = "Copper Three", subtitle = "Marrow Lane Ensemble • Copper Rooms", starts = "1 start"),
+                        StatsView.Rank(key = "song-lantern", name = "Glass Lantern", subtitle = "Juniper Static • Glasswork", starts = "1 start"),
+                    ),
+                ),
+                StatsSection.Shelf(
+                    id = "albums",
+                    title = groups[2],
+                    kind = CardKind.ALBUM,
+                    rows = listOf(
+                        StatsView.Rank(key = "alb-copper", name = "Copper Rooms", subtitle = "2 starts • Marrow Lane Ensemble"),
+                        StatsView.Rank(key = "alb-glasswork", name = "Glasswork", subtitle = "2 starts • Juniper Static"),
+                    ),
+                ),
+                StatsSection.Shelf(
+                    id = "playlists",
+                    title = groups[3],
+                    kind = CardKind.PLAYLIST,
+                    rows = listOf(
+                        // Core supplies final playlist titles (live, copied deleted name, or unavailable fallback).
+                        StatsView.Rank(key = "pl-live", name = "Renamed Live Playlist", subtitle = "2 starts"),
+                        StatsView.Rank(key = "pl-deleted", name = "Night Drive", subtitle = "1 start"),
+                        StatsView.Rank(key = "pl-unnamed", name = StatsWords["unnamed_playlist"], subtitle = "1 start"),
+                    ),
+                ),
+                StatsSection.Shelf(
+                    id = "genres",
+                    title = StatsWords["top_genres"],
+                    kind = CardKind.GENRE,
+                    rows = listOf(
+                        StatsView.Rank(key = "", name = "Chamber Pop", subtitle = "3 starts"),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    private fun sampleLegacyOverview() = ListeningOverview(
+        starts = 12,
+        firstMs = 1_700_000_000_000L,
+        figures = listOf("45" to "minutes listened", "12" to "song starts", "2" to "different songs", "2" to "artists"),
+        partial = "Showing the latest 32,000 song starts in this period.",
+        songs = listOf(
+            ListeningOverview.Rank("song-lantern", "Glass Lantern", "Juniper Static", "Glasswork", "7 starts"),
+        ),
+        artists = listOf(
+            ListeningOverview.Rank("", "Juniper Static", "", "", "7 starts"),
+            ListeningOverview.Rank("", "Pine", "", "", "5 starts"),
+        ),
+        albums = listOf(
+            ListeningOverview.Rank("", "Glasswork", "Juniper Static", "", "7 starts"),
+        ),
+        playlists = listOf(
+            ListeningOverview.Rank("pl-missing", "", "", "", "3 starts"),
+        ),
+        genres = listOf(
+            ListeningOverview.Rank("", "Chamber Pop", "", "", "8 starts"),
+        ),
+    )
+
+    @Test
+    fun figureGridColumnsMatchWindowsRulesAndKeepLegacyFourTileLayout() {
+        // Legacy 4-tile layout unchanged: 2x2 on narrow phones, 4 across once 512 dp is available.
+        assertEquals(2, statsFigureColumns(availableWidthDp = 328f, count = 4))
+        assertEquals(4, statsFigureColumns(availableWidthDp = 512f, count = 4))
+        assertEquals(4, statsFigureColumns(availableWidthDp = 608f, count = 4))
+
+        // Look-back 6-tile layout: 2x3 at 360 dp portrait, 3x2 in landscape (matching Windows), 6 across on wide screens.
+        assertEquals(2, statsFigureColumns(availableWidthDp = 328f, count = 6))
+        assertEquals(3, statsFigureColumns(availableWidthDp = 608f, count = 6))
+        assertEquals(6, statsFigureColumns(availableWidthDp = 960f, count = 6))
+    }
+
+    @Test
+    fun stableRankKeysDistinguishIdsAndBlankSlots() {
+        val keyA = statsRankKey(CardKind.ARTIST, 0, "art-pine", "Pine")
+        val keyB = statsRankKey(CardKind.ARTIST, 0, "art-pine-2", "Pine")
+        assertNotEquals("distinct credit IDs at same title produce distinct keys", keyA, keyB)
+        assertNotEquals(
+            "multiple unmatched cards with blank key stay distinct by rank index",
+            statsRankKey(CardKind.PLAYLIST, 0, "", ""),
+            statsRankKey(CardKind.PLAYLIST, 1, "", ""),
+        )
+    }
+
+    @Test
+    fun sixTilesFitWithoutOverlapOrCutNumbersAt360dpLargeTypeAndLandscape() {
+        val bigFigures = listOf(
+            "1,234,567" to "hours listened",
+            "109,500" to "song starts",
+            "48,920" to "different songs",
+            "9,876" to "artists",
+            "5,432" to "albums",
+            "321" to "playlists",
+        )
+        data class Case(val name: String, val qualifiers: String, val widthDp: Int, val heightDp: Int, val fontScale: Float, val expectedColumns: Int)
+        val cases = listOf(
+            Case("360dp-1x", "w360dp-h800dp-mdpi", 360, 800, 1.0f, expectedColumns = 2),
+            Case("360dp-1.3x", "w360dp-h800dp-mdpi", 360, 800, 1.3f, expectedColumns = 2),
+            Case("landscape-640dp-1x", "w640dp-h360dp-mdpi", 640, 360, 1.0f, expectedColumns = 3),
+            Case("landscape-640dp-1.3x", "w640dp-h360dp-mdpi", 640, 360, 1.3f, expectedColumns = 3),
+        )
+        for (case in cases) {
+            RuntimeEnvironment.setQualifiers(case.qualifiers)
+            RuntimeEnvironment.setFontScale(case.fontScale)
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    Box(Modifier.width(case.widthDp.dp).height(case.heightDp.dp).background(Theme.colors.base)) {
+                        Figures(bigFigures)
+                    }
+                }
+            }
+            frames(500)
+            val root = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.unmergedRootSemanticsNode
+            val all = nodes(root)
+            val mergedRoot = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
+            val tiles = nodes(mergedRoot).filter { node ->
+                val text = words(node)
+                bigFigures.any { (v, l) -> v in text && l in text }
+            }
+            assertEquals("${case.name}: all 6 tiles rendered", 6, tiles.size)
+            val distinctColumns = tiles.map { it.boundsInRoot.left.toInt() }.distinct().size
+            assertEquals("${case.name}: column count", case.expectedColumns, distinctColumns)
+            val maxRightPx = case.widthDp * controller.get().resources.displayMetrics.density + 0.5f
+
+            for ((value, label) in bigFigures) {
+                val tile = tiles.first { value in words(it) && label in words(it) }
+                val valueNode = all.first { words(it) == value }
+                val labelNode = all.first { words(it) == label }
+                val valueLayout = textLayout(valueNode)
+                assertFalse("${case.name}: '$value' must not be cut/overflow horizontally", valueLayout.didOverflowWidth)
+                assertFalse("${case.name}: '$value' must not overflow vertically", valueLayout.didOverflowHeight)
+                assertEquals("${case.name}: '$value' stays on one line", 1, valueLayout.lineCount)
+                assertTrue(
+                    "${case.name}: '$value' (${valueNode.boundsInRoot}) sits strictly above '$label' (${labelNode.boundsInRoot})",
+                    valueNode.boundsInRoot.bottom <= labelNode.boundsInRoot.top + 0.5f,
+                )
+                assertTrue(
+                    "${case.name}: '$label' (${labelNode.boundsInRoot}) stays inside tile (${tile.boundsInRoot})",
+                    labelNode.boundsInRoot.bottom <= tile.boundsInRoot.bottom + 0.5f,
+                )
+                assertTrue(
+                    "${case.name}: tile (${tile.boundsInRoot}) fits inside ${case.widthDp}dp ($maxRightPx px)",
+                    tile.boundsInRoot.right <= maxRightPx,
+                )
+            }
+            controller.pause().stop().destroy()
+            frames(100)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h1600dp-mdpi")
+    fun firstSongLineRendersUnderSixTilesPerPeriodCapsAtThreeLinesAndOmitsWhenAbsent() {
+        val (ui, route) = signedIn()
+        val longLine = "First song today: An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) by The Maritime Chamber Orchestra, 7:42 am"
+        val views = mapOf(
+            0 to sampleLookbackView(period = 0, firstSongLine = longLine),
+            1 to sampleLookbackView(period = 1, firstSongLine = null),
+            StatsWords.all to sampleLookbackView(period = StatsWords.all),
+        )
+        RuntimeEnvironment.setFontScale(1.3f)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(1600.dp)) {
+                        StatsPage(route, viewOverride = { views[it] })
+                    }
+                }
+            }
+        }
+        val todayNodes = found(
+            "Today page with 'First song today:' and '${StatsWords.groups[1]}'",
+            diag = { seenWords(controller.get()) },
+        ) {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "First song today:" in words(n) } && it.any { n -> words(n) == StatsWords.groups[1] } }
+        }
+        val lastTile = todayNodes.first { "3" in words(it) && "playlists" in words(it) }
+        val firstSong = todayNodes.first { "First song today:" in words(it) }
+        val topArtists = todayNodes.first { words(it) == StatsWords.groups[1] }
+
+        assertTrue("first-song line sits below the 6 figure tiles", firstSong.boundsInRoot.top >= lastTile.boundsInRoot.bottom)
+        assertTrue("first-song line sits above Top artists", firstSong.boundsInRoot.bottom <= topArtists.boundsInRoot.top)
+        val layout = textLayout(firstSong)
+        assertEquals("long first-song line wraps to 3 lines before ellipsizing", 3, layout.lineCount)
+
+        // Switch to "All time": line changes to "First song recorded: …, <date>, <time>".
+        todayNodes.first { words(it) == StatsWords.periods[StatsWords.all] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val allTimeNodes = found(
+            "All time 'First song recorded:' line",
+            diag = { seenWords(controller.get()) },
+        ) {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "First song recorded: Glass Lantern by Juniper Static, Sat 19 Dec 2026, 9:16 am" in words(n) } }
+        }
+        assertNotNull(allTimeNodes.firstOrNull { "First song recorded:" in words(it) })
+
+        // Switch to "This week" (firstSongLine = null): no first-song line emitted.
+        allTimeNodes.first { words(it) == StatsWords.periods[1] }.config[SemanticsActions.OnClick].action!!.invoke()
+        frames(300)
+        val weekRoot = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
+        assertFalse(
+            "first-song line omitted when absent",
+            nodes(weekRoot).any { "First song" in words(it) },
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun lookbackPageMatchesByIdShowsFinalNamesAndFollowsViewSectionOrder() {
+        val (ui, route) = signedIn()
+        val livePlaylists = mapOf(
+            "pl-live" to Playlist(id = "pl-live", name = "Renamed Live Playlist", songCount = 5, duration = 600),
+        )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(2400.dp)) {
+                        StatsPage(
+                            route,
+                            viewOverride = { sampleLookbackView(period = it) },
+                            playlistsOverride = livePlaylists,
+                        )
+                    }
+                }
+            }
+        }
+        val all = found(
+            "look-back page with ID-matched Pine, Copper Rooms, and Renamed Live Playlist",
+            diag = { seenWords(controller.get()) },
+        ) {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            val pine = list.firstOrNull { "Pine" in words(it) && "1 start" in words(it) }
+            val pineClickable = pine?.config?.getOrNull(SemanticsActions.OnClick) != null
+            val copper = list.firstOrNull { "Copper Rooms" in words(it) && "2 starts • Marrow Lane Ensemble" in words(it) }
+            val copperClickable = copper?.config?.getOrNull(SemanticsActions.OnClick) != null
+            list.takeIf { pineClickable && copperClickable && it.any { n -> "Renamed Live Playlist" in words(n) } }
+        }
+
+        // Six figure tiles present.
+        for ((value, label) in sampleLookbackView().figures) {
+            assertTrue("figure tile '$value $label' visible", all.any { value in words(it) && label in words(it) })
+        }
+        // First-song line present under figures.
+        assertTrue(all.any { "First song today: Glass Lantern by Juniper Static, 9:16 am" in words(it) })
+
+        // Artist "Pine" matched by credit ID opens art-pine (not art-pine-2).
+        val pine = all.first { "Pine" in words(it) && "1 start" in words(it) }
+        pine.config[SemanticsActions.OnClick].action!!.invoke()
+        val openedArtist = ui.navigator.visible.last().route as? Route.Artist
+        assertEquals("art-pine", openedArtist?.id)
+        ui.navigator.backPressed()
+
+        // Album "Copper Rooms" matched by album ID opens alb-copper.
+        val copper = all.first { "Copper Rooms" in words(it) && "2 starts • Marrow Lane Ensemble" in words(it) }
+        copper.config[SemanticsActions.OnClick].action!!.invoke()
+        val openedAlbum = ui.navigator.visible.last().route as? Route.Album
+        assertEquals("alb-copper", openedAlbum?.id)
+        ui.navigator.backPressed()
+
+        // Playlists: final titles from view shown verbatim; live playlist opens, deleted/unnamed stay inert.
+        val liveCard = all.first { "Renamed Live Playlist" in words(it) }
+        val copiedCard = all.first { "Night Drive" in words(it) }
+        val unnamedCard = all.first { StatsWords["unnamed_playlist"] in words(it) }
+        assertNotNull("live playlist is clickable", liveCard.config.getOrNull(SemanticsActions.OnClick))
+        assertNull("deleted playlist with copied name is inert", copiedCard.config.getOrNull(SemanticsActions.OnClick))
+        assertNull("deleted playlist with blank name is inert", unnamedCard.config.getOrNull(SemanticsActions.OnClick))
+        liveCard.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals("pl-live", (ui.navigator.visible.last().route as? Route.Playlist)?.id)
+
+        // Exact section order from view: Top artists -> Top songs -> Top albums -> Top playlists -> Top genres -> About.
+        val topArtists = all.first { words(it) == StatsWords.groups[1] }
+        val topSongs = all.first { words(it) == StatsWords.groups[0] }
+        val topAlbums = all.first { words(it) == StatsWords.groups[2] }
+        val topPlaylists = all.first { words(it) == StatsWords.groups[3] }
+        val topGenres = all.first { words(it) == StatsWords["top_genres"] }
+        val about = all.first { words(it) == "About" }
+        assertTrue(topArtists.boundsInRoot.top < topSongs.boundsInRoot.top)
+        assertTrue(topSongs.boundsInRoot.top < topAlbums.boundsInRoot.top)
+        assertTrue(topAlbums.boundsInRoot.top < topPlaylists.boundsInRoot.top)
+        assertTrue(topPlaylists.boundsInRoot.top < topGenres.boundsInRoot.top)
+        assertTrue(topGenres.boundsInRoot.top < about.boundsInRoot.top)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2000dp-mdpi")
+    fun noCapabilityOverviewPageIsCompletelyUnchanged() {
+        val (ui, route) = signedIn(overview = sampleLegacyOverview())
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(2000.dp)) {
+                        StatsPage(route)
+                    }
+                }
+            }
+        }
+        val all = found(
+            "legacy overview page with 'minutes listened' and 'About'",
+            diag = { seenWords(controller.get()) },
+        ) {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "minutes listened" in words(n) } && it.any { n -> words(n) == "About" } }
+        }
+        val topArtists = all.first { words(it) == StatsWords.groups[1] }
+        val aboveShelves = all.filter { it.boundsInRoot.bottom <= topArtists.boundsInRoot.top + 1f }
+
+        // Exactly 4 legacy figures: no albums/playlists figure tiles above Top artists, no first-song line, partial notice stays above figures.
+        assertTrue(aboveShelves.any { "45" in words(it) && "minutes listened" in words(it) })
+        assertTrue(aboveShelves.any { "12" in words(it) && "song starts" in words(it) })
+        assertTrue(aboveShelves.any { "2" in words(it) && "different songs" in words(it) })
+        assertTrue(aboveShelves.any { "2" in words(it) && "artists" in words(it) })
+        assertFalse("legacy page has no albums figure tile", aboveShelves.any { "albums" in words(it) })
+        assertFalse("legacy page has no playlists figure tile", aboveShelves.any { "playlists" in words(it) })
+        assertFalse("legacy page has no first-song line", all.any { "First song" in words(it) })
+        assertTrue("partial notice shown on legacy overview", aboveShelves.any { "Showing the latest 32,000 song starts" in words(it) })
+
+        // Duplicate artist "Pine" with blank key stays inert on legacy overview.
+        val pine = all.first { "Pine" in words(it) && "5 starts" in words(it) }
+        assertNull("ambiguous legacy artist stays inert", pine.config.getOrNull(SemanticsActions.OnClick))
+    }
+
+    @Test
+    fun stage1ScreenshotsAtThreeSizesAndLegacy() {
+        val saveShots = System.getenv("NEXUS_SHOTS") == "1"
+        val out = File("build/shots/phone-s5").apply { if (saveShots) mkdirs() }
+        val (ui, _) = signedIn(overview = sampleLegacyOverview())
+        val livePlaylists = mapOf(
+            "pl-live" to Playlist(id = "pl-live", name = "Renamed Live Playlist", songCount = 5, duration = 600),
+        )
+        val longLine = "First song today: An Unusually Long Symphonic Movement Title in D Minor (Live at the Harbour Hall) by The Maritime Chamber Orchestra, 7:42 am"
+        val bigFigures = listOf(
+            "12,345" to "hours listened",
+            "109,500" to "song starts",
+            "48,920" to "different songs",
+            "9,876" to "artists",
+            "5,432" to "albums",
+            "321" to "playlists",
+        )
+
+        data class Shot(
+            val name: String,
+            val qualifiers: String,
+            val fontScale: Float,
+            val period: Int,
+            val view: StatsView?,
+            val expectText: String,
+        )
+        val shots = listOf(
+            Shot("01-lookback-today-360dp", "w360dp-h800dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "First song today:"),
+            Shot("02-lookback-today-360dp-1.3x", "w360dp-h800dp-xhdpi", 1.3f, 0, sampleLookbackView(period = 0, firstSongLine = longLine, figures = bigFigures), "First song today:"),
+            Shot("03-lookback-today-landscape-640x360dp", "w640dp-h360dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "First song today:"),
+            Shot("04-lookback-alltime-360dp", "w360dp-h800dp-xhdpi", 1.0f, StatsWords.all, sampleLookbackView(period = StatsWords.all), "First song recorded:"),
+            Shot("05-lookback-shelves-360dp", "w360dp-h1900dp-xhdpi", 1.0f, 0, sampleLookbackView(period = 0), "Night Drive"),
+            Shot("06-legacy-no-capability-360dp", "w360dp-h800dp-xhdpi", 1.0f, 0, null, "Showing the latest 32,000 song starts"),
+        )
+        for (shot in shots) {
+            RuntimeEnvironment.setQualifiers(shot.qualifiers)
+            RuntimeEnvironment.setFontScale(shot.fontScale)
+            ui.navigator.open(Route.Stats(period = shot.period))
+            val r = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                CompositionLocalProvider(LocalInspectionMode provides true, LocalUi provides ui) {
+                    NexusTheme(THEMES[0]) {
+                        Box(Modifier.fillMaxSize().background(Theme.colors.base)) {
+                            StatsPage(
+                                r,
+                                viewOverride = shot.view?.let { v -> { v } },
+                                playlistsOverride = livePlaylists,
+                            )
+                        }
+                    }
+                }
+            }
+            found(
+                "shot ${shot.name} containing '${shot.expectText}'",
+                diag = { seenWords(controller.get()) },
+            ) {
+                frames(150)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                nodes(root).takeIf { list -> list.any { shot.expectText in words(it) } }
+            }
+            if (saveShots) {
+                val view = controller.get().window.decorView
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(bitmap))
+                File(out, "${shot.name}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
+            controller.pause().stop().destroy()
+            frames(100)
+            ui.navigator.backPressed()
+        }
+    }
+}

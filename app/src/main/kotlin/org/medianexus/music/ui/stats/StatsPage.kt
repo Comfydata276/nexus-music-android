@@ -6,17 +6,21 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -101,11 +105,24 @@ internal fun <T> uniqueMatch(rows: Iterable<T>, predicate: (T) -> Boolean): T? {
 }
 
 /** Windows' album card subtitle: `"<starts> • <artist>"`, or `"<starts>"` when artist is blank. */
-internal fun statsAlbumSubtitle(row: ListeningOverview.Rank): String =
+internal fun statsAlbumSubtitle(row: StatsView.Rank): String =
     if (row.detail.isBlank()) row.starts else "${row.starts} • ${row.detail}"
 
-internal fun statsSongSubtitle(row: ListeningOverview.Rank): String =
+internal fun statsSongSubtitle(row: StatsView.Rank): String =
     listOf(row.detail, row.album).filter(String::isNotBlank).joinToString(" • ")
+
+internal fun statsFigureColumns(availableWidthDp: Float, count: Int): Int = when {
+    count <= 4 -> if (availableWidthDp >= 128f * count) count else 2
+    availableWidthDp >= 156f * count -> count
+    availableWidthDp >= 3 * 136f -> 3
+    else -> 2
+}
+
+/** Stable LazyRow key for a stats shelf item: uses the stats view's rank slot, row key, and
+ *  recorded title (never the async library-match ID), so covers do not blink when library
+ *  matching finishes and duplicate/unmatched rows never collide. */
+internal fun statsRankKey(kind: CardKind, index: Int, rowKey: String, rowName: String): String =
+    "$kind/#$index/$rowKey/$rowName"
 
 /** Earliest recorded play time across any loaded period for [scope], so year filters stay steady
  *  while switching to "All time" (matching Windows' `previous` overview). */
@@ -126,18 +143,18 @@ internal fun statsFirstMs(
 
 /** The top notice shown above the figures: a refresh error supersedes the partial-cap note
  *  (matching Windows' `pages::stats_page`). */
-internal fun statsNotice(error: String?, overview: ListeningOverview?): String? = when {
-    overview == null -> null
+internal fun statsNotice(error: String?, view: StatsView?): String? = when {
+    view == null -> null
     error != null -> error
-    overview.starts > 0L -> overview.partial
+    view.starts > 0L -> view.partial
     else -> null
 }
 
 /** The standalone centered message shown when there are no figures (loading, error, account state,
  *  or empty period). */
-internal fun statsEmpty(status: String?, overview: ListeningOverview?, period: Int): String? = when {
-    overview != null && overview.starts == 0L -> StatsWords.empty(period)
-    overview == null -> status
+internal fun statsEmpty(status: String?, view: StatsView?, period: Int): String? = when {
+    view != null && view.starts == 0L -> StatsWords.empty(period)
+    view == null -> status
     else -> null
 }
 
@@ -152,6 +169,7 @@ internal data class StatsMatches(
     val artistsByName: Map<String, Artist> = emptyMap(),
     val albumsById: Map<String, Album> = emptyMap(),
     val albumsByRank: Map<Pair<String, String>, Album> = emptyMap(),
+    val artistsById: Map<String, Artist> = emptyMap(),
 )
 
 /** Decides what matches stay drawn while a background rematch runs: keep for the same account
@@ -169,6 +187,8 @@ fun StatsPage(route: Route.Stats) = StatsPage(route, onPlay = null)
 @Composable
 internal fun StatsPage(
     route: Route.Stats,
+    viewOverride: ((period: Int) -> StatsView?)? = null,
+    playlistsOverride: Map<String, org.medianexus.music.net.Playlist>? = null,
     onPlay: ((songs: List<Song>, start: Int, context: String, source: String) -> Unit)? = null,
 ) {
     val ui = LocalUi.current
@@ -185,15 +205,23 @@ internal fun StatsPage(
     // H1: the server holds a history it had back, and shows it to nobody until that is answered.
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && online
     val overview = page?.stats?.takeIf { online && capable && !held }
+    val view = remember(overview, viewOverride, period) {
+        viewOverride?.invoke(period) ?: overview?.let(StatsView::fromOverview)
+    }
     val all = StatsWords.all
-    val first = statsFirstMs(pages, scope, all, overview, online, capable, held)
+    val first = if (viewOverride != null) {
+        viewOverride.invoke(all)?.firstMs ?: view?.firstMs
+    } else {
+        statsFirstMs(pages, scope, all, overview, online, capable, held)
+    }
     val filters = remember(first) { StatsCalendar().filters(first) }
     var refreshing by remember { mutableStateOf(false) }
     val work = rememberCoroutineScope()
 
     // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
     // start the timed read again. M3.)
-    LaunchedEffect(session?.copy(checking = false), visible, period, held) {
+    LaunchedEffect(session?.copy(checking = false), visible, period, held, viewOverride) {
+        if (viewOverride != null) return@LaunchedEffect
         if (nexus == null || scope == null || !capable || !online || !visible || held) return@LaunchedEffect
         val timer = flow {
             while (true) {
@@ -208,6 +236,7 @@ internal fun StatsPage(
     }
 
     val status = when {
+        viewOverride != null -> null
         session == null -> StatsWords["sign_in"]
         session.offline -> StatsWords["offline"]
         // (Core C34: "checking" exactly while the session's check is out or near.)
@@ -218,27 +247,27 @@ internal fun StatsPage(
         overview == null -> StatsWords["checking"]
         else -> null
     }
-    val notice = if (held) null else statsNotice(page?.words, overview)
-    val empty = if (held) null else statsEmpty(status, overview, period)
+    val notice = if (held && viewOverride == null) null else statsNotice(if (viewOverride != null) null else page?.words, view)
+    val empty = if (held && viewOverride == null) null else statsEmpty(status, view, period)
 
-    val playlists = if (visible && overview?.playlists?.isNotEmpty() == true) {
+    val playlists = playlistsOverride ?: if (visible && view?.hasPlaylists == true) {
         rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
     } else emptyMap()
     val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
     val matchDispatcher = LocalStatsMatchDispatcher.current
-    val matches by produceState(StatsMatches(), scope, period, library, overview, matchDispatcher) {
-        if (scope == null || library == null || overview == null || overview.starts <= 0L) {
+    val matches by produceState(StatsMatches(), scope, period, library, view, matchDispatcher) {
+        if (scope == null || library == null || view == null || view.starts <= 0L) {
             value = StatsMatches()
             return@produceState
         }
         // Keep the current account's matches for this period while rematching a refreshed
-        // overview so covers, hearts, durations and the playing highlight do not blink on each
+        // view so covers, hearts, durations and the playing highlight do not blink on each
         // new play; drop immediately when switching account or period.
         value = keepStatsMatches(value, scope, period)
         value = withContext(matchDispatcher) {
             val songsByKey = HashMap<String, Song>()
-            if (overview.songs.isNotEmpty()) {
-                val ids = overview.songs.mapTo(HashSet()) { it.key }
+            if (view.songs.isNotEmpty()) {
+                val ids = view.songs.mapTo(HashSet()) { it.key }
                 val table = library.songs
                 for (i in 0 until table.size) {
                     val id = table.id(i)
@@ -248,24 +277,45 @@ internal fun StatsPage(
             }
             val playableTracks = ArrayList<Song>(songsByKey.size)
             val playableIndexByKey = HashMap<String, Int>(songsByKey.size)
-            for (row in overview.songs) {
+            for (row in view.songs) {
                 val song = songsByKey[row.key] ?: continue
                 playableIndexByKey[row.key] = playableTracks.size
                 playableTracks += song
             }
             val artistsByName = HashMap<String, Artist>()
-            for (row in overview.artists) {
-                uniqueMatch(library.artists) { it.name == row.name }?.let { artistsByName[row.name] = it }
-            }
+            val artistsById = HashMap<String, Artist>()
             val albumsByRank = HashMap<Pair<String, String>, Album>()
             val albumsById = HashMap<String, Album>()
-            for (row in overview.albums) {
-                uniqueMatch(library.albums) { it.name == row.name && it.artistLabel == row.detail }?.let { album ->
-                    albumsByRank[row.name to row.detail] = album
-                    albumsById[album.id] = album
+            val artistRows = view.sections.filterIsInstance<StatsSection.Shelf>()
+                .filter { it.kind == CardKind.ARTIST }.flatMap { it.rows }
+            val albumRows = view.sections.filterIsInstance<StatsSection.Shelf>()
+                .filter { it.kind == CardKind.ALBUM }.flatMap { it.rows }
+            if (view.legacyOverview) {
+                // Legacy /events/overview carries blank artist/album IDs: keep today's unique name matching untouched.
+                for (row in artistRows) {
+                    uniqueMatch(library.artists) { it.name == row.name }?.let {
+                        artistsByName[row.name] = it
+                        artistsById[it.id] = it
+                    }
+                }
+                for (row in albumRows) {
+                    uniqueMatch(library.albums) { it.name == row.name && it.artistLabel == row.detail }?.let { album ->
+                        albumsByRank[row.name to row.detail] = album
+                        albumsById[album.id] = album
+                    }
+                }
+            } else {
+                // Look-back view: Kotlin matches to the library by ID only; core owns every matching rule.
+                val artistIndex = library.artists.associateBy { it.id }
+                for (row in artistRows) {
+                    if (row.key.isNotEmpty()) artistIndex[row.key]?.let { artistsById[it.id] = it }
+                }
+                val albumIndex = library.albums.associateBy { it.id }
+                for (row in albumRows) {
+                    if (row.key.isNotEmpty()) albumIndex[row.key]?.let { albumsById[it.id] = it }
                 }
             }
-            StatsMatches(scope, period, songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank)
+            StatsMatches(scope, period, songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank, artistsById)
         }
     }
 
@@ -277,35 +327,29 @@ internal fun StatsPage(
         playback.from.placedOnPage(sourceKey, matches.playableTracks.size) { matches.playableTracks[it].id }
     }
     val large = LocalDensity.current.fontScale >= LARGE_TYPE
-    val groups = StatsWords.groups
 
-    val artistCards = remember(overview?.artists, matches.artistsByName) {
-        overview?.artists.orEmpty().map { row ->
-            val known = matches.artistsByName[row.name]
-            CardData(CardKind.ARTIST, known?.id.orEmpty(), row.name, row.starts, known?.coverArt.orEmpty())
-        }
-    }
-    val albumCards = remember(overview?.albums, matches.albumsByRank) {
-        overview?.albums.orEmpty().map { row ->
-            val known = matches.albumsByRank[row.name to row.detail]
-            CardData(CardKind.ALBUM, known?.id.orEmpty(), row.name, statsAlbumSubtitle(row), known?.coverArt.orEmpty())
-        }
-    }
-    val playlistCards = remember(overview?.playlists, playlists) {
-        overview?.playlists.orEmpty().map { row ->
-            val known = playlists[row.key]
-            CardData(
-                CardKind.PLAYLIST,
-                known?.id.orEmpty(),
-                known?.name ?: StatsWords["unnamed_playlist"],
-                row.starts,
-                known?.coverArt.orEmpty(),
-            )
-        }
-    }
-    val genreCards = remember(overview?.genres) {
-        overview?.genres.orEmpty().map { row ->
-            CardData(CardKind.GENRE, row.name, row.name, row.starts)
+    val shelfCards = remember(view?.sections, view?.legacyOverview, matches.artistsById, matches.artistsByName, matches.albumsById, matches.albumsByRank, playlists) {
+        val legacy = view?.legacyOverview == true
+        view?.sections.orEmpty().filterIsInstance<StatsSection.Shelf>().associate { section ->
+            section.id to section.rows.map { row ->
+                when (section.kind) {
+                    CardKind.ARTIST -> {
+                        val known = if (legacy) matches.artistsByName[row.name] else matches.artistsById[row.key]
+                        CardData(CardKind.ARTIST, known?.id.orEmpty(), row.name, row.subtitle, known?.coverArt.orEmpty())
+                    }
+                    CardKind.ALBUM -> {
+                        val known = if (legacy) matches.albumsByRank[row.name to row.detail] else matches.albumsById[row.key]
+                        CardData(CardKind.ALBUM, known?.id.orEmpty(), row.name, row.subtitle, known?.coverArt.orEmpty())
+                    }
+                    CardKind.PLAYLIST -> {
+                        val known = playlists[row.key]
+                        val title = if (legacy) known?.name ?: StatsWords["unnamed_playlist"] else row.name
+                        CardData(CardKind.PLAYLIST, known?.id.orEmpty(), title, row.subtitle, known?.coverArt.orEmpty())
+                    }
+                    CardKind.GENRE -> CardData(CardKind.GENRE, row.name, row.name, row.subtitle)
+                    CardKind.MIX -> CardData(CardKind.MIX, row.key, row.name, row.subtitle)
+                }
+            }
         }
     }
 
@@ -337,95 +381,90 @@ internal fun StatsPage(
                     )
                 }
                 if (notice != null) item(key = "notice") { Note(notice) }
-                if (held) {
+                if (held && viewOverride == null) {
                     item(key = "held") { Note(HeldWords.stats) }
                     item(key = "answer") {
                         TextButton(HeldWords.answer, onClick = { openHeld(ui.graph) }, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp))
                     }
                 }
                 if (empty != null) item(key = "empty") { EmptyNote(empty) }
-                if (overview != null && overview.starts > 0L) {
-                    item(key = "figures") { Figures(overview.figures) }
-                    if (artistCards.isNotEmpty()) item(key = "artists", contentType = "shelf") {
-                        Shelf(
-                            groups[1],
-                            artistCards,
-                            onOpen = { card ->
-                                matches.artistsByName[card.title]?.let { artist ->
-                                    ui.open(Route.Artist(artist.id, artist.name, artist.coverArt))
-                                }
-                            },
-                            cardWidth = 128.dp,
-                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
-                        )
+                if (view != null && view.starts > 0L) {
+                    item(key = "figures") { Figures(view.figures) }
+                    if (!view.firstSongLine.isNullOrBlank()) {
+                        item(key = "first-song") { FirstSongLine(view.firstSongLine) }
                     }
-                    if (overview.songs.isNotEmpty()) {
-                        item(key = "songs-heading", contentType = "title") { SectionTitle(groups[0]) }
-                        itemsIndexed(overview.songs, key = { index, row -> "song/$index/${row.key}" }, contentType = { _, _ -> "song" }) { index, row ->
-                            val playableTracks = matches.playableTracks
-                            val matched = matches.songsByKey[row.key]
-                            val playIndex = matches.playableIndexByKey[row.key]
-                            val current = matched != null && playIndex != null && rowFrom.isRow(sourceKey, playIndex, matched.id)
-                            val track = TrackRowData(
-                                id = matched?.id.orEmpty(),
-                                title = row.name,
-                                artist = statsSongSubtitle(row),
-                                cover = matched?.coverArt.orEmpty(),
-                                number = (index + 1).toString(),
-                                duration = matched?.duration?.takeIf { it > 0 }?.let(::clock).orEmpty(),
-                                liked = matched != null && matched.id in likedSet,
-                                current = current,
-                                paused = current && playback.from.paused,
-                            )
-                            TrackRow(
-                                track,
-                                onClick = if (matched != null && playIndex != null) ({
-                                    if (onPlay != null) onPlay(playableTracks, playIndex, groups[0], sourceKey)
-                                    else ui.play(playableTracks, playIndex, groups[0], sourceKey)
-                                }) else null,
-                                onMore = matched?.let { song -> { ui.menu = SongMenu(song) } },
-                                showCover = true,
-                                showNumber = true,
-                                showDuration = matched != null && matched.duration > 0,
-                                mark = if (matched != null) marks.rowMark(matched) else RowMark.NONE,
-                                note = row.starts,
-                                titleLines = if (large) 2 else 1,
-                                queueSong = matched,
-                            )
+                    for (section in view.sections) {
+                        when (section) {
+                            is StatsSection.Shelf -> {
+                                val cards = shelfCards[section.id].orEmpty()
+                                if (cards.isNotEmpty()) item(key = section.id, contentType = "shelf") {
+                                    val width = when (section.kind) {
+                                        CardKind.ARTIST -> 128.dp
+                                        CardKind.GENRE -> 160.dp
+                                        else -> 148.dp
+                                    }
+                                    Shelf(
+                                        section.title,
+                                        cards,
+                                        onOpen = { card ->
+                                            when (section.kind) {
+                                                CardKind.ARTIST -> matches.artistsById[card.id]?.let { artist ->
+                                                    ui.open(Route.Artist(artist.id, artist.name, artist.coverArt))
+                                                }
+                                                CardKind.ALBUM -> matches.albumsById[card.id]?.let { album ->
+                                                    ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt))
+                                                }
+                                                CardKind.PLAYLIST -> playlists[card.id]?.let { playlist ->
+                                                    ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt))
+                                                }
+                                                CardKind.GENRE -> ui.open(Route.Genre(card.id))
+                                                CardKind.MIX -> Unit
+                                            }
+                                        },
+                                        cardWidth = width,
+                                        key = { index, card ->
+                                            val row = section.rows.getOrNull(index)
+                                            statsRankKey(card.kind, index, row?.key.orEmpty(), row?.name ?: card.title)
+                                        },
+                                    )
+                                }
+                            }
+                            is StatsSection.Songs -> if (section.rows.isNotEmpty()) {
+                                item(key = "${section.id}-heading", contentType = "title") { SectionTitle(section.title) }
+                                itemsIndexed(section.rows, key = { index, row -> "song/$index/${row.key}" }, contentType = { _, _ -> "song" }) { index, row ->
+                                    val playableTracks = matches.playableTracks
+                                    val matched = matches.songsByKey[row.key]
+                                    val playIndex = matches.playableIndexByKey[row.key]
+                                    val current = matched != null && playIndex != null && rowFrom.isRow(sourceKey, playIndex, matched.id)
+                                    val track = TrackRowData(
+                                        id = matched?.id.orEmpty(),
+                                        title = row.name,
+                                        artist = row.subtitle,
+                                        cover = matched?.coverArt.orEmpty(),
+                                        number = (index + 1).toString(),
+                                        duration = matched?.duration?.takeIf { it > 0 }?.let(::clock).orEmpty(),
+                                        liked = matched != null && matched.id in likedSet,
+                                        current = current,
+                                        paused = current && playback.from.paused,
+                                    )
+                                    TrackRow(
+                                        track,
+                                        onClick = if (matched != null && playIndex != null) ({
+                                            if (onPlay != null) onPlay(playableTracks, playIndex, section.title, sourceKey)
+                                            else ui.play(playableTracks, playIndex, section.title, sourceKey)
+                                        }) else null,
+                                        onMore = matched?.let { song -> { ui.menu = SongMenu(song) } },
+                                        showCover = true,
+                                        showNumber = true,
+                                        showDuration = matched != null && matched.duration > 0,
+                                        mark = if (matched != null) marks.rowMark(matched) else RowMark.NONE,
+                                        note = row.starts,
+                                        titleLines = if (large) 2 else 1,
+                                        queueSong = matched,
+                                    )
+                                }
+                            }
                         }
-                    }
-                    if (albumCards.isNotEmpty()) item(key = "albums", contentType = "shelf") {
-                        Shelf(
-                            groups[2],
-                            albumCards,
-                            onOpen = { card ->
-                                matches.albumsById[card.id]?.let { album ->
-                                    ui.open(Route.Album(album.id, album.name, album.artistLabel, album.coverArt))
-                                }
-                            },
-                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
-                        )
-                    }
-                    if (playlistCards.isNotEmpty()) item(key = "playlists", contentType = "shelf") {
-                        Shelf(
-                            groups[3],
-                            playlistCards,
-                            onOpen = { card ->
-                                playlists[card.id]?.let { playlist ->
-                                    ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt))
-                                }
-                            },
-                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
-                        )
-                    }
-                    if (genreCards.isNotEmpty()) item(key = "genres", contentType = "shelf") {
-                        Shelf(
-                            StatsWords["top_genres"],
-                            genreCards,
-                            onOpen = { card -> ui.open(Route.Genre(card.id)) },
-                            cardWidth = 160.dp,
-                            key = { index, card -> "${card.kind}/#$index/${card.title}" },
-                        )
                     }
                     item(key = "about-heading", contentType = "title") {
                         SectionTitle(stringResource(R.string.about), Modifier.padding(top = 8.dp))
@@ -450,15 +489,20 @@ internal fun StatsPeriods(selected: Int, onChoose: (Int) -> Unit) {
     }
 }
 
-/** The figures: all on one line where there's room, otherwise two to a line (Windows'). */
+/** The figures: 2x3 at phone width and 3x2 in landscape for 6 tiles (matching Windows), and
+ *  today's exact 4-tile rule for legacy servers. Rows share height so wrapped labels never clip
+ *  or overlap at large text, and large numbers auto-scale rather than cutting off. */
 @Composable
-private fun Figures(figures: List<Pair<String, String>>) {
+internal fun Figures(figures: List<Pair<String, String>>) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
-        val across = if (maxWidth >= 128.dp * figures.size) figures.size else 2
+        val across = statsFigureColumns(maxWidth.value, figures.size)
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             for (line in figures.chunked(across)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    for ((value, label) in line) Figure(value, label, Modifier.weight(1f))
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    for ((value, label) in line) Figure(value, label, Modifier.weight(1f).fillMaxHeight())
                     repeat(across - line.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
@@ -477,9 +521,33 @@ private fun Figure(value: String, label: String, modifier: Modifier) {
             .padding(start = 18.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
     ) {
-        BasicText(value, style = Theme.type.hero.copy(color = Theme.colors.text, fontSize = 28.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        BasicText(label, style = Theme.type.rowDetail.copy(color = Theme.colors.muted), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        BasicText(
+            value,
+            style = Theme.type.hero.copy(color = Theme.colors.text, fontSize = 28.sp),
+            maxLines = 1,
+            softWrap = false,
+            autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 28.sp, stepSize = 1.sp),
+        )
+        BasicText(
+            label,
+            style = Theme.type.rowDetail.copy(color = Theme.colors.muted),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
+}
+
+@Composable
+private fun FirstSongLine(text: String) {
+    BasicText(
+        text,
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp),
+        style = Theme.type.body.copy(color = Theme.colors.muted),
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable

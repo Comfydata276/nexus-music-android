@@ -295,8 +295,8 @@ class StatsPageTest {
         assertNull(uniqueMatch(listOf("dup", "dup")) { it == "dup" })
         assertNull(uniqueMatch(listOf("other")) { it == "missing" })
 
-        val albumWithArtist = ListeningOverview.Rank("", "Harbour Lights", "Lantern Crew", "", "7 starts")
-        val albumNoArtist = ListeningOverview.Rank("", "Harbour Lights", "", "", "7 starts")
+        val albumWithArtist = StatsView.Rank(key = "", name = "Harbour Lights", detail = "Lantern Crew", starts = "7 starts")
+        val albumNoArtist = StatsView.Rank(key = "", name = "Harbour Lights", detail = "", starts = "7 starts")
         assertEquals("7 starts • Lantern Crew", statsAlbumSubtitle(albumWithArtist))
         assertEquals("7 starts", statsAlbumSubtitle(albumNoArtist))
 
@@ -305,10 +305,11 @@ class StatsPageTest {
         assertEquals(1_700_000_000_000L, statsFirstMs(pages, scope, StatsWords.all, overview = null, online = true, capable = true, held = false))
         assertNull(statsFirstMs(pages, scope, StatsWords.all, overview = null, online = false, capable = true, held = false))
 
-        assertEquals("Err", statsNotice("Err", sampleOverview()))
-        assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice(null, sampleOverview()))
-        assertEquals("Err", statsNotice("Err", ListeningOverview.empty))
-        assertEquals(StatsWords.empty(0), statsEmpty("Err", ListeningOverview.empty, 0))
+        val sampleView = StatsView.fromOverview(sampleOverview())
+        assertEquals("Err", statsNotice("Err", sampleView))
+        assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice(null, sampleView))
+        assertEquals("Err", statsNotice("Err", StatsView.empty))
+        assertEquals(StatsWords.empty(0), statsEmpty("Err", StatsView.empty, 0))
         assertEquals("Checking", statsEmpty("Checking", null, 0))
     }
 
