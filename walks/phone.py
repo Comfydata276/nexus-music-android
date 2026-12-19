@@ -394,8 +394,8 @@ class Phone:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             screen = self.labels()
-            if "OK" in screen and any("records" in line for line in screen):
-                self.tap("OK")
+            if "OK" in screen and any("records" in line for line in screen) and not self.recap_choice_up(screen):
+                self.tap("OK")   # the sign-in notice of what the server records (not A2's recap notice)
             elif self.recap_up(screen):
                 if not self.recap_answer(screen):
                     return   # signed in, the notice left up for the walk
