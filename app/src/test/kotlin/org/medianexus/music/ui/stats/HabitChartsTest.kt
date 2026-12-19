@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -228,7 +229,7 @@ class HabitChartsTest {
                 val miniPlayer = all.first { it.config.getOrNull(SemanticsProperties.TestTag) == "mini-player" }
                 assertTrue("viewport stays above mini player at ${fontScale}x", viewport.boundsInRoot.bottom <= miniPlayer.boundsInRoot.top)
 
-                val buttons = all.filter { it.config.getOrNull(SemanticsActions.OnClick) != null }
+                val buttons = all.filter { it.config.getOrNull(SemanticsActions.OnClick) != null && it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
                 assertEquals(2, buttons.size)
                 for (btn in buttons) {
                     assertTrue("width >= 48 at ${fontScale}x", btn.boundsInRoot.width >= 48f)
@@ -288,7 +289,7 @@ class HabitChartsTest {
                 val noPrev = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
                 val nextAlone = noPrev.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }.boundsInRoot
                 val plotNoPrev = noPrev.first { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }.boundsInRoot
-                assertEquals(1, noPrev.count { it.config.getOrNull(SemanticsActions.OnClick) != null })
+                assertEquals(1, noPrev.count { it.config.getOrNull(SemanticsActions.OnClick) != null && it.config.getOrNull(SemanticsProperties.Role) == Role.Button })
                 assertTrue("absent Previous must not leak into semantics", noPrev.none { textOf(it) == "Previous month" })
                 assertEquals("Next top unchanged at ${widthDp}dp", nextBoth.top, nextAlone.top, 1f)
                 assertEquals("Next left unchanged at ${widthDp}dp", nextBoth.left, nextAlone.left, 1f)
@@ -304,7 +305,7 @@ class HabitChartsTest {
                 val noNext = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
                 val prevAlone = noNext.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Previous month" }.boundsInRoot
                 val plotNoNext = noNext.first { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }.boundsInRoot
-                assertEquals(1, noNext.count { it.config.getOrNull(SemanticsActions.OnClick) != null })
+                assertEquals(1, noNext.count { it.config.getOrNull(SemanticsActions.OnClick) != null && it.config.getOrNull(SemanticsProperties.Role) == Role.Button })
                 assertTrue("absent Next must not leak into semantics", noNext.none { textOf(it) == "Next month" })
                 assertEquals("Previous top unchanged at ${widthDp}dp", prevBoth.top, prevAlone.top, 1f)
                 assertEquals("Previous left unchanged at ${widthDp}dp", prevBoth.left, prevAlone.left, 1f)
