@@ -197,6 +197,10 @@ class DecemberBridgeTest {
         } ?: throw AssertionError("timed out waiting for $what; asked=${standIn.asked.toList()}")
     }
 
+    private fun lookbackSummary(): String = lookbackBodies.joinToString(prefix = "[", postfix = "]") {
+        "${it["rule"]?.jsonPrimitive?.content}:${it["from_date"]?.jsonPrimitive?.content}..${it["through_date"]?.jsonPrimitive?.content}@${it["fallback_offset_min"]?.jsonPrimitive?.content}"
+    }
+
     private fun signedInDecember(
         clock: AtomicReference<Instant> = AtomicReference(NOON_BRISBANE),
         zone: AtomicReference<ZoneId> = AtomicReference(BRISBANE),
@@ -211,6 +215,12 @@ class DecemberBridgeTest {
         waitFor("verified lookback session", seconds = 10) { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
         waitFor("journal scope", seconds = 10) { graph.recording.scope() }
         waitFor("recap choice on", seconds = 10) { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        // Sign-in on a resumed graph launches Today prefetch (Graph.kt:469 -> all_starts lookback).
+        // Wait for it to finish and drain HTTP/worker threads before clearing recorded bodies.
+        waitFor("sign-in prefetch lookback", seconds = 10) {
+            lookbackBodies.firstOrNull { it["rule"]?.jsonPrimitive?.content == "all_starts" }
+        }
+        settleWorker(nexus)
         val listening = nexus.listening
         listening.clockNowForTests = { clock.get() }
         listening.zoneNowForTests = { zone.get() }
@@ -235,10 +245,10 @@ class DecemberBridgeTest {
         assertEquals("ready", view["status"]?.jsonPrimitive?.content)
         assertNotNull(view["about"] as? JsonObject)
         assertTrue("blocks non-empty", (view["blocks"] as? JsonArray).orEmpty().isNotEmpty())
-        assertEquals("no overview fallback", 0, overviewCount.get())
-        assertTrue("lookback posted", lookbackBodies.isNotEmpty())
-        assertTrue("only heard_30s lookback", lookbackBodies.all { it["rule"]?.jsonPrimitive?.content == "heard_30s" })
-        assertTrue("fixed Dec dates", lookbackBodies.all {
+        assertEquals("no overview fallback; bodies=${lookbackSummary()}", 0, overviewCount.get())
+        assertTrue("lookback posted; bodies=${lookbackSummary()}", lookbackBodies.isNotEmpty())
+        assertTrue("only heard_30s lookback; bodies=${lookbackSummary()}", lookbackBodies.all { it["rule"]?.jsonPrimitive?.content == "heard_30s" })
+        assertTrue("fixed Dec dates; bodies=${lookbackSummary()}", lookbackBodies.all {
             it["from_date"]?.jsonPrimitive?.content == "2026-12-01" &&
                 it["through_date"]?.jsonPrimitive?.content == "2026-12-31"
         })
@@ -354,12 +364,14 @@ class DecemberBridgeTest {
         waitFor("switched off") { nexus.recapChoice.value?.takeIf { it.switchOn == false && !it.working } }
         nexus.recapChoose(jScope, RecapPress.SWITCH_ON)
         waitFor("switched back on") { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        settleWorker(nexus)
         val postsBeforeRestore = lookbackBodies.size
         listening.restoreDecember()
+        settleWorker(nexus)
         assertEquals("cleared", listening.decemberState.value.status)
         assertNull(listening.decemberState.value.viewJson)
         assertTrue("Off->On while hidden must withdraw on restore", listening.decemberState.value.withdrawn)
-        assertEquals("no lookback sent for dead visit", postsBeforeRestore, lookbackBodies.size)
+        assertEquals("no lookback sent for dead visit; bodies=${lookbackSummary()}", postsBeforeRestore, lookbackBodies.size)
     }
 
     @Test
