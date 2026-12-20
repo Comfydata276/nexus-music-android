@@ -1,9 +1,7 @@
 package org.medianexus.music.ui.stats
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -58,6 +55,9 @@ import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.Refreshable
 import org.medianexus.music.ui.parts.TitleBar
+import org.medianexus.music.ui.parts.TrackRow
+import org.medianexus.music.ui.parts.TrackRowData
+import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.Route
 import org.medianexus.music.ui.stats.DecemberView.Block
 import org.medianexus.music.ui.stats.DecemberView.Section
@@ -115,12 +115,14 @@ internal fun decemberTargets(
         val now = library()
         when (target.kind) {
             TargetKind.SONG -> now.songs[target.id]?.let { song ->
-                DecemberRowAction(song.coverArt, menu = { library().songs[target.id]?.let(menu) }) {
-                    val list = songLists.firstOrNull { block -> block.rows.any { it.target == target } } ?: return@DecemberRowAction
-                    val current = library()
-                    val songs = list.rows.mapNotNull { row -> row.target?.takeIf { it.kind == TargetKind.SONG }?.let { current.songs[it.id] } }
-                    val start = songs.indexOfFirst { it.id == target.id }
-                    if (start >= 0) play(songs, start, list.heading)
+                val list = songLists.firstOrNull { block -> block.rows.any { it.target == target } }
+                fun placed(library: DecemberLibrary): Pair<List<Song>, Int> {
+                    val songs = list?.rows.orEmpty().mapNotNull { row -> row.target?.takeIf { it.kind == TargetKind.SONG }?.let { library.songs[it.id] } }
+                    return songs to songs.indexOfFirst { it.id == target.id }
+                }
+                DecemberRowAction(song.coverArt, menu = { library().songs[target.id]?.let(menu) }, song = song, state = songState(song, placed(now).second)) {
+                    val (songs, start) = placed(library())
+                    if (list != null && start >= 0) play(songs, start, list.heading)
                 }
             }
             TargetKind.ARTIST -> now.artists[target.id]?.let { artist ->
@@ -300,19 +302,37 @@ private fun Figure(figure: DecemberView.Figure, modifier: Modifier) {
     }
 }
 
-/** A row of Blocks B–D. In the library: a song is heard and chosen as a song row on Your stats
- *  ("Play", its menu on a long press; TrackRow.kt:130-134), another row is a button opening its
- *  page. Not in the library: plain text, no keyboard stop. A cover slot on all but Genres. */
-@OptIn(ExperimentalFoundationApi::class)
+/** A row of Blocks B–D. A song in the library is the shared TrackRow fed as Your stats feeds it
+ *  (StatsPage.kt:524): it plays, dims offline when not on the phone, has its menu and Add to
+ *  queue, and is heard as TrackRow is. Another row in the library is a button opening its page.
+ *  Not in the library: core's words as plain text, no keyboard stop. A cover slot but on Genres. */
 @Composable
 private fun RankedRow(section: Section, row: DecemberView.Row, targets: DecemberTargets, large: Boolean) {
     val action = row.target?.let(targets::resolve)
     val chosen = { row.target?.let(targets::resolve)?.run?.invoke(); Unit }
-    val press = when {
-        action == null -> Modifier
-        section == Section.SONGS -> Modifier.combinedClickable(onClickLabel = stringResource(R.string.play), onLongClick = action.menu, onClick = chosen)
-        else -> Modifier.clickable(role = Role.Button, onClick = chosen)
+    val song = action?.song
+    if (section == Section.SONGS && song != null) {
+        val state = action!!.state
+        TrackRow(
+            TrackRowData(
+                id = song.id, title = row.name, artist = row.detail, cover = song.coverArt,
+                duration = song.duration.takeIf { it > 0 }?.let(::clock).orEmpty(),
+                liked = state.liked, current = state.current, paused = state.current && state.paused,
+            ),
+            onClick = chosen,
+            onMore = action.menu,
+            showCover = true,
+            showNumber = false,
+            showDuration = song.duration > 0,
+            mark = state.mark,
+            note = row.count,
+            titleLines = if (LocalDensity.current.fontScale >= LARGE_TYPE) 2 else 1,
+            queueSong = song,
+            canQueue = state.canQueue,
+        )
+        return
     }
+    val press = if (action == null) Modifier else Modifier.clickable(role = Role.Button, onClick = chosen)
     Row(
         Modifier
             .fillMaxWidth()
