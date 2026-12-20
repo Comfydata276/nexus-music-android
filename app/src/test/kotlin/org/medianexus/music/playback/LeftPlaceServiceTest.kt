@@ -561,6 +561,103 @@ class LeftPlaceServiceTest {
     }
 
     @Test
+    fun error_skip_passTo_marks_song_moved_on_and_saves_new_song_on_paused_swipe() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val sharingQueue = checkNotNull(app.graph.accounts.state.value?.sharingQueue)
+
+        // Do not hold the stream: let BackendStandIn serve audio normally and wait for songA's initial save.
+        startLocalPlayback(svc)
+        val initialSave = awaitWhileSyncingMain(saves, 7_000)
+        assertNotNull("initial save for songA must arrive and settle", initialSave)
+        assertEquals("initial save must be songA", "svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < ackUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        assertEquals("cursor must still be on songA before passTo(1)", 0, player.queue.cursor)
+        assertTrue("player must still intend to play before passTo(1)", exo.playWhenReady)
+        assertNull("movedAt must be clear before passTo(1)", ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"))
+
+        // Error-skip via PlaybackService.passTo(1): advances cursor from songA (0) to songB (1)
+        // without a user press and without Media3 AUTO transition.
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "passTo",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
+        )
+        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
+        val movedAt = ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt")
+        val leaving = ReflectionHelpers.getField<Boolean>(sharingQueue, "leaving")
+        val localChoice = ReflectionHelpers.getField<Any>(sharingQueue, "localChoice")
+        val hasPress = ReflectionHelpers.getField<Any?>(localChoice, "press") != null
+        val fence = ReflectionHelpers.getField<Long>(localChoice, "fence")
+        assertNotNull(
+            "passTo(1) must call songMovedOn() and record movedAt " +
+                "(playWhenReady=${exo.playWhenReady} state=${exo.playbackState} playing=${exo.isPlaying} " +
+                "steering=${svc.linkRouting?.steering} leaving=$leaving hasPress=$hasPress fenceAllows=${HostFence.allows(fence)})",
+            movedAt,
+        )
+
+        // Non-press pause (as from sleep timer or audio focus loss) + swipe away:
+        // a leaving save is owed only because passTo marked songMovedOn().
+        exo.playWhenReady = false
+        val settleExoUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (System.nanoTime() < settleExoUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        svc.onTaskRemoved(null)
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        assertNotNull("paused swipe after error-skip passTo must save the skipped-to song", save)
+        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+    }
+
+    @Test
+    fun pause_during_swipe_wait_does_not_cancel_pending_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+        assertFalse("onTaskRemoved must pause playback immediately", exo.playWhenReady)
+
+        // A Pause command arrives during the 2,500 ms wait (as in Walk 2b-3 with KEYCODE_MEDIA_PAUSE).
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "claimQueue",
+            ReflectionHelpers.ClassParameter.from(
+                PlaybackPress::class.java,
+                PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), PlaybackPress.Origin.MEDIA_KEY),
+            ),
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("player must remain paused", exo.playWhenReady)
+
+        // Cross the 2,500 ms bound and release the held reply: the paused service must still stop.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertTrue(
+            "a Pause arriving during the swipe wait must not cancel pending stopSelf and leave the paused notification pinned",
+            shadowOf(svc).isStoppedBySelf,
+        )
+    }
+
+    @Test
     fun delayed_autoplay_found_notifies_songMovedOn_when_resuming() {
         val source = File("src/main/kotlin/org/medianexus/music/playback/PlaybackService.kt").readText()
         val foundBlock = source.substringAfter("found = { seed, songs, resume ->").substringBefore("intent = { player.intent }")
