@@ -113,6 +113,15 @@ internal class StatsCalendar(
         put("span", span(period))
     }
 
+    /** Single clock-and-zone sample for the December 2026 child route. */
+    fun liveDecember(openingVisit: Boolean = false): JsonObject = buildJsonObject {
+        val zoned = now.atZone(zone)
+        put("page", "december")
+        put("utc_ms", now.toEpochMilli())
+        put("offset_min", zoned.offset.totalSeconds / 60)
+        if (openingVisit) put("opening_visit", true)
+    }
+
     /** Milliseconds until the next real local midnight in [zone]. */
     fun nextMidnightDelayMs(): Long {
         val tomorrow = now.atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant()
@@ -149,6 +158,16 @@ internal data class StatsScreenState(
     val filters: List<Pair<String, Int>> = emptyList(),
     val firstMs: Long? = null,
     val range: JsonObject? = null,
+)
+
+internal data class DecemberEntryState(
+    val shown: Boolean = false, val label: String? = null, val note: String? = null, val nextBoundaryMs: Long? = null,
+)
+
+internal data class DecemberScreenState(
+    val owner: Long = 0L, val source: Long = 0L, val generation: Long = 0L, val sequence: Long = 0L,
+    val revision: Long = 0L, val scope: AppScope? = null, val status: String = "cleared",
+    val viewJson: JsonObject? = null, val withdrawn: Boolean = false,
 )
 
 internal sealed interface ListeningResult<out T> {
@@ -209,6 +228,18 @@ internal class AccountListening(
     private val screenState = MutableStateFlow(StatsScreenState())
     val state: StateFlow<StatsScreenState> = screenState.asStateFlow()
 
+    private val decemberEntryFlow = MutableStateFlow(DecemberEntryState())
+    val decemberEntry: StateFlow<DecemberEntryState> = decemberEntryFlow.asStateFlow()
+
+    private val decemberScreen = MutableStateFlow(DecemberScreenState())
+    val decemberState: StateFlow<DecemberScreenState> = decemberScreen.asStateFlow()
+
+    private val decemberRevocations = MutableStateFlow(0L)
+    val decemberInvalidated: StateFlow<Long> = decemberRevocations.asStateFlow()
+    private val nextVisitId = java.util.concurrent.atomic.AtomicLong(1L)
+    fun newVisit(): Long = nextVisitId.getAndIncrement()
+    private fun invalidateDecemberRoute() { decemberRevocations.update { it + 1L } }
+
     private val sent = MutableStateFlow(0L)
     val uploads = sent.asStateFlow()
 
@@ -223,14 +254,19 @@ internal class AccountListening(
     private var activeSource: Long = 0L
     private var activeGeneration: Long = 0L
     private var activeSequence: Long = 0L
+    private var activePage: String? = null
     private var activePeriod: Int? = null
     private var activeVisible: Boolean = false
     private var activeScope: AppScope? = null
+    private var activeVisit: Long = 0L
+    private var lastEligibleScope: AppScope? = null
     private var activeOwnerPerson: String? = null
     private var prefetchOwner: Long = 0L
     private var prefetchSource: Long = 0L
     private var prefetchScope: AppScope? = null
     private var rememberedFirstMs: Pair<AppScope, Long>? = null
+    private var decemberEntryToken: Long = 0L
+    private var decemberEntryScope: AppScope? = null
     @Volatile private var latestCandidates: StatsCandidates = StatsCandidates()
     private var activeCandidatesRev: Long = 0L
 
@@ -252,17 +288,30 @@ internal class AccountListening(
         publish: () -> Unit,
     ) -> Unit)? = null
 
-    private fun calendar(): StatsCalendar = StatsCalendar(clockNow(), zoneNow())
+    @Volatile internal var clockNowForTests: (() -> Instant)? = null
+    @Volatile internal var zoneNowForTests: (() -> ZoneId)? = null
+    @Volatile internal var aroundEntryPublishForTests: ((DecemberEntryState, () -> Unit) -> Unit)? = null
+    @Volatile internal var beforeProjectForTests: ((page: String, generation: Long, proceed: () -> Unit) -> Unit)? = null
+    @Volatile internal var aroundDispatchForTests: ((JsonObject, () -> Unit) -> Unit)? = null
+
+    private fun calendar(): StatsCalendar = StatsCalendar(
+        clockNowForTests?.invoke() ?: clockNow(),
+        zoneNowForTests?.invoke() ?: zoneNow(),
+    )
 
     private fun liveFor(owner: Long, source: Long): JsonObject? {
-        val period = synchronized(routeLock) {
+        val (page, period) = synchronized(routeLock) {
             when {
-                activeOwner == owner -> if (activeVisible) activePeriod else null
-                prefetchOwner == owner && prefetchSource == source -> 0
-                else -> null
+                activeOwner == owner -> if (activeVisible) (activePage to activePeriod) else (null to null)
+                prefetchOwner == owner && prefetchSource == source -> "stats" to 0
+                else -> null to null
             }
-        } ?: return null
-        return calendar().live(period)
+        }
+        return when (page) {
+            "december" -> calendar().liveDecember(openingVisit = false)
+            "stats" -> period?.let { calendar().live(it) }
+            else -> null
+        }
     }
 
     private fun isVisibleRoute(owner: Long, source: Long): Boolean = synchronized(routeLock) {
@@ -296,18 +345,88 @@ internal class AccountListening(
         )
     }
 
+    private fun resetDecemberLocked(withdrawn: Boolean, sendReset: Boolean = false, keepScope: AppScope? = null): JsonObject? {
+        val owner = activeOwner
+        val source = activeSource
+        if (withdrawn) { activePage = null; activeScope = null; activeVisible = false; activeVisit = 0L; invalidateDecemberRoute() }
+        activeSequence = 0L
+        decemberScreen.value = DecemberScreenState(
+            owner = owner, source = source, generation = activeGeneration,
+            scope = keepScope, status = "cleared", viewJson = null, withdrawn = withdrawn,
+        )
+        if (!sendReset || owner == 0L || source == 0L) return null
+        return safe { nativeStats("reset") { put("owner", owner); put("source", source) } }
+            ?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
+    }
+
+    private fun clearDecemberEntryLocked() {
+        decemberEntryToken += 1L
+        decemberEntryScope = null
+        decemberEntryFlow.value = DecemberEntryState()
+    }
+
+    private fun evaluateDecemberEntry(): DecemberEntryState {
+        val (token, expectedScope, eligible) = synchronized(routeLock) {
+            val tok = ++decemberEntryToken
+            val scope = currentScope()
+            Triple(tok, scope, !stopped && machineId() != 0L && scope != null)
+        }
+        val now = clockNowForTests?.invoke() ?: clockNow()
+        val zone = zoneNowForTests?.invoke() ?: zoneNow()
+        val res = if (!eligible) null else safe {
+            nativeStats("december_entry") {
+                attachFields(this); put("utc_ms", now.toEpochMilli())
+                put("offset_min", now.atZone(zone).offset.totalSeconds / 60)
+            }
+        }
+        val next = if (res == null) DecemberEntryState() else DecemberEntryState(
+            shown = res["kind"]?.jsonPrimitive?.contentOrNull == "shown",
+            label = res["label"]?.jsonPrimitive?.contentOrNull,
+            note = res["note"]?.jsonPrimitive?.contentOrNull,
+            nextBoundaryMs = res["next_boundary_ms"]?.jsonPrimitive?.longOrNull,
+        )
+        val publish = {
+            synchronized(routeLock) {
+                if (!stopped && decemberEntryToken == token && currentScope() == expectedScope) {
+                    decemberEntryScope = if (next.shown) expectedScope else null
+                    decemberEntryFlow.value = next
+                    if (!next.shown) invalidateDecemberRoute()
+                }
+            }
+        }
+        val hook = aroundEntryPublishForTests
+        if (hook != null) hook(next, publish) else publish()
+        return decemberEntryFlow.value
+    }
+
+    private fun attachOwnerLocked(scope: AppScope, extraEffects: MutableList<JsonObject>): Boolean {
+        if (activeOwner != 0L && activeSource != 0L) {
+            val oldOwner = activeOwner; val oldSource = activeSource
+            safe { extraEffects += nativeStats("close") { put("owner", oldOwner); put("source", oldSource) }.effectsArray() }
+        }
+        val attached = safe { nativeStats("attach") { attachFields(this) } } ?: return false
+        val owner = attached["owner"]?.jsonPrimitive?.longOrNull ?: 0L
+        val source = attached["source"]?.jsonPrimitive?.longOrNull ?: 0L
+        if (owner == 0L || source == 0L) {
+            activeOwner = 0L; activeSource = 0L; activeGeneration = 0L; activeOwnerPerson = null
+            return false
+        }
+        activeOwner = owner; activeSource = source; activeOwnerPerson = scope.person
+        activeGeneration = attached["generation"]?.jsonPrimitive?.longOrNull ?: 0L
+        activeCandidatesRev = attached["candidates_rev"]?.jsonPrimitive?.longOrNull ?: 0L
+        extraEffects += attached.effectsArray()
+        return true
+    }
+
     private fun armMidnight() {
         midnightJob?.cancel()
         val visible = synchronized(routeLock) { activeVisible && activeOwner != 0L && activeSource != 0L }
-        if (!visible || stopped) {
-            midnightJob = null
-            return
-        }
-        val delayMs = calendar().nextMidnightDelayMs()
-        midnightJob = workers.launch {
-            delay(delayMs)
-            boundary()
-        }
+        if (!visible || stopped) { midnightJob = null; return }
+        val cal = calendar()
+        val nowMs = (clockNowForTests?.invoke() ?: clockNow()).toEpochMilli()
+        val boundaryDelay = decemberEntryFlow.value.nextBoundaryMs?.let { (it - nowMs).coerceAtLeast(1L) }
+        val delayMs = boundaryDelay?.let { minOf(cal.nextMidnightDelayMs(), it) } ?: cal.nextMidnightDelayMs()
+        midnightJob = workers.launch { delay(delayMs); boundary() }
     }
 
     private fun disarmMidnight() {
@@ -357,76 +476,62 @@ internal class AccountListening(
     }
 
     /** First visible open, resume, or period selection from `StatsPage`. Synchronous on caller. */
-    fun open(period: Int, candidates: StatsCandidates = latestCandidates) {
+    fun open(period: Int, candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("stats", period, false, candidates, visit)
+
+    /** Opens a fresh December 2026 visit on the shared `ReadQueue` (unreachable until unit 2). */
+    fun openDecember(candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("december", null, true, candidates, visit)
+
+    /** Restores an already-open December 2026 visit after `hide()` without reviving an invalidated visit. */
+    fun restoreDecember(candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("december", null, false, candidates, visit)
+
+    private fun selectVisibleRoute(page: String, period: Int?, openingVisit: Boolean, candidates: StatsCandidates, visit: Long = 0L) {
         if (stopped) return
         val machine = machineId()
         val scope = currentScope()
         val out: JsonObject? = synchronized(routeLock) {
             latestCandidates = candidates
             if (machine == 0L || scope == null) {
-                clearDisplayed()
-                return@synchronized null
+                return@synchronized if (page == "december") resetDecemberLocked(withdrawn = true, sendReset = true)
+                else { clearDisplayed(); null }
             }
             val needAttach = activeOwner == 0L || activeSource == 0L || activeOwnerPerson != scope.person
             val extraEffects = mutableListOf<JsonObject>()
-            if (needAttach) {
-                if (activeOwner != 0L && activeSource != 0L) {
-                    val oldOwner = activeOwner
-                    val oldSource = activeSource
-                    safe {
-                        val closed = nativeStats("close") {
-                            put("owner", oldOwner)
-                            put("source", oldSource)
-                        }
-                        extraEffects += closed.effectsArray()
-                    }
-                }
-                val attached = safe { nativeStats("attach") { attachFields(this) } } ?: return@synchronized null
-                val owner = attached["owner"]?.jsonPrimitive?.longOrNull ?: 0L
-                val source = attached["source"]?.jsonPrimitive?.longOrNull ?: 0L
-                if (owner == 0L || source == 0L) {
-                    activeOwner = 0L
-                    activeSource = 0L
-                    activeGeneration = 0L
-                    activeOwnerPerson = null
-                    clearDisplayed()
-                    return@synchronized null
-                }
-                activeOwner = owner
-                activeSource = source
-                activeOwnerPerson = scope.person
-                activeGeneration = attached["generation"]?.jsonPrimitive?.longOrNull ?: 0L
-                activeCandidatesRev = attached["candidates_rev"]?.jsonPrimitive?.longOrNull ?: 0L
-                extraEffects += attached.effectsArray()
+            if (needAttach && !attachOwnerLocked(scope, extraEffects)) {
+                return@synchronized if (page == "december") resetDecemberLocked(withdrawn = true)
+                else { clearDisplayed(); null }
             }
-            val alreadySelected = !needAttach && activeVisible && activeScope == scope && activePeriod == period && activeGeneration > 0L
-            if (alreadySelected) {
+            if (page == "stats" && !needAttach && activeVisible && activePage == "stats" &&
+                activeScope == scope && activePeriod == period && activeGeneration > 0L
+            ) {
+                if (visit != 0L) activeVisit = visit
                 return@synchronized null
             }
-            val shouldRestore = needAttach || !activeVisible || activeScope != scope
-            activeVisible = true
-            activePeriod = period
-            activeScope = scope
-            prefetchOwner = 0L
-            prefetchSource = 0L
-            prefetchScope = null
-            if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
-            val live = calendar().live(period)
-            val stepName = if (shouldRestore) "restore" else "want"
+            val shouldRestore = needAttach || !activeVisible || activeScope != scope || activePage != page
+            activeVisible = true; activePage = page; activePeriod = period; activeScope = scope; activeVisit = visit
+            prefetchOwner = 0L; prefetchSource = 0L; prefetchScope = null
+            if (page == "stats") {
+                decemberScreen.value = DecemberScreenState()
+                if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
+            }
+            val live = if (page == "december") calendar().liveDecember(openingVisit) else calendar().live(period!!)
             val result = safe {
-                nativeStats(stepName) {
-                    attachFields(this)
-                    put("owner", activeOwner)
-                    put("source", activeSource)
-                    put("live", live)
+                nativeStats(if (shouldRestore) "restore" else "want") {
+                    attachFields(this); put("owner", activeOwner); put("source", activeSource); put("live", live)
                 }
-            } ?: return@synchronized null
+            } ?: return@synchronized if (page == "december") resetDecemberLocked(withdrawn = true) else null
             activeGeneration = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
-            clearDisplayed(keepFirstForScope = scope)
-            if (extraEffects.isEmpty()) result else JsonObject(
-                result + ("effects" to JsonArray(extraEffects + result.effectsArray())),
-            )
+            if (page == "december") {
+                if (result["selected"]?.jsonPrimitive?.booleanOrNull != true) resetDecemberLocked(withdrawn = true)
+                else resetDecemberLocked(withdrawn = false, keepScope = scope)
+            } else {
+                clearDisplayed(keepFirstForScope = scope)
+            }
+            if (extraEffects.isEmpty()) result else JsonObject(result + ("effects" to JsonArray(extraEffects + result.effectsArray())))
         }
+        if (page == "december") evaluateDecemberEntry()
         armMidnight()
         out?.let { dispatchEffects(it) }
     }
@@ -436,7 +541,7 @@ internal class AccountListening(
     fun selectPeriod(period: Int) {
         if (stopped) return
         val out = synchronized(routeLock) {
-            if (!activeVisible || activeOwner == 0L || activeSource == 0L) {
+            if (!activeVisible || activePage != "stats" || activeOwner == 0L || activeSource == 0L) {
                 activePeriod = period
                 return@synchronized null
             }
@@ -463,17 +568,19 @@ internal class AccountListening(
 
     /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
      *  any outstanding drivers for terminal completion. Also retires a prefetch-only owner. */
-    fun hide() {
-        disarmMidnight()
+    fun hide(visit: Long = 0L) {
+        var hid = false
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
+            hid = true
             if (activeOwner == 0L && prefetchOwner != 0L && prefetchSource != 0L) {
                 return@synchronized retirePrefetchLocked()
             }
-            if (!activeVisible && screenState.value.status == "cleared") return@synchronized null
+            if (!activeVisible && screenState.value.status == "cleared" && decemberScreen.value.status == "cleared") return@synchronized null
             activeVisible = false
             val owner = activeOwner
             val source = activeSource
-            clearDisplayed()
+            if (activePage == "december") resetDecemberLocked(withdrawn = false, keepScope = activeScope) else clearDisplayed()
             if (owner == 0L || source == 0L) return@synchronized null
             safe {
                 nativeStats("hide") {
@@ -482,6 +589,7 @@ internal class AccountListening(
                 }
             }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
         }
+        if (hid) disarmMidnight()
         out?.let { dispatchEffects(it) }
     }
 
@@ -489,21 +597,37 @@ internal class AccountListening(
         open(period, candidates)
     }
 
-    /** Route disposed: detaches the subscriber synchronously while retaining driver terminals. */
-    fun leave() {
-        disarmMidnight()
+    /** Re-evaluates December entry eligibility (`december_entry`) and updates [decemberEntry]. */
+    fun refreshDecemberEntry() {
+        evaluateDecemberEntry()
+        armMidnight()
+    }
+
+    /** Route disposed: detaches the subscriber synchronously while retaining driver terminals.
+     *  When [visit] or [expectedPage] is set, ignores disposal of an outgoing route that no
+     *  longer owns the shared slot (e.g. predictive Back cancel or rapid Back/reopen). */
+    fun leave(expectedPage: String? = null, visit: Long = 0L) {
+        var detached = false
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
+            if (expectedPage != null && activePage != null && activePage != expectedPage) {
+                return@synchronized null
+            }
+            detached = true
             val owner = activeOwner
             val source = activeSource
             activeOwner = 0L
             activeSource = 0L
             activeGeneration = 0L
+            activePage = null
             activePeriod = null
             activeVisible = false
             activeScope = null
+            activeVisit = 0L
             activeOwnerPerson = null
             rememberedFirstMs = null
             clearDisplayed()
+            decemberScreen.value = DecemberScreenState()
             if (owner == 0L || source == 0L) {
                 return@synchronized retirePrefetchLocked()
             }
@@ -517,34 +641,39 @@ internal class AccountListening(
                 }
             }
         }
+        if (detached) disarmMidnight()
         out?.let { dispatchEffects(it) }
+    }
+
+    private fun stepActiveLocked(step: String, force: Boolean? = null): JsonObject? {
+        if (!activeVisible || activeOwner == 0L || activeSource == 0L) return null
+        val page = activePage
+        val live = (if (page == "december") calendar().liveDecember(false) else activePeriod?.let { calendar().live(it) }) ?: return null
+        val prevGen = activeGeneration
+        val result = safe {
+            nativeStats(step) {
+                attachFields(this); put("owner", activeOwner); put("source", activeSource); put("generation", activeGeneration)
+                if (force != null) put("force", force)
+                put("live", live)
+            }
+        } ?: return null
+        val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
+        activeGeneration = nextGen
+        if (page == "december" && result["selected"]?.jsonPrimitive?.booleanOrNull == false) {
+            resetDecemberLocked(withdrawn = true)
+        } else if (nextGen != prevGen) {
+            if (page == "december") resetDecemberLocked(withdrawn = false, keepScope = currentScope())
+            else clearDisplayed(keepFirstForScope = currentScope())
+        }
+        return result
     }
 
     /** Re-evaluates the full live key (date, offset, span, session, hold, capabilities) and
      *  reschedules midnight. Safe to call even while idle. */
     fun boundary() {
         if (stopped) return
-        val out = synchronized(routeLock) {
-            if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
-            val period = activePeriod ?: return@synchronized null
-            val live = calendar().live(period)
-            val prevGen = activeGeneration
-            val result = safe {
-                nativeStats("boundary") {
-                    attachFields(this)
-                    put("owner", activeOwner)
-                    put("source", activeSource)
-                    put("generation", activeGeneration)
-                    put("live", live)
-                }
-            } ?: return@synchronized null
-            val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
-            activeGeneration = nextGen
-            if (nextGen != prevGen) {
-                clearDisplayed(keepFirstForScope = currentScope())
-            }
-            result
-        }
+        val out = synchronized(routeLock) { stepActiveLocked("boundary") }
+        evaluateDecemberEntry()
         armMidnight()
         out?.let { dispatchEffects(it) }
     }
@@ -552,37 +681,17 @@ internal class AccountListening(
     /** Visible 20-second tick or upload (`force = false`) or pull-to-refresh (`force = true`). */
     fun refresh(force: Boolean) {
         if (stopped) return
-        val out = synchronized(routeLock) {
-            if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
-            val period = activePeriod ?: return@synchronized null
-            val live = calendar().live(period)
-            val prevGen = activeGeneration
-            val result = safe {
-                nativeStats("refresh") {
-                    attachFields(this)
-                    put("owner", activeOwner)
-                    put("source", activeSource)
-                    put("generation", activeGeneration)
-                    put("force", force)
-                    put("live", live)
-                }
-            } ?: return@synchronized null
-            val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
-            activeGeneration = nextGen
-            if (nextGen != prevGen) {
-                clearDisplayed(keepFirstForScope = currentScope())
-            }
-            result
-        }
+        val out = synchronized(routeLock) { stepActiveLocked("refresh", force) }
         armMidnight()
         out?.let { dispatchEffects(it) }
     }
 
     /** Library or playlist candidates changed: bumps monotonic revision synchronously and
      *  triggers off-thread reprojection without making any network call. */
-    fun updateCandidates(candidates: StatsCandidates) {
+    fun updateCandidates(candidates: StatsCandidates, visit: Long = 0L) {
         if (stopped) return
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
             if (candidates == latestCandidates) return@synchronized null
             latestCandidates = candidates
             if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
@@ -636,7 +745,12 @@ internal class AccountListening(
     fun sessionChanged(session: AppSession?) {
         if (stopped) return
         val scope = session?.scope
+        val ineligibleEntry = session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback
         val out = synchronized(routeLock) {
+            val scopeChanged = lastEligibleScope != null && lastEligibleScope != scope
+            if (ineligibleEntry || scopeChanged) invalidateDecemberRoute()
+            lastEligibleScope = if (ineligibleEntry) null else scope
+            if (ineligibleEntry || decemberEntryScope != scope) clearDecemberEntryLocked()
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             if (activeOwner == 0L || activeSource == 0L) {
                 if (prefetchOwner != 0L && prefetchSource != 0L &&
@@ -645,6 +759,9 @@ internal class AccountListening(
                     return@synchronized retirePrefetchLocked()
                 }
                 return@synchronized null
+            }
+            if (activePage == "december" && (scope == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback || activeScope != scope)) {
+                return@synchronized resetDecemberLocked(withdrawn = true, sendReset = true)
             }
             if (scope == null || session.offline || !session.verified || !session.statsOverview || activeScope != scope) {
                 val owner = activeOwner
@@ -660,11 +777,13 @@ internal class AccountListening(
             }
             null
         }
+        if (!ineligibleEntry) evaluateDecemberEntry()
         out?.let { dispatchEffects(it) }
     }
 
     fun shutdown() {
         stopped = true
+        synchronized(routeLock) { clearDecemberEntryLocked() }
         disarmMidnight()
         timers.values.forEach(Job::cancel)
         timers.clear()
@@ -687,16 +806,24 @@ internal class AccountListening(
         val owner = response["owner"]?.jsonPrimitive?.longOrNull ?: return
         val source = response["source"]?.jsonPrimitive?.longOrNull ?: 0L
         val respGen = response["generation"]?.jsonPrimitive?.longOrNull
+        val respSelected = response["selected"]?.jsonPrimitive?.booleanOrNull
         var genAdvanced = false
-        if (respGen != null) {
-            synchronized(routeLock) {
-                if (activeVisible && activeOwner == owner && activeSource == source && respGen > activeGeneration) {
-                    activeGeneration = respGen
-                    clearDisplayed(keepFirstForScope = currentScope())
-                    genAdvanced = true
-                }
+        var withdrew = false
+        synchronized(routeLock) {
+            if (respSelected == false && respGen != null && respGen >= activeGeneration &&
+                activeVisible && activeOwner == owner && activeSource == source && activePage == "december"
+            ) {
+                if (respGen > activeGeneration) activeGeneration = respGen
+                resetDecemberLocked(withdrawn = true)
+                withdrew = true
+            } else if (respGen != null && activeVisible && activeOwner == owner && activeSource == source && respGen > activeGeneration) {
+                activeGeneration = respGen
+                if (activePage == "december") resetDecemberLocked(withdrawn = false, keepScope = currentScope())
+                else clearDisplayed(keepFirstForScope = currentScope())
+                genAdvanced = true
             }
         }
+        if (withdrew) evaluateDecemberEntry()
         if (genAdvanced) armMidnight()
 
         val effects = response.effectsArray()
@@ -937,12 +1064,16 @@ internal class AccountListening(
                 put("live", live ?: JsonNull)
             }
         }
-        if (out != null) dispatchEffects(out)
+        if (out != null) {
+            val hook = aroundDispatchForTests
+            if (hook != null) hook(out) { dispatchEffects(out) } else dispatchEffects(out)
+        }
     }
 
     private data class ShowSnapshot(
+        val page: String,
         val scope: AppScope?,
-        val period: Int,
+        val period: Int?,
         val rev: Long,
         val cands: StatsCandidates,
     )
@@ -952,19 +1083,23 @@ internal class AccountListening(
             if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation || sequence < activeSequence) {
                 return@synchronized null
             }
+            val page = activePage ?: "stats"
             if (status == "cleared") {
-                clearDisplayed(keepFirstForScope = currentScope())
+                if (page == "december") resetDecemberLocked(withdrawn = decemberScreen.value.withdrawn, keepScope = currentScope())
+                else clearDisplayed(keepFirstForScope = currentScope())
                 activeSequence = sequence
                 return@synchronized null
             }
-            val period = activePeriod ?: return@synchronized null
+            val period = if (page == "december") null else activePeriod ?: return@synchronized null
             ShowSnapshot(
+                page = page,
                 scope = activeScope ?: currentScope(),
                 period = period,
                 rev = activeCandidatesRev,
                 cands = latestCandidates,
             )
         } ?: return
+        val page = snap.page
         val scope = snap.scope
         val period = snap.period
         val rev = snap.rev
@@ -972,38 +1107,45 @@ internal class AccountListening(
 
         workers.launch(Dispatchers.Default) {
             val cal = calendar()
-            val live = cal.live(period)
-            val projected = safe {
-                nativeStats("project") {
-                    attachFields(this)
-                    put("owner", owner)
-                    put("source", source)
-                    put("generation", generation)
-                    put("sequence", sequence)
-                    put("revision", rev)
-                    put("browse", browse)
-                    put("artists", buildJsonArray {
-                        for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("albums", buildJsonArray {
-                        for ((id, title, artist) in cands.albums) add(buildJsonObject {
-                            put("id", id); put("title", title); put("artist", artist)
+            val live = if (page == "december") cal.liveDecember(false) else cal.live(period!!)
+            var projected: JsonObject? = null
+            val callProject = {
+                projected = safe {
+                    nativeStats("project") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("sequence", sequence)
+                        put("revision", rev)
+                        put("browse", browse)
+                        put("artists", buildJsonArray {
+                            for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
                         })
-                    })
-                    put("playlists", buildJsonArray {
-                        for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("live", live)
+                        put("albums", buildJsonArray {
+                            for ((id, title, artist) in cands.albums) add(buildJsonObject {
+                                put("id", id); put("title", title); put("artist", artist)
+                            })
+                        })
+                        put("playlists", buildJsonArray {
+                            for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
+                        })
+                        put("live", live)
+                    }
                 }
-            } ?: return@launch
-            dispatchEffects(projected)
-            val proj = projected["projection"] as? JsonObject ?: return@launch
+            }
+            val projectHook = beforeProjectForTests
+            if (projectHook != null) projectHook(page, generation, callProject) else callProject()
+            val projectedOut = projected ?: return@launch
+            dispatchEffects(projectedOut)
+            val proj = projectedOut["projection"] as? JsonObject ?: return@launch
             if (proj["browse"]?.jsonPrimitive?.longOrNull != browse) return@launch
             var projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
             var projWords = proj["words"]?.jsonPrimitive?.contentOrNull
-            val projPeriod = proj["period"]?.jsonPrimitive?.intOrNull ?: period
+            val projPeriod = if (page == "december") null else (proj["period"]?.jsonPrimitive?.intOrNull ?: period!!)
             val legacyOverview = proj["legacy_overview"]?.jsonPrimitive?.booleanOrNull == true
-            val view = try {
+            val decemberViewJson = if (page == "december") proj["view"] as? JsonObject else null
+            val view = if (page == "december") null else try {
                 (proj["view"] as? JsonObject)?.let { StatsView.fromCoreJson(it, legacyOverview) }
             } catch (_: SerializationException) {
                 projStatus = "error"
@@ -1012,11 +1154,11 @@ internal class AccountListening(
             }
             val range = proj["range"] as? JsonObject
 
-            val firstMs = view?.firstMs ?: synchronized(routeLock) {
+            val firstMs = if (page == "december") null else view?.firstMs ?: synchronized(routeLock) {
                 rememberedFirstMs?.takeIf { it.first == scope }?.second
             }
-            var filterChips = decodeChips(proj["filters"] as? JsonArray)
-            if (view?.firstMs != null) {
+            var filterChips = if (page == "december") emptyList() else decodeChips(proj["filters"] as? JsonArray)
+            if (page != "december" && view?.firstMs != null) {
                 val firstLocalMs = cal.localWallMillis(Instant.ofEpochMilli(view.firstMs)).coerceAtLeast(0L)
                 val filterOut = safe {
                     nativeStats("projection_filters") {
@@ -1029,7 +1171,7 @@ internal class AccountListening(
                         put("browse", browse)
                         put("first_ms", view.firstMs)
                         put("first_local_ms", firstLocalMs)
-                        put("live", calendar().live(projPeriod))
+                        put("live", calendar().live(projPeriod!!))
                     }
                 }
                 if (filterOut != null) {
@@ -1037,15 +1179,57 @@ internal class AccountListening(
                     if (filterOut["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
                     filterChips = decodeChips(filterOut["filters"] as? JsonArray)
                 }
-            } else if (firstMs != null) {
+            } else if (page != "december" && firstMs != null) {
                 val interim = safe { cal.filters(firstMs) }
                 if (!interim.isNullOrEmpty()) {
-                    filterChips = if (projPeriod >= 1000 && interim.none { it.second == projPeriod }) {
+                    filterChips = if (projPeriod!! >= 1000 && interim.none { it.second == projPeriod }) {
                         interim + (projPeriod.toString() to projPeriod)
                     } else {
                         interim
                     }
                 }
+            }
+
+            if (page == "december") {
+                // Final current guard immediately before publishing to UI state.
+                val guard = safe {
+                    nativeStats("current") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("sequence", sequence)
+                        put("revision", rev)
+                        put("browse", browse)
+                        put("live", calendar().liveDecember(false))
+                    }
+                } ?: return@launch
+                dispatchEffects(guard)
+                if (guard["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
+
+                val publish = {
+                    synchronized(routeLock) {
+                        if (
+                            !activeVisible ||
+                            activePage != page ||
+                            activeOwner != owner ||
+                            activeSource != source ||
+                            activeGeneration != generation ||
+                            activeScope != scope ||
+                            currentScope() != scope ||
+                            activeCandidatesRev != rev ||
+                            sequence < activeSequence
+                        ) return@synchronized
+                        activeSequence = sequence
+                        decemberScreen.value = DecemberScreenState(
+                            owner = owner, source = source, generation = generation, sequence = sequence,
+                            revision = rev, scope = scope, status = projStatus, viewJson = decemberViewJson, withdrawn = false,
+                        )
+                    }
+                }
+                val hook = aroundPublishForTests
+                if (hook != null) hook(owner, source, generation, sequence, rev, projStatus, publish) else publish()
+                return@launch
             }
 
             val next = StatsScreenState(
@@ -1060,6 +1244,7 @@ internal class AccountListening(
                 val guard = synchronized(routeLock) {
                     if (
                         !activeVisible ||
+                        activePage != page ||
                         activeOwner != owner ||
                         activeSource != source ||
                         activeGeneration != generation ||
@@ -1165,12 +1350,17 @@ internal class AccountListening(
     }
 
     private fun resetAfterDelete(atLife: AppScope) {
-        synchronized(routeLock) {
+        val resetOut = synchronized(routeLock) {
             rememberedFirstMs = null
-            if (activeVisible && activePeriod != null) {
-                clearDisplayed()
+            invalidateDecemberRoute()
+            if (activePage == "december") {
+                resetDecemberLocked(withdrawn = true, sendReset = true)
+            } else {
+                if (activeVisible && activePeriod != null) clearDisplayed()
+                null
             }
         }
+        resetOut?.let { dispatchEffects(it) }
         boundary()
     }
 

@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use nexus_core::nexus::account::{self, AccountId, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
-use nexus_core::nexus::client::{Client, words as account_words};
+use nexus_core::nexus::client::{AppScope, Client, words as account_words};
 use nexus_core::nexus::events::{
-    self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, habits, lookback,
-    read_queue::{Access, Call, Data, Effects, Page, ReadQueue, Status, Version, Wake, Want},
+    self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, december, habits, lookback,
+    read_queue::{Call, Data, Effects, Page, ReadQueue, Status, Version, Wake, Want},
     stats,
 };
 use nexus_core::nexus::proto::BackendId;
@@ -248,6 +248,8 @@ pub(crate) struct LiveRoute {
     pub(crate) offset_min: i32,
     #[serde(default)]
     pub(crate) span: Option<OverviewSpan>,
+    #[serde(default)]
+    pub(crate) opening_visit: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -300,6 +302,17 @@ enum StatsStep {
         signed_in: bool,
         #[serde(default)]
         offline_here: bool,
+    },
+    DecemberEntry {
+        machine: u64,
+        utc_ms: i64,
+        offset_min: i32,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
     },
     Attach {
         machine: u64,
@@ -608,6 +621,8 @@ struct OwnerState {
     attempts: HashMap<(u64, u64), RetainedAttempt>,
     active_timer: Option<u64>,
     log_gate: lookback::LookbackLogGate,
+    /// Opening `(scope, december_epoch)` binding the active December 2026 visit.
+    december_visit: Option<(AppScope, u64)>,
 }
 
 impl OwnerState {
@@ -625,12 +640,23 @@ impl OwnerState {
             self.calendar = None;
             self.reset_browse();
         }
-        let Some(want) = self.queue.selected() else { return };
-        let Some(parsed) = sample.filter(|s| s.want == Some(want)) else { return };
+        let Some(want) = self.queue.selected() else {
+            if !self.hidden {
+                self.december_visit = None;
+            }
+            return;
+        };
         let (page, period, span, query) = match want.page() {
-            Page::Stats { period, span, query } => ("stats", Some(period), Some(span), query),
+            Page::Stats { period, span, query } => {
+                self.december_visit = None;
+                ("stats", Some(period), Some(span), query)
+            }
             Page::December(query) => ("december", None, None, Some(query)),
         };
+        let Some(parsed) = sample.filter(|s| s.want == Some(want)) else { return };
+        if page == "december" && parsed.next_visit.is_some() {
+            self.december_visit = parsed.next_visit;
+        }
         self.calendar = Some(AcceptedCalendar {
             today: parsed.today, offset_min: parsed.offset_min, page, period, span, query,
         });
@@ -726,13 +752,25 @@ struct ParsedLive {
     today: lookback::LocalDate,
     offset_min: i32,
     want: Option<Want>,
+    next_visit: Option<(AppScope, u64)>,
 }
 
-/// Validates a `LiveRoute` sample and computes `Option<Want>` against `access` and `account`.
+fn december_entry_decision(snap: &MachineSnapshot, now: &DateTime<FixedOffset>) -> december::EntryDecision {
+    let Some(a) = snap.access else { return december::EntryDecision::Hidden { next_boundary_ms: None }; };
+    let session = december::EntrySession {
+        signed_in: true, verified: a.session.verified, offline: a.session.offline, stats_lookback: a.overview && a.lookback,
+    };
+    let history = if a.held { december::HistoryState::Held } else { december::HistoryState::Open };
+    december::entry(now, session, history, snap.recording, december::Policy::default())
+}
+
+/// Validates a `LiveRoute` sample and computes `Option<Want>` against `snap` and `account`.
+/// Pure (side-effect free): callers apply `next_visit` only on accepted route transitions.
 /// Returns `Err(())` only if the sample itself is malformed (invalid offset/date/period/span).
 fn resolve_live(
     account: (BackendId, AccountId),
-    access: Option<Access>,
+    snap: &MachineSnapshot,
+    december_visit: Option<(AppScope, u64)>,
     live: Option<&LiveRoute>,
 ) -> Result<Option<ParsedLive>, ()> {
     let Some(live) = live else { return Ok(None) };
@@ -743,8 +781,8 @@ fn resolve_live(
     let utc = DateTime::from_timestamp_millis(live.utc_ms).ok_or(())?;
     let now = utc.with_timezone(&offset);
     let today = lookback::LocalDate::new(now.date_naive()).ok_or(())?;
-    let matching_access = access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
-    let want = match live.page.as_str() {
+    let matching_access = snap.access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
+    let (want, next_visit) = match live.page.as_str() {
         "stats" => {
             let period = live.period.ok_or(())?;
             if !(period <= 6 || (1000..=9999).contains(&period)) {
@@ -755,15 +793,28 @@ fn resolve_live(
                 return Err(());
             }
             let core_span = stats::Span { from_ms: span.from_ms, before_ms: span.before_ms };
-            matching_access.and_then(|a| a.stats(period, &now, core_span))
+            (matching_access.and_then(|a| a.stats(period, &now, core_span)), None)
         }
         "december" => {
-            // December entry rules arrive in S7A/S7b; reserve the page tag cleanly without inventing policy.
-            None
+            let mut visit = december_visit;
+            let want = matching_access
+                .filter(|_| matches!(december_entry_decision(snap, &now), december::EntryDecision::Shown(_)))
+                .and_then(|a| {
+                    if live.opening_visit {
+                        visit = Some((a.session.scope, snap.december_epoch));
+                    }
+                    match visit {
+                        Some((scope, epoch)) if scope == a.session.scope && epoch == snap.december_epoch => {
+                            a.december(december::query(live.offset_min as i16), &now)
+                        }
+                        _ => None,
+                    }
+                });
+            (want, if want.is_some() { visit } else { None })
         }
         _ => return Err(()),
     };
-    Ok(Some(ParsedLive { now, today, offset_min: live.offset_min, want }))
+    Ok(Some(ParsedLive { now, today, offset_min: live.offset_min, want, next_visit }))
 }
 
 fn status_name(status: Status) -> &'static str {
@@ -907,6 +958,10 @@ fn envelope(owner: u64, source: u64, generation: u64, effects: Vec<Value>) -> Va
     })
 }
 
+fn envelope_selected(owner: u64, source: u64, generation: u64, selected: bool, effects: Vec<Value>) -> Value {
+    json!({"owner": owner, "source": source, "generation": generation, "selected": selected, "effects": effects})
+}
+
 fn envelope_allowed(owner: u64, source: u64, generation: u64, allowed: bool, effects: Vec<Value>) -> Value {
     json!({
         "owner": owner,
@@ -965,16 +1020,16 @@ pub(crate) fn stats_write_locked(
     client: &mut Client,
     registered_and_online: bool,
     sw: StatsWriteIn,
-    access: Option<Access>,
+    snap: &MachineSnapshot,
 ) -> Value {
     let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
         return json!({
             "owner": sw.owner, "source": sw.source, "generation": 0,
-            "allowed": false, "withdraw": true, "effects": [],
+            "allowed": false, "withdraw": true, "selected": false, "effects": [],
         });
     };
     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let parsed = resolve_live(owner.account, access, sw.live.as_ref());
+    let parsed = resolve_live(owner.account, snap, state.december_visit, sw.live.as_ref());
     let (sample, fresh) = match &parsed {
         Ok(Some(p)) => (Some(p), p.want),
         Ok(None) | Err(()) => (None, None),
@@ -991,7 +1046,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": true, "effects": effects,
+            "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     };
     let already_withdrawn = state.attempts.get(&(sw.call, sw.attempt)).is_some_and(|a| a.withdrawn);
@@ -1007,6 +1062,7 @@ pub(crate) fn stats_write_locked(
             "owner": owner.id, "source": src, "generation": generation,
             "allowed": false,
             "withdraw": already_withdrawn || !registered_and_online,
+            "selected": state.queue.selected().is_some(),
             "effects": effects,
         });
     }
@@ -1023,7 +1079,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": true, "effects": effects,
+            "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     }
 
@@ -1034,7 +1090,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": false, "effects": effects,
+            "allowed": false, "withdraw": false, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     }
 
@@ -1056,6 +1112,7 @@ pub(crate) fn stats_write_locked(
         "generation": generation,
         "allowed": claim.allowed,
         "withdraw": !claim.allowed,
+        "selected": state.queue.selected().is_some(),
         "effects": effects,
     })
 }
@@ -1064,7 +1121,7 @@ pub(crate) fn stats_write_missing_machine(sw: StatsWriteIn) -> Value {
     let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
         return json!({
             "owner": sw.owner, "source": sw.source, "generation": 0,
-            "allowed": false, "withdraw": true, "effects": [],
+            "allowed": false, "withdraw": true, "selected": false, "effects": [],
         });
     };
     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1078,7 +1135,7 @@ pub(crate) fn stats_write_missing_machine(sw: StatsWriteIn) -> Value {
     let src = active_response_source(&state, sw.source);
     json!({
         "owner": owner.id, "source": src, "generation": generation,
-        "allowed": false, "withdraw": true, "effects": effects,
+        "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
     })
 }
 
@@ -1115,6 +1172,19 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
         StatsStep::BlockedStatus { machine, signed_in, offline_here } => {
             Ok(with_machine_access(machine, offline_here, None, false, |snap| {
                 json!({"words": blocked_status_words(&snap, signed_in, offline_here)})
+            }))
+        }
+        StatsStep::DecemberEntry { machine, utc_ms, offset_min, offline_here, published_scope, check_published } => {
+            let hidden = json!({"kind": "hidden", "next_boundary_ms": Value::Null});
+            if !(-840..=840).contains(&offset_min) {
+                return Ok(hidden);
+            }
+            let (Some(offset), Some(utc)) = (FixedOffset::east_opt(offset_min * 60), DateTime::from_timestamp_millis(utc_ms)) else {
+                return Ok(hidden);
+            };
+            let now = utc.with_timezone(&offset);
+            Ok(with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                serde_json::to_value(december_entry_decision(&snap, &now)).unwrap_or(hidden)
             }))
         }
         StatsStep::Attach { machine, offline_here, published_scope, check_published } => {
@@ -1165,7 +1235,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 if live.page != "stats" || live.period != Some(0) {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 }
-                let Ok(Some(parsed)) = resolve_live(account, snap.access, Some(&live)) else {
+                let Ok(Some(parsed)) = resolve_live(account, &snap, None, Some(&live)) else {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 };
                 if parsed.want.is_none() {
@@ -1230,7 +1300,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }
                 state.saw_route_event = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1245,7 +1315,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Restore { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
@@ -1262,7 +1332,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 state.attached_once = true;
                 state.hidden = false;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1271,7 +1341,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let eff = state.queue.restore(next, fresh);
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Hide { owner: owner_id, source } => {
@@ -1301,7 +1371,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1314,7 +1384,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Refresh { machine, owner: owner_id, source, generation, force, offline_here, published_scope, check_published, live } => {
@@ -1327,7 +1397,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1342,7 +1412,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Reset { owner: owner_id, source } => {
@@ -1355,6 +1425,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.saw_route_event = true;
+            state.december_visit = None;
             let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
             let next = state.queue.generation() + 1;
             let eff = state.queue.select(next, None);
@@ -1375,6 +1446,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }
                 state.saw_route_event = true;
                 state.active_source = None;
+                state.december_visit = None;
                 state.closed = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
                 let next = state.queue.generation() + 1;
@@ -1399,7 +1471,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1413,7 +1485,10 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let effects = collect_effects(&mut state, perm.effects, sample, fresh, now_ms, &[]);
                 let current_gen = state.queue.generation();
                 let src = active_response_source(&state, source);
-                Ok(envelope_allowed(owner.id, src, current_gen, perm.allowed, effects))
+                Ok(json!({
+                    "owner": owner.id, "source": src, "generation": current_gen,
+                    "allowed": perm.allowed, "selected": state.queue.selected().is_some(), "effects": effects,
+                }))
             })
         }
         StatsStep::NoRoom { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1421,7 +1496,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
                         let current_gen = state.queue.generation();
@@ -1433,17 +1508,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.no_room(call, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::DriverDone { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, status, body, transport, offline_here, published_scope, check_published, live } => {
@@ -1451,7 +1526,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
                         let current_gen = state.queue.generation();
@@ -1472,17 +1547,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                         _ => Err(TransportError::Stopped),
                     };
                     let completed = call.decode(reply);
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.driver_done(completed, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::TransportEnded { machine, ask, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1490,7 +1565,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     // Require matching granted ask identity; ignore cleanup of any denied/replaced ask.
                     let matched = state.attempts.get(&(call_id, attempt))
@@ -1506,17 +1581,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.transport_ended(call, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::Installable { owner: owner_id, token, due_ms } => {
@@ -1534,22 +1609,22 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.active_timer == Some(token) {
                         state.active_timer = None;
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.timer(token, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::Candidates { owner: owner_id, source, revision } => {
@@ -1576,7 +1651,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "effects": [], "projection": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                if state.queue.generation() != generation {
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": state.queue.selected().is_some(), "effects": [], "projection": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1584,33 +1663,34 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let boundary_eff = state.queue.boundary(generation, fresh);
                 let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
+                let selected = state.queue.selected().is_some();
                 let target = Version { generation, sequence };
                 if current_gen != generation || state.version != target || state.candidates_rev != revision || state.browse != browse {
-                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
                 }
                 let Some((status, data)) = state.queue.view(target) else {
-                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
+                };
+                let artist_cands: Vec<lookback::ArtistCandidate<'_>> = artists.iter()
+                    .map(|a| lookback::ArtistCandidate { id: a.id.as_str(), name: a.name.as_str() }).collect();
+                let album_cands: Vec<lookback::AlbumCandidate<'_>> = albums.iter()
+                    .map(|a| lookback::AlbumCandidate { id: a.id.as_str(), title: a.title.as_str(), artist: a.artist.as_str() }).collect();
+                let playlist_cands: Vec<lookback::PlaylistCandidate<'_>> = playlists.iter()
+                    .map(|p| lookback::PlaylistCandidate { id: p.id.as_str(), name: p.name.as_str() }).collect();
+                let candidates = lookback::LibraryCandidates {
+                    artists: &artist_cands,
+                    albums: &album_cands,
+                    playlists: &playlist_cands,
                 };
                 let cal = state.calendar.clone();
                 let mut tokens = Vec::new();
                 let (page, period, chips, filters, view_json, legacy_overview) = match (cal.as_ref(), data) {
                     (Some(c), Some(Data::Stats(stats_data))) if c.page == "stats" => {
                         let period = c.period.unwrap_or(0);
-                        let artist_cands: Vec<lookback::ArtistCandidate<'_>> = artists.iter()
-                            .map(|a| lookback::ArtistCandidate { id: a.id.as_str(), name: a.name.as_str() }).collect();
-                        let album_cands: Vec<lookback::AlbumCandidate<'_>> = albums.iter()
-                            .map(|a| lookback::AlbumCandidate { id: a.id.as_str(), title: a.title.as_str(), artist: a.artist.as_str() }).collect();
-                        let playlist_cands: Vec<lookback::PlaylistCandidate<'_>> = playlists.iter()
-                            .map(|p| lookback::PlaylistCandidate { id: p.id.as_str(), name: p.name.as_str() }).collect();
-                        let candidates = lookback::LibraryCandidates {
-                            artists: &artist_cands,
-                            albums: &album_cands,
-                            playlists: &playlist_cands,
-                        };
                         let habit_cal = match stats_data {
                             lookback::StatsData::Lookback { .. } => {
                                 let Some(query) = c.query else {
-                                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
                                 };
                                 Some(habits::Calendar { query, today: c.today, month: state.month.as_deref() })
                             }
@@ -1631,6 +1711,20 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                         let filters = sample.map(|p| stats_filter_chips(period, None, &p.now)).unwrap_or_default();
                         (Some("stats"), Some(period), chips, filters, Value::Null, false)
                     }
+                    (Some(c), _) if c.page == "december" => {
+                        let view_json = if status == Status::Cleared { Value::Null } else {
+                            let (phase, answer, refresh_err) = match (status, data) {
+                                (Status::Loading, _) => (december::ViewPhase::Loading, None, false),
+                                (Status::Ready, Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref()), false),
+                                (Status::Error(_), Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref()), true),
+                                _ => (december::ViewPhase::Failed, None, false),
+                            };
+                            let mut projected = december::view(answer, &candidates, december::ViewState { phase, recording: snap.recording, policy: december::Policy::default() });
+                            if refresh_err { projected.notices.insert(0, december::ERROR_MESSAGE.to_string()); }
+                            serde_json::to_value(projected).unwrap_or(Value::Null)
+                        };
+                        (Some("december"), None, Vec::new(), Vec::new(), view_json, false)
+                    }
                     _ => (None, None, Vec::new(), Vec::new(), Value::Null, false),
                 };
                 state.projected = Some(MonthLinks { version: target, revision, browse, tokens });
@@ -1638,6 +1732,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     "owner": owner.id,
                     "source": source,
                     "generation": current_gen,
+                    "selected": selected,
                     "effects": effects,
                     "projection": {
                         "generation": generation,
@@ -1667,7 +1762,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                if state.queue.generation() != generation {
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1725,7 +1824,15 @@ fn check_projection(check: ProjectionCheck, month: Option<String>) -> Result<Val
             let current_gen = state.queue.generation();
             return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
         }
-        let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+        let is_current = month.is_none();
+        if is_current && state.queue.generation() != generation {
+            let current_gen = state.queue.generation();
+            return Ok(json!({
+                "owner": owner.id, "source": source, "generation": current_gen,
+                "allowed": false, "selected": state.queue.selected().is_some(), "effects": [],
+            }));
+        }
+        let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
         let (sample, fresh) = match &parsed {
             Ok(Some(p)) => (Some(p), p.want),
             Ok(None) | Err(()) => (None, None),
@@ -1762,7 +1869,14 @@ fn check_projection(check: ProjectionCheck, month: Option<String>) -> Result<Val
         } else {
             false
         };
-        Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
+        if is_current {
+            Ok(json!({
+                "owner": owner.id, "source": source, "generation": current_gen,
+                "allowed": allowed, "selected": state.queue.selected().is_some(), "effects": effects,
+            }))
+        } else {
+            Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
+        }
     })
 }
 
@@ -2004,10 +2118,10 @@ mod tests {
 
     fn claim_for_test(machine: u64, owner_id: u64, call_id: u64, attempt: u64, ask: u64, live: &Value) {
         let live_route: LiveRoute = serde_json::from_value(live.clone()).unwrap();
-        let access = with_machine_access(machine, false, None, false, |snap| snap.access);
+        let snap = with_machine_access(machine, false, None, false, |snap| snap);
         let owner = registry().lock().unwrap().lookup(owner_id).expect("owner present");
         let mut state = owner.state.lock().unwrap();
-        let parsed = resolve_live(owner.account, access, Some(&live_route)).unwrap();
+        let parsed = resolve_live(owner.account, &snap, state.december_visit, Some(&live_route)).unwrap();
         let fresh = parsed.as_ref().and_then(|p| p.want);
         let call = state.attempts.get(&(call_id, attempt)).expect("prepared attempt present").call;
         let perm = state.queue.claim(call, fresh);
@@ -2495,5 +2609,806 @@ mod tests {
             assert_ne!(rejected["generation"], open["generation"]);
             assert!(!current(&ready, 1, 3));
         }
+    }
+
+    fn signed_in_december_machine(
+        account_id: u64,
+        lookback_cap: bool,
+        choosing: bool,
+        initial_recording: nexus_core::nexus::events::recap::Recording,
+    ) -> (MachineGuard, nexus_core::nexus::proto::BackendId, nexus_core::nexus::account::AccountId, Value) {
+        use nexus_core::nexus::account::{AccountId, Session, SessionId};
+        use nexus_core::nexus::client::{AnswerBody, App, Client, Do, Given, Happened, Kept, Random, RecapInput, Saved};
+        use nexus_core::nexus::events::{lookback, recap};
+        use nexus_core::nexus::proto::{BackendId, Hello, SPEAKS, Version as ProtoVersion};
+
+        let backend = BackendId::from_bytes([7; 16]);
+        let account = AccountId::new(account_id).unwrap();
+        let mut client = Client::default();
+        let given = Given { now_ms: 1_798_855_200_000, local_offset_minutes: 600, random: Some(Random::new([3; 32])) };
+        let app = App {
+            version: ProtoVersion::parse("0.9.25").unwrap(),
+            device_name: account::Name::new("Phone").unwrap(),
+            kind: account::DeviceKind::Phone,
+        };
+        let saved = Saved {
+            nexus: "https://nexus.example.org".into(),
+            backend_id: backend.to_hex(),
+            account,
+            email: "a@example.org".into(),
+            name: "Ada".into(),
+            device: 1,
+            restore: 1,
+            life: 1,
+            change: 1,
+            session: Some(Session::from_bytes([9; 32])),
+            sign_out: Some(account::SignOutNote {
+                session: SessionId::new(11).unwrap(),
+                secret: account::SignOutSecret::from_bytes([5; 32]),
+            }),
+            music: None,
+            notice: None,
+            notice_version: 0,
+            prior_notice_version: 0,
+        };
+        let things = client.start(app, Kept { saved: Some(saved), ..Default::default() }, &given);
+        let _ = client.happened(Happened::Recap(RecapInput::Enable), &given);
+        let hello_ask = things.iter().find_map(|d| match d {
+            Do::Ask(ask) if ask.url.ends_with("/nexus/api/hello") => Some(ask.id),
+            _ => None,
+        }).unwrap();
+        let mut caps = vec!["accounts", stats::CAPABILITY, recap::CAPABILITY, recap::NOTICE_CAPABILITY];
+        if lookback_cap {
+            caps.push(lookback::CAPABILITY);
+        }
+        if choosing {
+            caps.push(recap::CHOICE_CAPABILITY);
+        }
+        let hello = Hello::new(ProtoVersion::parse("0.2.0").unwrap(), backend, SPEAKS, &caps).unwrap();
+        let after_hello = client.happened(
+            Happened::Answered {
+                ask: hello_ask,
+                status: 200,
+                body: AnswerBody::new(hello.to_json().into_bytes()).with_backend(Some(backend)),
+            },
+            &given,
+        );
+        if choosing {
+            let choice_ask = after_hello.iter().find_map(|d| match d {
+                Do::Ask(ask) if ask.url.ends_with(recap::CHOICE_PATH) => Some(ask.id),
+                _ => None,
+            }).expect("expected initial recap choice read");
+            let version = if initial_recording == recap::Recording::Accepted { recap::NOTICE_VERSION } else { 0 };
+            let (st, bd) = done_reply!(
+                backend,
+                account,
+                1,
+                recap::RecapState { version, account_full: false, recording: initial_recording, in_comparisons: true }
+            );
+            let _ = client.happened(
+                Happened::Answered {
+                    ask: choice_ask,
+                    status: st,
+                    body: AnswerBody::new(bd.into_bytes()).with_backend(Some(backend)),
+                },
+                &given,
+            );
+        } else {
+            let notice_ask = after_hello.iter().find_map(|d| match d {
+                Do::Ask(ask) if ask.url.ends_with(recap::NOTICE_PATH) => Some(ask.id),
+                _ => None,
+            }).expect("expected initial recap notice read");
+            let version = if matches!(initial_recording, recap::Recording::Accepted | recap::Recording::On) {
+                recap::NOTICE_VERSION
+            } else {
+                0
+            };
+            let (st, bd) = done_reply!(
+                backend,
+                account,
+                1,
+                recap::NoticeStatus { version, account_full: false }
+            );
+            let _ = client.happened(
+                Happened::Answered {
+                    ask: notice_ask,
+                    status: st,
+                    body: AnswerBody::new(bd.into_bytes()).with_backend(Some(backend)),
+                },
+                &given,
+            );
+        }
+        let scope = client.app_session().unwrap().scope;
+        let scope_wire = json!({
+            "generation": scope.generation,
+            "backend": scope.backend.to_hex(),
+            "account": scope.account.get(),
+            "session": scope.session.get(),
+            "restore": scope.restore,
+            "life": scope.life,
+        });
+        let machine = crate::client::test_insert_machine(client);
+        (MachineGuard(machine), backend, account, scope_wire)
+    }
+
+    fn live_december(utc_ms: i64, offset_min: i32, opening_visit: bool) -> Value {
+        json!({
+            "page": "december",
+            "utc_ms": utc_ms,
+            "offset_min": offset_min,
+            "opening_visit": opening_visit,
+        })
+    }
+
+    fn sample_december_lookback(plays: u64, two_days: bool, short_heard: u64, unknown_heard: u64, unreadable: u64) -> lookback::Lookback {
+        let d1 = lookback::LocalDate::parse("2026-12-01").unwrap();
+        let d2 = lookback::LocalDate::parse("2026-12-08").unwrap();
+        let mut by_hour = [0u64; 24];
+        let mut by_hour_heard_ms = [0u64; 24];
+        let mut by_weekday = [0u64; 7];
+        let mut by_weekday_heard_ms = [0u64; 7];
+        let days = if plays == 0 {
+            Vec::new()
+        } else if two_days && plays >= 2 {
+            by_hour[7] = 1;
+            by_hour_heard_ms[7] = 30_000;
+            by_hour[19] = plays - 1;
+            by_hour_heard_ms[19] = (plays - 1) * 45_000;
+            by_weekday[1] = plays;
+            by_weekday_heard_ms[1] = 30_000 + (plays - 1) * 45_000;
+            vec![
+                lookback::DayTotal { date: d1, plays: 1, heard_ms: 30_000 },
+                lookback::DayTotal { date: d2, plays: plays - 1, heard_ms: (plays - 1) * 45_000 },
+            ]
+        } else {
+            by_hour[7] = plays;
+            by_hour_heard_ms[7] = plays * 30_000;
+            by_weekday[1] = plays;
+            by_weekday_heard_ms[1] = plays * 30_000;
+            vec![lookback::DayTotal { date: d1, plays, heard_ms: plays * 30_000 }]
+        };
+        let heard_ms: u64 = days.iter().map(|d| d.heard_ms).sum();
+        lookback::Lookback {
+            first_ms: (plays > 0).then_some(1_796_074_920_000),
+            rule: lookback::CountRule::Heard30s,
+            starts: plays + short_heard + unknown_heard,
+            plays,
+            heard_ms,
+            short_heard,
+            unknown_heard,
+            unreadable_rows_scanned: unreadable,
+            fallback_local_plays: 0,
+            estimated_offset_min: None,
+            unique_songs: if plays > 0 { 1 } else { 0 },
+            unique_artists: if plays > 0 { 1 } else { 0 },
+            unique_albums: if plays > 0 { 1 } else { 0 },
+            unique_playlists: if plays > 0 { 1 } else { 0 },
+            unique_genres: if plays > 0 { 1 } else { 0 },
+            songs: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "song-1".into(), name: "Glass Lantern".into(), detail: "Lantern Crew".into(),
+                    album: "Harbour Lights".into(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            artists: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "art-stale".into(), name: "Lantern Crew".into(), detail: String::new(),
+                    album: String::new(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            albums: Vec::new(),
+            playlists: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "pl-1".into(), name: "Night Drive".into(), detail: String::new(),
+                    album: String::new(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            genres: Vec::new(),
+            first_play: (plays > 0).then(|| lookback::FirstPlay {
+                song_id: "song-1".into(), title: "Glass Lantern".into(), artist: "Lantern Crew".into(),
+                album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
+                local_date: d1, local_hour: 7, local_minute: 42, local_estimated: false,
+            }),
+            days,
+            by_hour_plays: by_hour,
+            by_hour_heard_ms,
+            by_weekday_plays: by_weekday,
+            by_weekday_heard_ms,
+        }
+    }
+
+    #[test]
+    fn december_bridge_projects_all_view_fields_and_posts_only_heard_30s_with_busy_and_no_room() {
+        use nexus_core::nexus::events::{december, recap};
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _scope) = signed_in_december_machine(501, true, true, recap::Recording::On);
+        let machine = guard.0;
+
+        // Before noon: hidden with exact noon next_boundary_ms.
+        let before = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS - 1_000, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(before["kind"], "hidden");
+        assert_eq!(before["next_boundary_ms"], json!(NOON_MS as u64));
+
+        // At noon: shown with core's title and december2026 destination.
+        let shown = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(shown["kind"], "shown");
+        assert_eq!(shown["label"], december::TITLE);
+        assert_eq!(shown["destination"], "december2026");
+
+        // Prefetch must refuse December.
+        let pre = stats_step_json(json!({
+            "step": "prefetch", "machine": machine, "live": live_december(NOON_MS, 600, true),
+        })).unwrap();
+        assert_eq!(pre["allowed"], false);
+
+        // Attach and open December visit.
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+        let opened = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        assert_eq!(opened["selected"], true);
+        let loading_show = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        assert_eq!(loading_show["status"], "loading");
+        let proj_loading = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": loading_show["generation"], "sequence": loading_show["sequence"],
+            "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj_loading["projection"]["page"], "december");
+        assert_eq!(proj_loading["projection"]["view"]["status"], "loading");
+        assert!(proj_loading["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert_eq!(proj_loading["projection"]["view"]["about"], Value::Null);
+
+        // NoRoom schedules wait timer, then timer prepares Summary.
+        let p_sum0 = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let no_room = stats_step_json(json!({
+            "step": "no_room", "machine": machine, "owner": owner, "source": src,
+            "generation": p_sum0["generation"], "call": p_sum0["call"], "attempt": p_sum0["attempt"],
+            "now_ms": 100, "live": live_keep,
+        })).unwrap();
+        let wait_nr = no_room["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "wait").unwrap().clone();
+        let after_nr = stats_step_json(json!({
+            "step": "timer", "machine": machine, "owner": owner, "source": src,
+            "token": wait_nr["token"], "now_ms": wait_nr["due_ms"], "live": live_keep,
+        })).unwrap();
+        let p_sum = after_nr["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &p_sum, 8001, 500, Ok((st_sum, bd_sum)), &live_keep);
+
+        // Lookback POST must use heard_30s and 2026-12-01..2026-12-31, never stats/overview.
+        let p_lb0 = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_lb0["path"], lookback::PATH);
+        let req_body: Value = serde_json::from_str(p_lb0["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req_body["query"]["rule"], "heard_30s");
+        assert_eq!(req_body["query"]["from_date"], "2026-12-01");
+        assert_eq!(req_body["query"]["through_date"], "2026-12-31");
+        assert_eq!(req_body["query"]["fallback_offset_min"], 600);
+
+        // One Busy retry schedules wait timer, then succeeds.
+        let busy_msg = Reply::<lookback::Lookback>::Refused(Refusal::Busy {
+            retry_after_seconds: Some(account::Wait::new(1).unwrap()),
+        });
+        let busy_reply = account::encode(&busy_msg).unwrap();
+        let busy_body = std::str::from_utf8(busy_reply.bytes()).unwrap().to_owned();
+        let after_busy = deliver_granted_reply(machine, owner, src, &p_lb0, 8002, 600, Ok((busy_msg.status(), busy_body)), &live_keep);
+        let wait_busy = after_busy["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "wait").unwrap().clone();
+        let after_wait = stats_step_json(json!({
+            "step": "timer", "machine": machine, "owner": owner, "source": src,
+            "token": wait_busy["token"], "now_ms": wait_busy["due_ms"], "live": live_keep,
+        })).unwrap();
+        let p_lb = after_wait["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_lb["path"], lookback::PATH);
+
+        // Several plays + unreadable rows -> full verbatim DecemberView matching core::december::view.
+        let lb_many = sample_december_lookback(3, true, 0, 0, 2);
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, lb_many.clone());
+        let after_lb = deliver_granted_reply(machine, owner, src, &p_lb, 8003, 2_000, Ok((st_lb, bd_lb)), &live_keep);
+        let ready_show = after_lb["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let projected = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": ready_show["generation"], "sequence": ready_show["sequence"],
+            "revision": 0, "browse": 0,
+            "artists": [{"id": "art-resolved", "name": "Lantern Crew"}],
+            "albums": [],
+            "playlists": [{"id": "pl-1", "name": "Night Drive"}],
+            "live": live_keep,
+        })).unwrap();
+        let expected_cands = lookback::LibraryCandidates {
+            artists: &[lookback::ArtistCandidate { id: "art-resolved", name: "Lantern Crew" }],
+            albums: &[],
+            playlists: &[lookback::PlaylistCandidate { id: "pl-1", name: "Night Drive" }],
+        };
+        let expected_view = serde_json::to_value(december::view(
+            Some(&lb_many),
+            &expected_cands,
+            december::ViewState::ready(december::RecordingState::On, december::Policy::default()),
+        )).unwrap();
+        assert_eq!(projected["projection"]["view"], expected_view);
+        assert!(projected["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::UNREADABLE_HISTORY_NOTICE));
+
+        // Force-refresh through One play, 3 Empty variants, and Error (never substituting stale/zero).
+        let cases: Vec<(u64, lookback::Lookback, &str)> = vec![
+            (8, sample_december_lookback(1, false, 0, 0, 0), "ready"),
+            (9, sample_december_lookback(0, false, 0, 0, 0), "empty"),
+            (10, sample_december_lookback(0, false, 2, 0, 0), "empty"),
+            (11, sample_december_lookback(0, false, 0, 2, 0), "empty"),
+        ];
+        let mut ask_seq = 8010u64;
+        for (change, lb_case, expected_status) in cases {
+            let ref_out = stats_step_json(json!({
+                "step": "refresh", "machine": machine, "owner": owner, "source": src,
+                "generation": ready_show["generation"], "force": true, "live": live_keep,
+            })).unwrap();
+            let ps = ref_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+            let (ss, bs) = done_reply!(backend, account, change, StatsPage { starts: lb_case.starts, recent: vec![], next: None, account_revision: None });
+            let as_out = deliver_granted_reply(machine, owner, src, &ps, ask_seq, 3_000 + change * 100, Ok((ss, bs)), &live_keep);
+            ask_seq += 1;
+            let pl = as_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+            let (sl, bl) = done_reply!(backend, account, change, lb_case.clone());
+            let al_out = deliver_granted_reply(machine, owner, src, &pl, ask_seq, 3_050 + change * 100, Ok((sl, bl)), &live_keep);
+            ask_seq += 1;
+            let sh = al_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+            let pr = stats_step_json(json!({
+                "step": "project", "machine": machine, "owner": owner, "source": src,
+                "generation": sh["generation"], "sequence": sh["sequence"],
+                "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+            })).unwrap();
+            assert_eq!(pr["projection"]["view"]["status"], expected_status);
+        }
+
+        // Unreachable on a fresh visit shows error status with no blocks or about.
+        let reopen = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let p_err = reopen["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err_out = deliver_granted_reply(machine, owner, src, &p_err, 8999, 9_000, Err("unreachable"), &live_keep);
+        let err_show = err_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let pr_err = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": err_show["generation"], "sequence": err_show["sequence"],
+            "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(pr_err["projection"]["view"]["status"], "error");
+        assert!(pr_err["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert_eq!(pr_err["projection"]["view"]["about"], Value::Null);
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        let _ = (&guard, backend, account);
+    }
+
+    #[test]
+    fn december_consent_at_grant_blocks_switch_off_off_epoch_and_keeps_comparison_press_open() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000;
+        let (guard, backend, account, scope_wire) = signed_in_december_machine(502, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let given = json!({"now_ms": NOON_MS, "local_offset_minutes": 600, "random": null});
+
+        let entry = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry["kind"], "shown");
+
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // (a) Comparison-only press keeps December eligible and stats_write allowed.
+        let opened = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let prep1 = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let comp_out = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"recap_choose": {"press": "leave_comparisons"}}, "given": given}},
+        }));
+        let comp_ask = comp_out["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_register": {
+                "request": 1, "owner": owner, "source": src,
+                "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            },
+        }));
+        let post1 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"app_post": {
+                "request": 1, "scope": scope_wire, "path": prep1["path"], "body": prep1["body"],
+            }}, "given": given}},
+        }));
+        let ask1 = post1["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let granted1 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_write": {
+                "request": 1, "ask": ask1, "at_ms": 100,
+                "owner": owner, "source": src,
+                "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+                "now_ms": 100, "live": live_keep,
+            },
+        }));
+        assert_eq!(granted1["allowed"], true, "comparison-only press must keep December grant allowed: {granted1}");
+        // Finish comparison press and settle call 1.
+        let (st_c, bd_c) = done_reply!(backend, account, 2, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::On, in_comparisons: false,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"answered": {
+                "ask": comp_ask, "status": st_c, "body": bd_c, "backend": backend.to_hex(),
+            }}, "given": given}},
+        }));
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            "now_ms": 110, "transport": "stopped", "live": live_keep,
+        })).unwrap();
+        let _ = stats_step_json(json!({
+            "step": "transport_ended", "machine": machine, "ask": ask1, "owner": owner, "source": src,
+            "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            "now_ms": 111, "live": live_keep,
+        })).unwrap();
+
+        // (b) Pending SwitchOff (pressed) blocks stats_write before grant (zero wire send).
+        let open2 = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let prep2 = open2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_register": {
+                "request": 2, "owner": owner, "source": src,
+                "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+            },
+        }));
+        let post2 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"app_post": {
+                "request": 2, "scope": scope_wire, "path": prep2["path"], "body": prep2["body"],
+            }}, "given": given}},
+        }));
+        let ask2 = post2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let off_out = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_off"}}, "given": given}},
+        }));
+        let off_ask = off_out["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let denied_pressed = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_write": {
+                "request": 2, "ask": ask2, "at_ms": 200,
+                "owner": owner, "source": src,
+                "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+                "now_ms": 200, "live": live_keep,
+            },
+        }));
+        assert_eq!(denied_pressed["allowed"], false);
+        assert_eq!(denied_pressed["withdraw"], true);
+        assert_eq!(denied_pressed["selected"], false);
+        let entry_switching = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry_switching["kind"], "hidden");
+
+        // (c) Cut SwitchOff moves core to confirming: entry stays hidden.
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"failed": {
+                "ask": off_ask, "failure": {"how": "cut", "inside": true, "permission": false},
+            }}, "given": given}},
+        }));
+        let entry_confirming = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry_confirming["kind"], "hidden");
+
+        // (d) Off -> On bumps december_epoch so a restored visit (opening_visit=false) cannot revive.
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+            "now_ms": 210, "transport": "stopped", "live": Value::Null,
+        })).unwrap();
+        let (guard2, backend2, account2, _) = signed_in_december_machine(503, true, true, recap::Recording::On);
+        let m2 = guard2.0;
+        let att2 = stats_step_json(json!({"step": "attach", "machine": m2})).unwrap();
+        let o2 = att2["owner"].as_u64().unwrap();
+        let s2 = att2["source"].as_u64().unwrap();
+        let v_open = stats_step_json(json!({
+            "step": "restore", "machine": m2, "owner": o2, "source": s2, "live": live_open,
+        })).unwrap();
+        assert_eq!(v_open["selected"], true);
+        let v_prep = v_open["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        // Hide while open, flip Off -> On, then try restore(opening_visit=false): must NOT revive!
+        let _ = stats_step_json(json!({"step": "hide", "owner": o2, "source": s2})).unwrap();
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": m2, "owner": o2, "source": s2,
+            "generation": v_prep["generation"], "call": v_prep["call"], "attempt": v_prep["attempt"],
+            "now_ms": 300, "transport": "stopped", "live": Value::Null,
+        })).unwrap();
+        let off2 = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_off"}}, "given": given}},
+        }));
+        let off2_ask = off2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let (st_off, bd_off) = done_reply!(backend2, account2, 3, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::Off, in_comparisons: false,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"answered": {
+                "ask": off2_ask, "status": st_off, "body": bd_off, "backend": backend2.to_hex(),
+            }}, "given": given}},
+        }));
+        let on2 = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_on"}}, "given": given}},
+        }));
+        let on2_ask = on2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let (st_on, bd_on) = done_reply!(backend2, account2, 4, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::On, in_comparisons: true,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"answered": {
+                "ask": on2_ask, "status": st_on, "body": bd_on, "backend": backend2.to_hex(),
+            }}, "given": given}},
+        }));
+        let revive = stats_step_json(json!({
+            "step": "restore", "machine": m2, "owner": o2, "source": s2, "live": live_keep,
+        })).unwrap();
+        assert_eq!(revive["selected"], false, "intervening Off->On must prevent old December visit from reviving: {revive}");
+        assert!(revive["effects"].as_array().unwrap().iter().all(|e| e["kind"] != "prepare"));
+
+        // (e) NotAccepted, Off, offline_here, and missing stats_lookback all hide entry.
+        let (g_not, _, _, _) = signed_in_december_machine(504, true, true, recap::Recording::NotTold);
+        let (g_nolb, _, _, _) = signed_in_december_machine(505, false, true, recap::Recording::On);
+        for (m, off_here) in [(g_not.0, false), (g_nolb.0, false), (m2, true)] {
+            let e = stats_step_json(json!({
+                "step": "december_entry", "machine": m, "utc_ms": NOON_MS, "offset_min": 600, "offline_here": off_here,
+            })).unwrap();
+            assert_eq!(e["kind"], "hidden");
+        }
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        let _ = stats_step_json(json!({"step": "close", "owner": o2, "source": s2})).unwrap();
+        let _ = (&guard, &guard2, &g_not, &g_nolb);
+    }
+
+    #[test]
+    fn december_visit_survives_stale_stats_project_filters_current_and_driver_done() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _) = signed_in_december_machine(506, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+
+        let live_stats = json!({
+            "page": "stats", "utc_ms": NOON_MS, "offset_min": 600,
+            "period": 0, "span": {"from_ms": 1_798_812_000_000i64, "before_ms": 1_798_898_400_000i64},
+        });
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // Open Stats on the shared owner (gen 1) and leave its summary call in flight.
+        let stats_open = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_stats,
+        })).unwrap();
+        let stats_gen = stats_open["generation"].as_u64().unwrap();
+        let stats_prep = stats_open["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").unwrap().clone();
+
+        // Tap December on the same owner/source: binds the visit at gen 2.
+        let dec_open = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let dec_gen = dec_open["generation"].as_u64().unwrap();
+        assert_eq!(dec_open["selected"], true, "december open selected: {dec_open}");
+        assert!(dec_gen > stats_gen);
+
+        // Stale Stats project / projection_filters / current / driver_done from gen 1 arrive
+        // after December bound its visit. None of them may wipe december_visit.
+        let stale_proj = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_stats,
+        })).unwrap();
+        assert!(stale_proj["projection"].is_null(), "stale stats project must not project: {stale_proj}");
+        assert_eq!(stale_proj["selected"], true, "stale stats project must not clear selection: {stale_proj}");
+
+        let stale_filters = stats_step_json(json!({
+            "step": "projection_filters", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "first_ms": 1_000, "first_local_ms": 1_000, "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_filters["allowed"], false);
+
+        let stale_curr = stats_step_json(json!({
+            "step": "current", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_curr["allowed"], false);
+        assert_eq!(stale_curr["selected"], true);
+
+        let stale_done = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "call": stats_prep["call"], "attempt": stats_prep["attempt"],
+            "now_ms": 100, "transport": "stopped", "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_done["selected"], true, "draining old stats call must keep December selected: {stale_done}");
+        let dec_prep = stale_done["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").expect("december summary prepared after stats drained").clone();
+        assert_eq!(dec_prep["generation"], dec_gen);
+
+        // Current December admission (opening_visit=false) MUST still match the bound visit!
+        let adm = stats_step_json(json!({
+            "step": "admit", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "call": dec_prep["call"], "attempt": dec_prep["attempt"],
+            "now_ms": 110, "live": live_keep,
+        })).unwrap();
+        assert_eq!(adm["allowed"], true, "stale Stats work must not wipe december_visit: {adm}");
+        assert_eq!(adm["selected"], true, "december selection must survive stale Stats work: {adm}");
+
+        // Complete the December read and verify it projects ready cleanly.
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &dec_prep, 901, 120, Ok((st_sum, bd_sum)), &live_keep);
+        let lb_prep = after_sum["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").expect("lookback prepared").clone();
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, sample_december_lookback(2, false, 0, 0, 0));
+        let lb_done = deliver_granted_reply(machine, owner, src, &lb_prep, 902, 130, Ok((st_lb, bd_lb)), &live_keep);
+        let ready_show = lb_done["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "show" && e["status"] == "ready").expect("december ready show");
+        let proj = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": ready_show["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj["projection"]["status"], "ready");
+        assert_eq!(proj["projection"]["view"]["status"], "ready");
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn december_failed_refresh_keeps_figures_with_notice_and_clears_on_hide_or_recovery() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _) = signed_in_december_machine(507, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // (1) First load fails: standalone Error with no blocks and no About.
+        let dec_open = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let dec_gen = dec_open["generation"].as_u64().unwrap();
+        let prep1 = dec_open["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err1 = deliver_granted_reply(machine, owner, src, &prep1, 910, 100, Err("unreachable"), &live_keep);
+        let show1 = err1["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj1 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show1["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj1["projection"]["status"], "error");
+        assert_eq!(proj1["projection"]["view"]["status"], "error");
+        assert_eq!(proj1["projection"]["view"]["status_message"], december::ERROR_MESSAGE);
+        assert!(proj1["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert!(proj1["projection"]["view"]["about"].is_null());
+
+        // (2) Subsequent refresh succeeds: Ready with figures and no error notice.
+        let ref2 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep2 = ref2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &prep2, 911, 120, Ok((st_sum, bd_sum)), &live_keep);
+        let lb_prep = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, sample_december_lookback(2, false, 0, 0, 0));
+        let lb_done = deliver_granted_reply(machine, owner, src, &lb_prep, 912, 130, Ok((st_lb, bd_lb)), &live_keep);
+        let show2 = lb_done["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "ready").unwrap();
+        let proj2 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show2["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj2["projection"]["view"]["status"], "ready");
+        assert!(!proj2["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert!(!proj2["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::ERROR_MESSAGE));
+
+        // (3) Failed background refresh keeps figures and prepends ERROR_MESSAGE once at notices[0].
+        let ref3 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep3 = ref3["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err3 = deliver_granted_reply(machine, owner, src, &prep3, 913, 150, Err("unreachable"), &live_keep);
+        let show3 = err3["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj3 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show3["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj3["projection"]["status"], "error");
+        assert_eq!(proj3["projection"]["view"]["status"], "ready");
+        assert!(!proj3["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        let notices3 = proj3["projection"]["view"]["notices"].as_array().unwrap();
+        assert_eq!(notices3[0], december::ERROR_MESSAGE);
+        assert_eq!(notices3.iter().filter(|n| *n == december::ERROR_MESSAGE).count(), 1);
+
+        // (4) Failed forced refresh still keeps figures and still emits ERROR_MESSAGE exactly once.
+        let ref4 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": true, "live": live_keep,
+        })).unwrap();
+        let prep4 = ref4["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err4 = deliver_granted_reply(machine, owner, src, &prep4, 914, 170, Err("unreachable"), &live_keep);
+        let show4 = err4["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj4 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show4["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj4["projection"]["view"]["status"], "ready");
+        assert!(!proj4["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        let notices4 = proj4["projection"]["view"]["notices"].as_array().unwrap();
+        assert_eq!(notices4[0], december::ERROR_MESSAGE);
+        assert_eq!(notices4.iter().filter(|n| *n == december::ERROR_MESSAGE).count(), 1);
+
+        // (5) Recovery refresh clears ERROR_MESSAGE and keeps figures.
+        let ref5 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": true, "live": live_keep,
+        })).unwrap();
+        let prep5 = ref5["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum2, bd_sum2) = done_reply!(backend, account, 7, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let after_sum2 = deliver_granted_reply(machine, owner, src, &prep5, 915, 190, Ok((st_sum2, bd_sum2)), &live_keep);
+        let lb_prep2 = after_sum2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_lb2, bd_lb2) = done_reply!(backend, account, 7, sample_december_lookback(3, false, 0, 0, 0));
+        let lb_done2 = deliver_granted_reply(machine, owner, src, &lb_prep2, 916, 200, Ok((st_lb2, bd_lb2)), &live_keep);
+        let show5 = lb_done2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "ready").unwrap();
+        let proj5 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show5["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj5["projection"]["view"]["status"], "ready");
+        assert!(!proj5["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::ERROR_MESSAGE));
+
+        // (6) Failed refresh followed by hide clears view (kept figures never survive hide/withdrawal).
+        let ref6 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep6 = ref6["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let _ = deliver_granted_reply(machine, owner, src, &prep6, 917, 220, Err("unreachable"), &live_keep);
+        let hid = stats_step_json(json!({"step": "hide", "owner": owner, "source": src})).unwrap();
+        let hid_show = hid["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "cleared").unwrap();
+        let proj6 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": hid["generation"], "sequence": hid_show["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert!(proj6["projection"]["view"].is_null());
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        drop(guard);
     }
 }
