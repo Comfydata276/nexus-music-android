@@ -1789,4 +1789,130 @@ class StatsReadQueueTest {
             adapter?.shutdown()
         }
     }
+
+    /**
+     * PHONE-S5-FOLLOW Item B(i) (R-PS5 round 2): backgrounding straight after a foreground sign-in
+     * must retire the prefetch-only owner so an in-flight Summary cannot trigger follow-on stats
+     * reads (/events/lookback or /events/overview) while paused.
+     */
+    @Test
+    fun backgroundAfterForegroundSignInRetiresPrefetchAndSendsNoFollowOnReadsWhilePaused() {
+        val graph = makeGraph()
+        val summaryArrived = CountDownLatch(1)
+        val releaseSummary = CountDownLatch(1)
+        val heldFirstSummary = AtomicBoolean(true)
+        val followOnReads = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (heldFirstSummary.compareAndSet(true, false)) {
+                        summaryArrived.countDown()
+                        releaseSummary.await(10, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback", "/nexus/api/events/overview" -> {
+                    followOnReads.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if (request.url.encodedPath == "/nexus/api/events/lookback") {
+                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                        else standIn.feature("lookback", day = day)
+                    } else {
+                        standIn.feature("overview")
+                    }
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = true
+            standIn.account = 51
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            // Foreground sign-in starts Today prefetch Summary; before it answers, user backgrounds.
+            assertTrue("startup prefetch summary reached wire", summaryArrived.await(10, TimeUnit.SECONDS))
+            graph.resumed.value = false
+            // Allow Graph.resumed collector to call appBackgrounded() before releasing Summary.
+            Thread.sleep(150)
+            releaseSummary.countDown()
+
+            // Wait while paused: completing the Summary must NOT launch follow-on lookback/overview reads.
+            Thread.sleep(500)
+            assertEquals(
+                "Backgrounding after foreground sign-in must send no follow-on prefetch reads while paused",
+                0,
+                followOnReads.get(),
+            )
+        } finally {
+            releaseSummary.countDown()
+        }
+    }
+
+    /**
+     * PHONE-S5-FOLLOW Item B(ii) (R-PS5 round 2): signing out and back in to the same account
+     * without ever opening Your stats must retire the prefetch-only owner on sign-out so the
+     * second foreground sign-in still gets its warm-up prefetch.
+     */
+    @Test
+    fun signOutAndBackInWithoutOpeningStatsStillGetsNextWarmUpPrefetch() {
+        val graph = makeGraph()
+        val statsSummaryCalls = AtomicInteger(0)
+        val lookbackCalls = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsSummaryCalls.incrementAndGet()
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    lookbackCalls.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        graph.resumed.value = true
+        standIn.account = 52
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("first verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+        // First foreground sign-in completes warm-up prefetch without ever opening Your stats.
+        found("first warm-up prefetch completed") {
+            Unit.takeIf { statsSummaryCalls.get() >= 1 && lookbackCalls.get() >= 2 }
+        }
+        val summaryAfterFirst = statsSummaryCalls.get()
+        val lookbackAfterFirst = lookbackCalls.get()
+
+        // Sign out without opening Your stats.
+        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        found("signed out") { Unit.takeIf { nexus.appSession.value == null && nexus.shown.value?.screen == "sign_in" } }
+        Thread.sleep(150)
+
+        // Sign back in to the same account in the foreground: must get a fresh warm-up prefetch.
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        found("second verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+        val secondPrefetchRan = awaitValue(seconds = 5) {
+            Unit.takeIf { statsSummaryCalls.get() > summaryAfterFirst && lookbackCalls.get() > lookbackAfterFirst }
+        }
+        assertNotNull(
+            "Second foreground sign-in after sign-out without opening Your stats must still run warm-up prefetch " +
+                "(summary $summaryAfterFirst -> ${statsSummaryCalls.get()}, lookback $lookbackAfterFirst -> ${lookbackCalls.get()})",
+            secondPrefetchRan,
+        )
+    }
 }
