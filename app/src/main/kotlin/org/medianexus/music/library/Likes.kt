@@ -213,9 +213,10 @@ class Likes(
             settledAt.values.removeAll { it < listAskedAt }
             listed = songs
             wholeHeard.value = true
-            // A song with a change still on its way keeps its place at the head: what the
-            // server listed was asked for before that change is settled.
-            justLiked.keys.retainAll { it !in songs || Item(StarTarget.SONG, it) in unsent }
+            // Keep a displayable copy for any song still shown but omitted from this server
+            // list (including one re-liked on a newer page after an unlike), and for any
+            // song with an in-flight change; release extra copies once listed or superseded.
+            justLiked.keys.retainAll { (it !in songs && shown(Item(StarTarget.SONG, it))) || Item(StarTarget.SONG, it) in unsent }
             publish()
         }
     }
@@ -249,15 +250,17 @@ class Likes(
      */
     private fun heardSongsLocked(songs: List<Song>, askedAt: Long) {
         val now = server.songs.toMutableSet()
+        val heldItems = if (justLiked.isEmpty()) emptyMap() else waiting()
         for (song in songs) {
             if (song.id.isEmpty()) continue
             val item = Item(StarTarget.SONG, song.id)
             if (outdated(item, askedAt)) continue
             if (song.starred != null) {
                 now += song.id
-                if (song.id !in listed && song.id !in justLiked) justLiked[song.id] = song.copy(queued = false)
+                if (song.id !in justLiked) justLiked[song.id] = song.copy(queued = false)
             } else {
                 now -= song.id
+                if (item !in unsent && item !in heldItems) justLiked.remove(song.id)
             }
             settledAt[item] = askedAt
         }
