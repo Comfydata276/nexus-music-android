@@ -1898,6 +1898,7 @@ class PlaybackService : MediaLibraryService() {
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
+        if (action.origin.local) cancelPendingSwipeStop()
         linkSide?.startAsked(ticket, action)
         val shared = era?.account?.sharingQueue ?: return
         pendingQueueStart = shared.atPress(action)?.let { ticket to it }
@@ -1937,7 +1938,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
-        cancelPendingSwipeStop()
+        if (action.kind == PlaybackPress.Kind.Start || action.kind == PlaybackPress.Kind.Pickup) cancelPendingSwipeStop()
         journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
         linkSide?.localPress(action)
