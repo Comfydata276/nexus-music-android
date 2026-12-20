@@ -296,4 +296,41 @@ class SongFetchTest {
         assertFalse(part.exists())
         assertFalse("a called-off fetch must not recreate its resume record", meta.exists())
     }
+
+    @Test
+    fun aConnectionDroppedPartWayWithoutBeingCalledOffKeepsItsResumeRecord() {
+        val part = File(catalogue.dir, SongFetch.partName("tr-1.flac"))
+        val meta = File(catalogue.dir, SongFetch.metaName("tr-1.flac"))
+        val modified = "Mon, 23 Nov 2026 07:57:08 GMT"
+        val cutAt = 150_000
+        GatedServer().use { gated ->
+            val gate = GatedServer.Gate()
+            gated.handler = { GatedServer.file(it, file, modified, hold = cutAt to gate) }
+            val drop = Thread {
+                gate.awaitReached()
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (part.length() < cutAt && System.nanoTime() < deadline) Thread.yield()
+                gate.dropHere()
+            }
+            drop.start()
+            try {
+                fetcher(calledOff = { false }).fetch(song, SavedForm(0, "flac"), gated.url("/rest/stream?id=${song.id}"))
+                fail("dropped connection")
+            } catch (e: DownloadFailure) {
+                assertTrue(e.network)
+            } finally {
+                drop.join()
+            }
+            assertFalse(catalogue.has(song.id))
+            assertTrue(part.isFile)
+            assertEquals(cutAt.toLong(), part.length())
+            assertTrue(meta.isFile)
+            assertTrue("synced checkpoint was written: ${meta.readText()}", "\"synced\":$cutAt" in meta.readText())
+            // Resuming asks only for the rest and finishes the whole song.
+            gated.handler = { GatedServer.file(it, file, modified) }
+            fetcher(calledOff = { false }).fetch(song, SavedForm(0, "flac"), gated.url("/rest/stream?id=${song.id}"))
+            assertEquals("bytes=$cutAt-", gated.asked.last().headers["range"])
+            assertArrayEquals(file, catalogue.fileOf(song.id)!!.readBytes())
+        }
+    }
 }
