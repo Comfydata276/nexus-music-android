@@ -164,7 +164,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
         return if (place != null && place.shape == shape && place.sharingEpoch == saved.sharingEpoch && place.cursor in saved.order.indices) {
             saved.copy(
                 cursor = place.cursor, position = place.position, stamp = maxOf(saved.stamp, place.stamp),
-                taken = place.taken, sharingClaim = place.sharingClaim,
+                taken = place.taken,
+                sharingClaim = if (place.taken == null && place.linkMark == null) place.sharingClaim else null,
             )
         } else {
             saved

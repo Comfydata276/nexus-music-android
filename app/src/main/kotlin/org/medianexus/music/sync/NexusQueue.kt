@@ -424,7 +424,7 @@ internal class NexusQueue(
             choice = id
             lastSend = Long.MIN_VALUE
             next
-        } else saved.claimInGeneration(generation)
+        } else if (saved.taken == null) saved.claimInGeneration(generation) else null
 
         if (turn == null) {
             val waiting = session?.owner == owner && claim != null && claim.owner == owner &&
