@@ -1825,8 +1825,11 @@ fn check_projection(check: ProjectionCheck, month: Option<String>) -> Result<Val
             return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
         }
         let is_current = month.is_none();
-        if is_current && state.queue.generation() != generation {
+        if state.queue.generation() != generation {
             let current_gen = state.queue.generation();
+            if !is_current {
+                return Ok(envelope_allowed(owner.id, source, current_gen, false, Vec::new()));
+            }
             return Ok(json!({
                 "owner": owner.id, "source": source, "generation": current_gen,
                 "allowed": false, "selected": state.queue.selected().is_some(), "effects": [],
