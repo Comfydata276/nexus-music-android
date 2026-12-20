@@ -1168,9 +1168,9 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 if state.saw_route_event || state.hidden || state.active_source.is_some()
                     || state.queue.selected().is_some() || state.prefetch_source.is_some()
                 {
-                    let gen = state.queue.generation();
+                    let current_gen = state.queue.generation();
                     let src = active_response_source(&state, 0);
-                    return Ok(envelope_allowed(owner.id, src, gen, false, Vec::new()));
+                    return Ok(envelope_allowed(owner.id, src, current_gen, false, Vec::new()));
                 }
                 let source = reg.alloc_source()?;
                 drop(reg);
@@ -1179,8 +1179,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let next = state.queue.generation() + 1;
                 let eff = state.queue.select(next, parsed.want);
                 let effects = collect_effects(&mut state, eff, Some(&parsed), parsed.want, 0, &[]);
-                let gen = state.queue.generation();
-                Ok(envelope_allowed(owner.id, source, gen, true, effects))
+                let current_gen = state.queue.generation();
+                Ok(envelope_allowed(owner.id, source, current_gen, true, effects))
             })
         }
         StatsStep::Want { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
@@ -1190,8 +1190,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) {
-                    let gen = state.queue.generation();
-                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
                 state.saw_route_event = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
@@ -1209,8 +1209,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     state.queue.select(next, fresh)
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
-                let gen = state.queue.generation();
-                Ok(envelope(owner.id, source, gen, effects))
+                let current_gen = state.queue.generation();
+                Ok(envelope(owner.id, source, current_gen, effects))
             })
         }
         StatsStep::Restore { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
@@ -1220,8 +1220,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) {
-                    let gen = state.queue.generation();
-                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
                 state.saw_route_event = true;
                 state.attached_once = true;
@@ -1235,8 +1235,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let next = state.queue.generation() + 1;
                 let eff = state.queue.restore(next, fresh);
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
-                let gen = state.queue.generation();
-                Ok(envelope(owner.id, source, gen, effects))
+                let current_gen = state.queue.generation();
+                Ok(envelope(owner.id, source, current_gen, effects))
             })
         }
         StatsStep::Hide { owner: owner_id, source } => {
@@ -1245,16 +1245,16 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             };
             let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active_source != Some(source) {
-                let gen = state.queue.generation();
-                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                let current_gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.saw_route_event = true;
             state.hidden = true;
             let next = state.queue.generation() + 1;
             let eff = state.queue.hide(next);
             let effects = collect_effects(&mut state, eff, None, None, 0, &[]);
-            let gen = state.queue.generation();
-            Ok(envelope(owner.id, source, gen, effects))
+            let current_gen = state.queue.generation();
+            Ok(envelope(owner.id, source, current_gen, effects))
         }
         StatsStep::Boundary { machine, owner: owner_id, source, generation, offline_here, published_scope, check_published, live } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
@@ -1263,8 +1263,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) || state.hidden {
-                    let gen = state.queue.generation();
-                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
@@ -1278,8 +1278,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     state.queue.boundary(generation, fresh)
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
-                let gen = state.queue.generation();
-                Ok(envelope(owner.id, source, gen, effects))
+                let current_gen = state.queue.generation();
+                Ok(envelope(owner.id, source, current_gen, effects))
             })
         }
         StatsStep::Refresh { machine, owner: owner_id, source, generation, force, offline_here, published_scope, check_published, live } => {
@@ -1289,8 +1289,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) || state.hidden {
-                    let gen = state.queue.generation();
-                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
@@ -1306,8 +1306,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     state.queue.refresh(generation, force)
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
-                let gen = state.queue.generation();
-                Ok(envelope(owner.id, source, gen, effects))
+                let current_gen = state.queue.generation();
+                Ok(envelope(owner.id, source, current_gen, effects))
             })
         }
         StatsStep::Reset { owner: owner_id, source } => {
@@ -1316,27 +1316,27 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             };
             let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active_source != Some(source) {
-                let gen = state.queue.generation();
-                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                let current_gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.saw_route_event = true;
             let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
             let next = state.queue.generation() + 1;
             let eff = state.queue.select(next, None);
             let effects = collect_effects(&mut state, eff, None, None, 0, &extra_revokes);
-            let gen = state.queue.generation();
-            Ok(envelope(owner.id, source, gen, effects))
+            let current_gen = state.queue.generation();
+            Ok(envelope(owner.id, source, current_gen, effects))
         }
         StatsStep::Close { owner: owner_id, source } => {
             let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                 return Ok(envelope(owner_id, source, 0, Vec::new()));
             };
-            let (gen, effects, drained) = {
+            let (current_gen, effects, drained) = {
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 // A stale close cannot detach a newer subscriber.
                 if state.active_source != Some(source) {
-                    let gen = state.queue.generation();
-                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
                 state.saw_route_event = true;
                 state.active_source = None;
@@ -1348,7 +1348,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 (state.queue.generation(), effects, state.is_drained())
             };
             maybe_reap_owner(&owner, drained);
-            Ok(envelope(owner.id, source, gen, effects))
+            Ok(envelope(owner.id, source, current_gen, effects))
         }
         StatsStep::Admit { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
@@ -1357,12 +1357,12 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
-                    let gen = state.queue.generation();
-                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 };
                 if state.attempts.get(&(call_id, attempt)).is_some_and(|a| a.withdrawn) {
-                    let gen = state.queue.generation();
-                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
@@ -1376,9 +1376,9 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     }
                 }
                 let effects = collect_effects(&mut state, perm.effects, sample, fresh, now_ms, &[]);
-                let gen = state.queue.generation();
+                let current_gen = state.queue.generation();
                 let src = active_response_source(&state, source);
-                Ok(envelope_allowed(owner.id, src, gen, perm.allowed, effects))
+                Ok(envelope_allowed(owner.id, src, current_gen, perm.allowed, effects))
             })
         }
         StatsStep::NoRoom { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1386,11 +1386,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (gen, src, effects, drained) = {
+                let (current_gen, src, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
-                        let gen = state.queue.generation();
-                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                        let current_gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                     };
                     if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
                         a.driver_finished = true;
@@ -1408,7 +1408,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, gen, effects))
+                Ok(envelope(owner.id, src, current_gen, effects))
             })
         }
         StatsStep::DriverDone { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, status, body, transport, offline_here, published_scope, check_published, live } => {
@@ -1416,11 +1416,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (gen, src, effects, drained) = {
+                let (current_gen, src, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
-                        let gen = state.queue.generation();
-                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                        let current_gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                     };
                     if state.prefetch_call_id == Some(call_id) {
                         state.prefetch_call_id = None;
@@ -1447,7 +1447,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, gen, effects))
+                Ok(envelope(owner.id, src, current_gen, effects))
             })
         }
         StatsStep::TransportEnded { machine, ask, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1455,15 +1455,15 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (gen, src, effects, drained) = {
+                let (current_gen, src, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     // Require matching granted ask identity; ignore cleanup of any denied/replaced ask.
                     let matched = state.attempts.get(&(call_id, attempt))
                         .filter(|a| a.granted_ask == Some(ask) && !a.wire_finished)
                         .map(|a| a.call);
                     let Some(call) = matched else {
-                        let gen = state.queue.generation();
-                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                        let current_gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                     };
                     if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
                         a.wire_finished = true;
@@ -1481,7 +1481,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, gen, effects))
+                Ok(envelope(owner.id, src, current_gen, effects))
             })
         }
         StatsStep::Installable { owner: owner_id, token, due_ms } => {
@@ -1490,16 +1490,16 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             };
             let state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
             let allowed = state.queue.installable(Wake { token, due_ms });
-            let gen = state.queue.generation();
+            let current_gen = state.queue.generation();
             let src = active_response_source(&state, 0);
-            Ok(envelope_allowed(owner.id, src, gen, allowed, Vec::new()))
+            Ok(envelope_allowed(owner.id, src, current_gen, allowed, Vec::new()))
         }
         StatsStep::Timer { machine, owner: owner_id, source, token, now_ms, offline_here, published_scope, check_published, live } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (gen, src, effects, drained) = {
+                let (current_gen, src, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.active_timer == Some(token) {
                         state.active_timer = None;
@@ -1514,7 +1514,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, gen, effects))
+                Ok(envelope(owner.id, src, current_gen, effects))
             })
         }
         StatsStep::Candidates { owner: owner_id, source, revision } => {
@@ -1523,8 +1523,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             };
             let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active_source != Some(source) || state.hidden || revision < state.candidates_rev {
-                let gen = state.queue.generation();
-                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                let current_gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.candidates_rev = revision;
             let version = state.version;
@@ -1538,8 +1538,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             } else {
                 Vec::new()
             };
-            let gen = state.queue.generation();
-            Ok(envelope(owner.id, source, gen, effects))
+            let current_gen = state.queue.generation();
+            Ok(envelope(owner.id, source, current_gen, effects))
         }
         StatsStep::Project { machine, owner: owner_id, source, generation, sequence, revision, browse, artists, albums, playlists, offline_here, published_scope, check_published, live } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
@@ -1548,8 +1548,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) || state.hidden || state.closed {
-                    let gen = state.queue.generation();
-                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": gen, "effects": [], "projection": Value::Null}));
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "effects": [], "projection": Value::Null}));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
@@ -1634,8 +1634,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) || state.hidden || state.closed {
-                    let gen = state.queue.generation();
-                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": gen, "allowed": false, "effects": [], "filters": Value::Null}));
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
@@ -1681,8 +1681,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.active_source != Some(source) || state.hidden || state.closed {
-                    let gen = state.queue.generation();
-                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                    let current_gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
                 let parsed = resolve_live(owner.account, snap.access, live.as_ref());
                 let (sample, fresh) = match &parsed {
