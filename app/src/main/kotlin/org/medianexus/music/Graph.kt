@@ -815,7 +815,9 @@ class Graph(
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         scope.launch {
             resumed.drop(1).distinctUntilChanged().collect { inFront ->
-                if (inFront) nexus?.listening?.appForegrounded() else nexus?.listening?.appBackgrounded()
+                // Hide immediately on background; visible StatsPage authorizes its own restore
+                // (so returning while Now Playing or another route covers it sends no stats reads).
+                if (!inFront) nexus?.listening?.appBackgrounded()
             }
         }
         // Calendar / zone / clock changes re-evaluate any visible stats period immediately.

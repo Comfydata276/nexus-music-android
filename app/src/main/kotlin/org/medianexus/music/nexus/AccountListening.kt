@@ -578,13 +578,6 @@ internal class AccountListening(
 
     fun appBackgrounded() { hide() }
 
-    fun appForegrounded() {
-        val period = synchronized(routeLock) { activePeriod } ?: return
-        if (synchronized(routeLock) { activeOwner != 0L && !activeVisible }) {
-            restore(period, latestCandidates)
-        }
-    }
-
     fun accessChanged() { boundary() }
 
     fun sessionChanged(session: AppSession?) {
