@@ -93,6 +93,7 @@ import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Http
 import org.medianexus.music.library.columns
 import org.medianexus.music.net.Song
+import org.medianexus.music.sync.NexusQueue
 
 internal fun canStartLinkedPlayback(
     inCall: Boolean, visible: Boolean, foregroundPlayback: Boolean, heldPeerPause: Boolean,
@@ -415,7 +416,18 @@ class PlaybackService : MediaLibraryService() {
             chosen = ::queueStartChosen,
             // (Carried on with while it is already playing, nothing starts: the request ends
             // `dropped`, its tap timing nothing; otherwise `loaded`, as a start's.)
-            carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
+            carried = { ticket ->
+                val resume = pendingResume?.takeIf { it.ticket == ticket }
+                if (resume != null) pendingResume = null
+                if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else {
+                    linkSide?.startLoaded(ticket)
+                    if (resume != null && Choices.stands(ticket)) {
+                        claimQueue(resume.action, keepOffer = false, resume = resume)
+                        main.removeCallbacks(keepAfterPress)
+                        main.post(keepAfterPress)
+                    }
+                }
+            },
         )
         player.observeTransport = ::observeTransport
         player.pressed = { playing ->
@@ -1897,6 +1909,15 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private var queueSharingClaim: SavedSharingClaim? = null
+    // A cold Play can precede the account itself. Keep its time even in that case.
+    private class ResumePress(val ticket: Long, val action: PlaybackPress, shared: NexusQueue?) {
+        private val at = System.currentTimeMillis() / 1000
+        private val elapsed = android.os.SystemClock.elapsedRealtime()
+        private val attached = shared != null
+        private val press = shared?.atPress(action)
+        fun forQueue(queue: NexusQueue) = if (attached) press else queue.atPress(action)?.let { NexusQueue.Press(action, at, elapsed, it.seen) }
+    }
+    private var pendingResume: ResumePress? = null
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
@@ -1937,7 +1958,9 @@ class PlaybackService : MediaLibraryService() {
      * sleep timer, the sound taken away, similar songs arriving, another device's queue put
      * in the player, the last run's queue put back.
      */
-    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
+    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) = claimQueue(action, keepOffer, null)
+
+    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean, resume: ResumePress?) {
         if (!action.origin.local) return
         cancelPendingSwipeStop()
         journalPeerEntry = null
@@ -1951,7 +1974,7 @@ class PlaybackService : MediaLibraryService() {
         queueRevision++
         val account = era?.account ?: return
         queueSharingClaim = null
-        account.sharingQueue?.let { it.claimed(it.atPress(action), keepOffer) }
+        account.sharingQueue?.let { it.claimed(if (resume == null) it.atPress(action) else resume.forQueue(it), keepOffer) }
         val step = account.queueStep ?: return
         // What another device was playing was offered as the newer of the two, which it has
         // just stopped being: the person has acted past that offer.
@@ -3601,7 +3624,11 @@ class PlaybackService : MediaLibraryService() {
             // dropped (order of choices).
             val place = if (isForPlayback) Choices.take() else null
             // One-host mode: its own ticket, from this press to the saved queue going back in.
-            place?.let { linkSide?.resumeAsked(it) }
+            if (place != null) {
+                linkSide?.resumeAsked(place)
+                val action = PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), pressOrigin(controller, callerOf(mediaSession, controller)))
+                pendingResume = ResumePress(place, action, era?.account?.sharingQueue)
+            }
             return scope.future {
                 // (Answered, its ticket ends `loaded` when Media3 hands the saved queue back to
                 // the player (`carried`); failed or overtaken, it ends here, `dropped`.)
@@ -3609,6 +3636,7 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
+                    if (failed && pendingResume?.ticket == place) pendingResume = null
                     place?.let { linkSide?.startEnded(it, failed) }
                     request?.let { requestEnded(it, failed) }
                 }
