@@ -682,7 +682,7 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val car = graph.car.protection.value
-        if (Recovery.carriesOnWhenSwipedAway(car.inCharge)) {
+        if (Recovery.carriesOnWhenSwipedAway(car.inCharge) || callback.hasPendingMediaKey()) {
             swipeStopReady = true
             pendingSwipeStop?.let(main::removeCallbacks)
             pendingSwipeStop = null
@@ -3156,10 +3156,17 @@ class PlaybackService : MediaLibraryService() {
             mediaKeyPlays.clear()
         }
 
+        fun hasPendingMediaKey(): Boolean = mediaKeyPlays.isNotEmpty()
+
         private fun reserveMediaKey(legacyToggle: Boolean) {
             val token = playGate.playAsked()
             mediaKeyPlays += token
-            val dispatched = Runnable { if (mediaKeyPlays.remove(token)) playGate.playSettled(token) }
+            val dispatched = Runnable {
+                if (mediaKeyPlays.remove(token)) {
+                    playGate.playSettled(token)
+                    if (swipeStopReady) finishSwipeStop(swipeStopGeneration)
+                }
+            }
             // This callback runs just before Media3 interprets the key on this looper. Its
             // command can belong to a different controller, and some keys yield no Play
             // command. A command it accepts takes its own reservation before preparation.
