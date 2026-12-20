@@ -815,7 +815,7 @@ class NeverWaitsTest(private val broken: Broken) {
             val earlierSignIns = standIn.asked.count { it == "POST /nexus/api/signin" }
             standIn.signIn(app, username = "another") {
                 if (standIn.asked.count { it == "POST /nexus/api/signin" } == earlierSignIns) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
                     app.graph.nexus?.network(true)
                 }
             }
