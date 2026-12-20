@@ -248,6 +248,8 @@ pub(crate) struct LiveRoute {
     pub(crate) offset_min: i32,
     #[serde(default)]
     pub(crate) span: Option<OverviewSpan>,
+    #[serde(default)]
+    pub(crate) opening_visit: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -300,6 +302,17 @@ enum StatsStep {
         signed_in: bool,
         #[serde(default)]
         offline_here: bool,
+    },
+    DecemberEntry {
+        machine: u64,
+        utc_ms: i64,
+        offset_min: i32,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
     },
     Attach {
         machine: u64,
@@ -1110,6 +1123,9 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
             Ok(with_machine_access(machine, offline_here, None, false, |snap| {
                 json!({"words": blocked_status_words(&snap, signed_in, offline_here)})
             }))
+        }
+        StatsStep::DecemberEntry { .. } => {
+            Ok(json!({"kind": "hidden", "next_boundary_ms": Value::Null}))
         }
         StatsStep::Attach { machine, offline_here, published_scope, check_published } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
@@ -2316,5 +2332,576 @@ mod tests {
             "now_ms": 120, "transport": "stopped", "live": Value::Null,
         })).unwrap();
         let _ = (&guard, backend, account);
+    }
+
+    fn signed_in_december_machine(
+        account_id: u64,
+        lookback_cap: bool,
+        choosing: bool,
+        initial_recording: nexus_core::nexus::events::recap::Recording,
+    ) -> (MachineGuard, nexus_core::nexus::proto::BackendId, nexus_core::nexus::account::AccountId, Value) {
+        use nexus_core::nexus::account::{AccountId, Session, SessionId};
+        use nexus_core::nexus::client::{AnswerBody, App, Client, Do, Given, Happened, Kept, Random, RecapInput, Saved};
+        use nexus_core::nexus::events::{lookback, recap};
+        use nexus_core::nexus::proto::{BackendId, Hello, SPEAKS, Version as ProtoVersion};
+
+        let backend = BackendId::from_bytes([7; 16]);
+        let account = AccountId::new(account_id).unwrap();
+        let mut client = Client::default();
+        let given = Given { now_ms: 1_798_855_200_000, local_offset_minutes: 600, random: Some(Random::new([3; 32])) };
+        let app = App {
+            version: ProtoVersion::parse("0.9.25").unwrap(),
+            device_name: account::Name::new("Phone").unwrap(),
+            kind: account::DeviceKind::Phone,
+        };
+        let saved = Saved {
+            nexus: "https://nexus.example.org".into(),
+            backend_id: backend.to_hex(),
+            account,
+            email: "a@example.org".into(),
+            name: "Ada".into(),
+            device: 1,
+            restore: 1,
+            life: 1,
+            change: 1,
+            session: Some(Session::from_bytes([9; 32])),
+            sign_out: Some(account::SignOutNote {
+                session: SessionId::new(11).unwrap(),
+                secret: account::SignOutSecret::from_bytes([5; 32]),
+            }),
+            music: None,
+            notice: None,
+            notice_version: 0,
+            prior_notice_version: 0,
+        };
+        let things = client.start(app, Kept { saved: Some(saved), ..Default::default() }, &given);
+        let _ = client.happened(Happened::Recap(RecapInput::Enable), &given);
+        let hello_ask = things.iter().find_map(|d| match d {
+            Do::Ask(ask) if ask.url.ends_with("/nexus/api/hello") => Some(ask.id),
+            _ => None,
+        }).unwrap();
+        let mut caps = vec!["accounts", stats::CAPABILITY, recap::CAPABILITY, recap::NOTICE_CAPABILITY];
+        if lookback_cap {
+            caps.push(lookback::CAPABILITY);
+        }
+        if choosing {
+            caps.push(recap::CHOICE_CAPABILITY);
+        }
+        let hello = Hello::new(ProtoVersion::parse("0.2.0").unwrap(), backend, SPEAKS, &caps).unwrap();
+        let after_hello = client.happened(
+            Happened::Answered {
+                ask: hello_ask,
+                status: 200,
+                body: AnswerBody::new(hello.to_json().into_bytes()).with_backend(Some(backend)),
+            },
+            &given,
+        );
+        if choosing {
+            let choice_ask = after_hello.iter().find_map(|d| match d {
+                Do::Ask(ask) if ask.url.ends_with(recap::CHOICE_PATH) => Some(ask.id),
+                _ => None,
+            }).expect("expected initial recap choice read");
+            let version = if initial_recording == recap::Recording::Accepted { recap::NOTICE_VERSION } else { 0 };
+            let (st, bd) = done_reply!(
+                backend,
+                account,
+                1,
+                recap::RecapState { version, account_full: false, recording: initial_recording, in_comparisons: true }
+            );
+            let _ = client.happened(
+                Happened::Answered {
+                    ask: choice_ask,
+                    status: st,
+                    body: AnswerBody::new(bd.into_bytes()).with_backend(Some(backend)),
+                },
+                &given,
+            );
+        } else {
+            let notice_ask = after_hello.iter().find_map(|d| match d {
+                Do::Ask(ask) if ask.url.ends_with(recap::NOTICE_PATH) => Some(ask.id),
+                _ => None,
+            }).expect("expected initial recap notice read");
+            let version = if matches!(initial_recording, recap::Recording::Accepted | recap::Recording::On) {
+                recap::NOTICE_VERSION
+            } else {
+                0
+            };
+            let (st, bd) = done_reply!(
+                backend,
+                account,
+                1,
+                recap::NoticeStatus { version, account_full: false }
+            );
+            let _ = client.happened(
+                Happened::Answered {
+                    ask: notice_ask,
+                    status: st,
+                    body: AnswerBody::new(bd.into_bytes()).with_backend(Some(backend)),
+                },
+                &given,
+            );
+        }
+        let scope = client.app_session().unwrap().scope;
+        let scope_wire = json!({
+            "generation": scope.generation,
+            "backend": scope.backend.to_hex(),
+            "account": scope.account.get(),
+            "session": scope.session.get(),
+            "restore": scope.restore,
+            "life": scope.life,
+        });
+        let machine = crate::client::test_insert_machine(client);
+        (MachineGuard(machine), backend, account, scope_wire)
+    }
+
+    fn live_december(utc_ms: i64, offset_min: i32, opening_visit: bool) -> Value {
+        json!({
+            "page": "december",
+            "utc_ms": utc_ms,
+            "offset_min": offset_min,
+            "opening_visit": opening_visit,
+        })
+    }
+
+    fn sample_december_lookback(plays: u64, two_days: bool, short_heard: u64, unknown_heard: u64, unreadable: u64) -> lookback::Lookback {
+        let d1 = lookback::LocalDate::parse("2026-12-01").unwrap();
+        let d2 = lookback::LocalDate::parse("2026-12-08").unwrap();
+        let mut by_hour = [0u64; 24];
+        let mut by_hour_heard_ms = [0u64; 24];
+        let mut by_weekday = [0u64; 7];
+        let mut by_weekday_heard_ms = [0u64; 7];
+        let days = if plays == 0 {
+            Vec::new()
+        } else if two_days && plays >= 2 {
+            by_hour[7] = 1;
+            by_hour_heard_ms[7] = 30_000;
+            by_hour[19] = plays - 1;
+            by_hour_heard_ms[19] = (plays - 1) * 45_000;
+            by_weekday[1] = plays;
+            by_weekday_heard_ms[1] = 30_000 + (plays - 1) * 45_000;
+            vec![
+                lookback::DayTotal { date: d1, plays: 1, heard_ms: 30_000 },
+                lookback::DayTotal { date: d2, plays: plays - 1, heard_ms: (plays - 1) * 45_000 },
+            ]
+        } else {
+            by_hour[7] = plays;
+            by_hour_heard_ms[7] = plays * 30_000;
+            by_weekday[1] = plays;
+            by_weekday_heard_ms[1] = plays * 30_000;
+            vec![lookback::DayTotal { date: d1, plays, heard_ms: plays * 30_000 }]
+        };
+        let heard_ms: u64 = days.iter().map(|d| d.heard_ms).sum();
+        lookback::Lookback {
+            first_ms: (plays > 0).then_some(1_796_074_920_000),
+            rule: lookback::CountRule::Heard30s,
+            starts: plays + short_heard + unknown_heard,
+            plays,
+            heard_ms,
+            short_heard,
+            unknown_heard,
+            unreadable_rows_scanned: unreadable,
+            fallback_local_plays: 0,
+            estimated_offset_min: None,
+            unique_songs: if plays > 0 { 1 } else { 0 },
+            unique_artists: if plays > 0 { 1 } else { 0 },
+            unique_albums: if plays > 0 { 1 } else { 0 },
+            unique_playlists: if plays > 0 { 1 } else { 0 },
+            unique_genres: if plays > 0 { 1 } else { 0 },
+            songs: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "song-1".into(), name: "Glass Lantern".into(), detail: "Lantern Crew".into(),
+                    album: "Harbour Lights".into(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            artists: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "art-stale".into(), name: "Lantern Crew".into(), detail: String::new(),
+                    album: String::new(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            albums: Vec::new(),
+            playlists: if plays > 0 {
+                vec![lookback::Rank {
+                    key: "pl-1".into(), name: "Night Drive".into(), detail: String::new(),
+                    album: String::new(), plays, heard_ms,
+                }]
+            } else { Vec::new() },
+            genres: Vec::new(),
+            first_play: (plays > 0).then(|| lookback::FirstPlay {
+                song_id: "song-1".into(), title: "Glass Lantern".into(), artist: "Lantern Crew".into(),
+                album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
+                local_date: d1, local_hour: 7, local_minute: 42, local_estimated: false,
+            }),
+            days,
+            by_hour_plays: by_hour,
+            by_hour_heard_ms,
+            by_weekday_plays: by_weekday,
+            by_weekday_heard_ms,
+        }
+    }
+
+    #[test]
+    fn december_bridge_projects_all_view_fields_and_posts_only_heard_30s_with_busy_and_no_room() {
+        use nexus_core::nexus::events::{december, recap};
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _scope) = signed_in_december_machine(501, true, true, recap::Recording::On);
+        let machine = guard.0;
+
+        // Before noon: hidden with exact noon next_boundary_ms.
+        let before = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS - 1_000, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(before["kind"], "hidden");
+        assert_eq!(before["next_boundary_ms"], json!(NOON_MS as u64));
+
+        // At noon: shown with core's title and december2026 destination.
+        let shown = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(shown["kind"], "shown");
+        assert_eq!(shown["label"], december::TITLE);
+        assert_eq!(shown["destination"], "december2026");
+
+        // Prefetch must refuse December.
+        let pre = stats_step_json(json!({
+            "step": "prefetch", "machine": machine, "live": live_december(NOON_MS, 600, true),
+        })).unwrap();
+        assert_eq!(pre["allowed"], false);
+
+        // Attach and open December visit.
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+        let opened = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        assert_eq!(opened["selected"], true);
+        let loading_show = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        assert_eq!(loading_show["status"], "loading");
+        let proj_loading = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": loading_show["generation"], "sequence": loading_show["sequence"],
+            "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj_loading["projection"]["page"], "december");
+        assert_eq!(proj_loading["projection"]["view"]["status"], "loading");
+        assert!(proj_loading["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert_eq!(proj_loading["projection"]["view"]["about"], Value::Null);
+
+        // NoRoom schedules wait timer, then timer prepares Summary.
+        let p_sum0 = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let no_room = stats_step_json(json!({
+            "step": "no_room", "machine": machine, "owner": owner, "source": src,
+            "generation": p_sum0["generation"], "call": p_sum0["call"], "attempt": p_sum0["attempt"],
+            "now_ms": 100, "live": live_keep,
+        })).unwrap();
+        let wait_nr = no_room["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "wait").unwrap().clone();
+        let after_nr = stats_step_json(json!({
+            "step": "timer", "machine": machine, "owner": owner, "source": src,
+            "token": wait_nr["token"], "now_ms": wait_nr["due_ms"], "live": live_keep,
+        })).unwrap();
+        let p_sum = after_nr["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &p_sum, 8001, 500, Ok((st_sum, bd_sum)), &live_keep);
+
+        // Lookback POST must use heard_30s and 2026-12-01..2026-12-31, never stats/overview.
+        let p_lb0 = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_lb0["path"], lookback::PATH);
+        let req_body: Value = serde_json::from_str(p_lb0["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req_body["query"]["rule"], "heard_30s");
+        assert_eq!(req_body["query"]["from_date"], "2026-12-01");
+        assert_eq!(req_body["query"]["through_date"], "2026-12-31");
+        assert_eq!(req_body["query"]["fallback_offset_min"], 600);
+
+        // One Busy retry schedules wait timer, then succeeds.
+        let busy_reply = account::encode(&Reply::<lookback::Lookback>::Refused(Refusal::Busy {
+            retry_after_seconds: Some(account::Wait::new(1).unwrap()),
+        })).unwrap();
+        let busy_body = std::str::from_utf8(busy_reply.bytes()).unwrap().to_owned();
+        let after_busy = deliver_granted_reply(machine, owner, src, &p_lb0, 8002, 600, Ok((503, busy_body)), &live_keep);
+        let wait_busy = after_busy["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "wait").unwrap().clone();
+        let after_wait = stats_step_json(json!({
+            "step": "timer", "machine": machine, "owner": owner, "source": src,
+            "token": wait_busy["token"], "now_ms": wait_busy["due_ms"], "live": live_keep,
+        })).unwrap();
+        let p_lb = after_wait["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_lb["path"], lookback::PATH);
+
+        // Several plays + unreadable rows -> full verbatim DecemberView matching core::december::view.
+        let lb_many = sample_december_lookback(3, true, 0, 0, 2);
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, lb_many.clone());
+        let after_lb = deliver_granted_reply(machine, owner, src, &p_lb, 8003, 2_000, Ok((st_lb, bd_lb)), &live_keep);
+        let ready_show = after_lb["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let projected = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": ready_show["generation"], "sequence": ready_show["sequence"],
+            "revision": 0, "browse": 0,
+            "artists": [{"id": "art-resolved", "name": "Lantern Crew"}],
+            "albums": [],
+            "playlists": [{"id": "pl-1", "name": "Night Drive"}],
+            "live": live_keep,
+        })).unwrap();
+        let expected_cands = lookback::LibraryCandidates {
+            artists: &[lookback::ArtistCandidate { id: "art-resolved", name: "Lantern Crew" }],
+            albums: &[],
+            playlists: &[lookback::PlaylistCandidate { id: "pl-1", name: "Night Drive" }],
+        };
+        let expected_view = serde_json::to_value(december::view(
+            Some(&lb_many),
+            &expected_cands,
+            december::ViewState::ready(december::RecordingState::On, december::Policy::default()),
+        )).unwrap();
+        assert_eq!(projected["projection"]["view"], expected_view);
+        assert!(projected["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::UNREADABLE_HISTORY_NOTICE));
+
+        // Force-refresh through One play, 3 Empty variants, and Error (never substituting stale/zero).
+        let cases: Vec<(u64, lookback::Lookback, &str)> = vec![
+            (8, sample_december_lookback(1, false, 0, 0, 0), "ready"),
+            (9, sample_december_lookback(0, false, 0, 0, 0), "empty"),
+            (10, sample_december_lookback(0, false, 2, 0, 0), "empty"),
+            (11, sample_december_lookback(0, false, 0, 2, 0), "empty"),
+        ];
+        let mut ask_seq = 8010u64;
+        for (change, lb_case, expected_status) in cases {
+            let ref_out = stats_step_json(json!({
+                "step": "refresh", "machine": machine, "owner": owner, "source": src,
+                "generation": ready_show["generation"], "force": true, "live": live_keep,
+            })).unwrap();
+            let ps = ref_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+            let (ss, bs) = done_reply!(backend, account, change, StatsPage { starts: lb_case.starts, recent: vec![], next: None, account_revision: None });
+            let as_out = deliver_granted_reply(machine, owner, src, &ps, ask_seq, 3_000 + change * 100, Ok((ss, bs)), &live_keep);
+            ask_seq += 1;
+            let pl = as_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+            let (sl, bl) = done_reply!(backend, account, change, lb_case.clone());
+            let al_out = deliver_granted_reply(machine, owner, src, &pl, ask_seq, 3_050 + change * 100, Ok((sl, bl)), &live_keep);
+            ask_seq += 1;
+            let sh = al_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+            let pr = stats_step_json(json!({
+                "step": "project", "machine": machine, "owner": owner, "source": src,
+                "generation": sh["generation"], "sequence": sh["sequence"],
+                "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+            })).unwrap();
+            assert_eq!(pr["projection"]["view"]["status"], expected_status);
+        }
+
+        // Unreachable on a fresh visit shows error status with no blocks or about.
+        let reopen = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let p_err = reopen["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err_out = deliver_granted_reply(machine, owner, src, &p_err, 8999, 9_000, Err("unreachable"), &live_keep);
+        let err_show = err_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let pr_err = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": err_show["generation"], "sequence": err_show["sequence"],
+            "revision": 0, "browse": 0, "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(pr_err["projection"]["view"]["status"], "error");
+        assert!(pr_err["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert_eq!(pr_err["projection"]["view"]["about"], Value::Null);
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        let _ = (&guard, backend, account);
+    }
+
+    #[test]
+    fn december_consent_at_grant_blocks_switch_off_off_epoch_and_keeps_comparison_press_open() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000;
+        let (guard, backend, account, scope_wire) = signed_in_december_machine(502, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let given = json!({"now_ms": NOON_MS, "local_offset_minutes": 600, "random": null});
+
+        let entry = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry["kind"], "shown");
+
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // (a) Comparison-only press keeps December eligible and stats_write allowed.
+        let opened = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let prep1 = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let comp_out = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"recap_choose": {"press": "leave_comparisons"}}, "given": given}},
+        }));
+        let comp_ask = comp_out["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_register": {
+                "request": 1, "owner": owner, "source": src,
+                "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            },
+        }));
+        let post1 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"app_post": {
+                "request": 1, "scope": scope_wire, "path": prep1["path"], "body": prep1["body"],
+            }}, "given": given}},
+        }));
+        let ask1 = post1["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let granted1 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_write": {
+                "request": 1, "ask": ask1, "at_ms": 100,
+                "owner": owner, "source": src,
+                "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+                "now_ms": 100, "live": live_keep,
+            },
+        }));
+        assert_eq!(granted1["allowed"], true, "comparison-only press must keep December grant allowed: {granted1}");
+        // Finish comparison press and settle call 1.
+        let (st_c, bd_c) = done_reply!(backend, account, 2, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::On, in_comparisons: false,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"answered": {
+                "ask": comp_ask, "status": st_c, "body": bd_c, "backend": backend.to_hex(),
+            }}, "given": given}},
+        }));
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            "now_ms": 110, "transport": "stopped", "live": live_keep,
+        })).unwrap();
+        let _ = stats_step_json(json!({
+            "step": "transport_ended", "machine": machine, "ask": ask1, "owner": owner, "source": src,
+            "generation": prep1["generation"], "call": prep1["call"], "attempt": prep1["attempt"],
+            "now_ms": 111, "live": live_keep,
+        })).unwrap();
+
+        // (b) Pending SwitchOff (pressed) blocks stats_write before grant (zero wire send).
+        let open2 = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let prep2 = open2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_register": {
+                "request": 2, "owner": owner, "source": src,
+                "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+            },
+        }));
+        let post2 = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"app_post": {
+                "request": 2, "scope": scope_wire, "path": prep2["path"], "body": prep2["body"],
+            }}, "given": given}},
+        }));
+        let ask2 = post2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let off_out = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_off"}}, "given": given}},
+        }));
+        let off_ask = off_out["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let denied_pressed = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "stats_write": {
+                "request": 2, "ask": ask2, "at_ms": 200,
+                "owner": owner, "source": src,
+                "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+                "now_ms": 200, "live": live_keep,
+            },
+        }));
+        assert_eq!(denied_pressed["allowed"], false);
+        assert_eq!(denied_pressed["withdraw"], true);
+        assert_eq!(denied_pressed["selected"], false);
+        let entry_switching = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry_switching["kind"], "hidden");
+
+        // (c) Cut SwitchOff moves core to confirming: entry stays hidden.
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": machine,
+            "call": {"happened": {"event": {"failed": {
+                "ask": off_ask, "failure": {"how": "cut", "inside": true, "permission": false},
+            }}, "given": given}},
+        }));
+        let entry_confirming = stats_step_json(json!({
+            "step": "december_entry", "machine": machine, "utc_ms": NOON_MS, "offset_min": 600,
+        })).unwrap();
+        assert_eq!(entry_confirming["kind"], "hidden");
+
+        // (d) Off -> On bumps december_epoch so a restored visit (opening_visit=false) cannot revive.
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": prep2["generation"], "call": prep2["call"], "attempt": prep2["attempt"],
+            "now_ms": 210, "transport": "stopped", "live": Value::Null,
+        })).unwrap();
+        let (guard2, backend2, account2, _) = signed_in_december_machine(503, true, true, recap::Recording::On);
+        let m2 = guard2.0;
+        let att2 = stats_step_json(json!({"step": "attach", "machine": m2})).unwrap();
+        let o2 = att2["owner"].as_u64().unwrap();
+        let s2 = att2["source"].as_u64().unwrap();
+        let v_open = stats_step_json(json!({
+            "step": "restore", "machine": m2, "owner": o2, "source": s2, "live": live_open,
+        })).unwrap();
+        assert_eq!(v_open["selected"], true);
+        let v_prep = v_open["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        // Hide while open, flip Off -> On, then try restore(opening_visit=false): must NOT revive!
+        let _ = stats_step_json(json!({"step": "hide", "owner": o2, "source": s2})).unwrap();
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": m2, "owner": o2, "source": s2,
+            "generation": v_prep["generation"], "call": v_prep["call"], "attempt": v_prep["attempt"],
+            "now_ms": 300, "transport": "stopped", "live": Value::Null,
+        })).unwrap();
+        let off2 = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_off"}}, "given": given}},
+        }));
+        let off2_ask = off2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let (st_off, bd_off) = done_reply!(backend2, account2, 3, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::Off, in_comparisons: false,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"answered": {
+                "ask": off2_ask, "status": st_off, "body": bd_off, "backend": backend2.to_hex(),
+            }}, "given": given}},
+        }));
+        let on2 = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"recap_choose": {"press": "switch_on"}}, "given": given}},
+        }));
+        let on2_ask = on2["do"].as_array().unwrap().iter().find_map(|d| d.get("ask").and_then(|a| a["id"].as_u64())).unwrap();
+        let (st_on, bd_on) = done_reply!(backend2, account2, 4, recap::RecapState {
+            version: 0, account_full: false, recording: recap::Recording::On, in_comparisons: true,
+        });
+        let _ = crate::client::test_nexus_call(json!({
+            "machine": m2,
+            "call": {"happened": {"event": {"answered": {
+                "ask": on2_ask, "status": st_on, "body": bd_on, "backend": backend2.to_hex(),
+            }}, "given": given}},
+        }));
+        let revive = stats_step_json(json!({
+            "step": "restore", "machine": m2, "owner": o2, "source": s2, "live": live_keep,
+        })).unwrap();
+        assert_eq!(revive["selected"], false, "intervening Off->On must prevent old December visit from reviving: {revive}");
+        assert!(revive["effects"].as_array().unwrap().iter().all(|e| e["kind"] != "prepare"));
+
+        // (e) NotAccepted, Off, offline_here, and missing stats_lookback all hide entry.
+        let (g_not, _, _, _) = signed_in_december_machine(504, true, true, recap::Recording::NotTold);
+        let (g_nolb, _, _, _) = signed_in_december_machine(505, false, true, recap::Recording::On);
+        for (m, off_here) in [(g_not.0, false), (g_nolb.0, false), (m2, true)] {
+            let e = stats_step_json(json!({
+                "step": "december_entry", "machine": m, "utc_ms": NOON_MS, "offset_min": 600, "offline_here": off_here,
+            })).unwrap();
+            assert_eq!(e["kind"], "hidden");
+        }
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        let _ = stats_step_json(json!({"step": "close", "owner": o2, "source": s2})).unwrap();
+        let _ = (&guard, &guard2, &g_not, &g_nolb);
     }
 }

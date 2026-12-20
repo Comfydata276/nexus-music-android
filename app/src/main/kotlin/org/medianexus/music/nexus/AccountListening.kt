@@ -112,6 +112,15 @@ internal class StatsCalendar(
         put("span", span(period))
     }
 
+    /** Single clock-and-zone sample for the December 2026 child route. */
+    fun liveDecember(openingVisit: Boolean = false): JsonObject = buildJsonObject {
+        val zoned = now.atZone(zone)
+        put("page", "december")
+        put("utc_ms", now.toEpochMilli())
+        put("offset_min", zoned.offset.totalSeconds / 60)
+        if (openingVisit) put("opening_visit", true)
+    }
+
     /** Milliseconds until the next real local midnight in [zone]. */
     fun nextMidnightDelayMs(): Long {
         val tomorrow = now.atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant()
@@ -148,6 +157,25 @@ internal data class StatsScreenState(
     val filters: List<Pair<String, Int>> = emptyList(),
     val firstMs: Long? = null,
     val range: JsonObject? = null,
+)
+
+internal data class DecemberEntryState(
+    val shown: Boolean = false,
+    val label: String? = null,
+    val note: String? = null,
+    val nextBoundaryMs: Long? = null,
+)
+
+internal data class DecemberScreenState(
+    val owner: Long = 0L,
+    val source: Long = 0L,
+    val generation: Long = 0L,
+    val sequence: Long = 0L,
+    val revision: Long = 0L,
+    val scope: AppScope? = null,
+    val status: String = "cleared",
+    val viewJson: JsonObject? = null,
+    val withdrawn: Boolean = false,
 )
 
 internal sealed interface ListeningResult<out T> {
@@ -208,6 +236,12 @@ internal class AccountListening(
     private val screenState = MutableStateFlow(StatsScreenState())
     val state: StateFlow<StatsScreenState> = screenState.asStateFlow()
 
+    private val decemberEntryFlow = MutableStateFlow(DecemberEntryState())
+    val decemberEntry: StateFlow<DecemberEntryState> = decemberEntryFlow.asStateFlow()
+
+    private val decemberScreen = MutableStateFlow(DecemberScreenState())
+    val decemberState: StateFlow<DecemberScreenState> = decemberScreen.asStateFlow()
+
     private val sent = MutableStateFlow(0L)
     val uploads = sent.asStateFlow()
 
@@ -251,7 +285,13 @@ internal class AccountListening(
         publish: () -> Unit,
     ) -> Unit)? = null
 
-    private fun calendar(): StatsCalendar = StatsCalendar(clockNow(), zoneNow())
+    @Volatile internal var clockNowForTests: (() -> Instant)? = null
+    @Volatile internal var zoneNowForTests: (() -> ZoneId)? = null
+
+    private fun calendar(): StatsCalendar = StatsCalendar(
+        clockNowForTests?.invoke() ?: clockNow(),
+        zoneNowForTests?.invoke() ?: zoneNow(),
+    )
 
     private fun liveFor(owner: Long, source: Long): JsonObject? {
         val period = synchronized(routeLock) {
@@ -487,6 +527,15 @@ internal class AccountListening(
     fun restore(period: Int, candidates: StatsCandidates = latestCandidates) {
         open(period, candidates)
     }
+
+    /** Re-evaluates December entry eligibility (`december_entry`) and updates [decemberEntry]. */
+    fun refreshDecemberEntry() {}
+
+    /** Opens a fresh December 2026 visit on the shared `ReadQueue` (unreachable until unit 2). */
+    fun openDecember(candidates: StatsCandidates = latestCandidates) {}
+
+    /** Restores an already-open December 2026 visit after `hide()` without reviving an invalidated visit. */
+    fun restoreDecember(candidates: StatsCandidates = latestCandidates) {}
 
     /** Route disposed: detaches the subscriber synchronously while retaining driver terminals. */
     fun leave() {

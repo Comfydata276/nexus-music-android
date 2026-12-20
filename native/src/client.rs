@@ -165,6 +165,12 @@ pub(crate) fn test_remove_machine(machine: u64) {
     registered_stats().lock().unwrap().retain(|&(m, _), _| m != machine);
 }
 
+#[cfg(test)]
+pub(crate) fn test_nexus_call(input: serde_json::Value) -> serde_json::Value {
+    let given: CallIn = serde_json::from_value(input).unwrap();
+    nexus_call_in(given).unwrap()
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const REFUSED: &str = "The shared library was handed something it doesn't take.";
