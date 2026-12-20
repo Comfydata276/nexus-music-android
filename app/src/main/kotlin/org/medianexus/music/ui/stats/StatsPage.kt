@@ -150,27 +150,22 @@ internal fun fitTitleToLines(title: String, fits: (String) -> Boolean): String {
 internal fun statsRankKey(kind: CardKind, index: Int, rowKey: String, rowName: String): String =
     "$kind/#$index/$rowKey/$rowName"
 
-/** Remembered `first_ms` across period tabs for the current online, capable, unheld session
- *  (Stage 2 C3 replaces stub). */
+/** Remembered `first_ms` across period tabs for the current online, capable, unheld session. */
 internal fun statsFirstMs(
     screen: StatsScreenState?,
     scope: AppScope?,
     online: Boolean,
     capable: Boolean,
     held: Boolean,
-): Long? = null
+): Long? = screen?.takeIf { online && capable && !held && it.scope == scope }?.firstMs
 
-/** The partial-cap notice shown above the figures when data is present (kept separate from
- *  any refresh error shown above it, matching LBQ §3 and Windows' `pages::stats_page`). */
+/** The notice shown above the figures when data is present: a refresh error replaces the
+ *  partial-cap notice in the single notice slot (matching Windows' `pages::stats_page`). */
 internal fun statsNotice(error: String?, view: StatsView?): String? = when {
     view == null -> null
-    view.starts > 0L -> view.partial
-    else -> null
+    view.starts > 0L -> error ?: view.partial
+    else -> error
 }
-
-/** The refresh error shown above both any partial-cap notice and the cached figures. */
-internal fun statsError(error: String?, view: StatsView?): String? =
-    error?.takeIf { view != null }
 
 /** The standalone centered message shown when there are no figures (loading, error, account state,
  *  or empty period). */
@@ -233,7 +228,7 @@ internal fun StatsPage(
     val first = if (viewOverride != null) {
         viewOverride.invoke(all)?.firstMs ?: view?.firstMs
     } else {
-        activeScreen?.firstMs ?: screen?.takeIf { online && capable && !held && it.scope == scope }?.firstMs
+        activeScreen?.firstMs ?: statsFirstMs(screen, scope, online, capable, held)
     }
     val filters = remember(activeScreen?.filters, first) {
         if (viewOverride == null && activeScreen != null && activeScreen.filters.isNotEmpty()) {
@@ -306,8 +301,8 @@ internal fun StatsPage(
         view == null -> StatsWords["checking"]
         else -> null
     }
-    val errorText = if (held && viewOverride == null) null else statsError(if (viewOverride != null) null else activeScreen?.takeIf { it.status == "error" }?.words, view)
-    val notice = if (held && viewOverride == null) null else statsNotice(errorText, view)
+    val refreshError = if (viewOverride != null) null else activeScreen?.takeIf { it.status == "error" }?.words
+    val notice = if (held && viewOverride == null) null else statsNotice(refreshError, view)
     val empty = if (held && viewOverride == null) null else statsEmpty(status, view, period)
 
     val matchDispatcher = LocalStatsMatchDispatcher.current
@@ -455,7 +450,6 @@ internal fun StatsPage(
                         },
                     )
                 }
-                if (errorText != null) item(key = "error") { Note(errorText) }
                 if (notice != null) item(key = "notice") { Note(notice) }
                 if (held && viewOverride == null) {
                     item(key = "held") { Note(HeldWords.stats) }
