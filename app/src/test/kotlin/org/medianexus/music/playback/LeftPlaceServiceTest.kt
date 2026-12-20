@@ -83,7 +83,6 @@ class LeftPlaceServiceTest {
     private val standInErrors = CopyOnWriteArrayList<Throwable>()
     private val queueRevision = AtomicLong(0)
     @Volatile private var holdSave: CountDownLatch? = null
-    @Volatile private var holdStream: CountDownLatch? = null
     @Volatile private var liveSocket: WebSocket? = null
     private var service: PlaybackService? = null
     private var lastWallMs = 0L
@@ -212,10 +211,6 @@ class LeftPlaceServiceTest {
                 }
                 "/nexus/api/queue-read", "/nexus/api/record-read", "/nexus/api/recent-starts" ->
                     MockResponse.Builder().code(503).body("{}").build()
-                "/rest/stream.view" -> {
-                    holdStream?.await(15, TimeUnit.SECONDS)
-                    MockResponse.Builder().code(404).build()
-                }
                 else -> standIn.there(request)
             }
             } catch (t: Throwable) {
@@ -230,7 +225,6 @@ class LeftPlaceServiceTest {
     fun stopAll() {
         try {
             holdSave?.countDown()
-            holdStream?.countDown()
             service?.let { runCatching { it.onDestroy() } }
             service = null
             app.graph.playing = false
@@ -572,45 +566,58 @@ class LeftPlaceServiceTest {
         val svc = signedInServiceWithSharingReady()
         val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
         val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val sharingQueue = checkNotNull(app.graph.accounts.state.value?.sharingQueue)
 
-        // Hold /rest/stream.view so ExoPlayer stays buffering on songA (cursor 0) during the 3 s settle
-        // instead of 404-skipping to cursor 1 before passTo(1) is invoked.
-        val streamBlocker = CountDownLatch(1)
-        holdStream = streamBlocker
-        try {
-            startLocalPlayback(svc)
-            val initialSave = awaitWhileSyncingMain(saves, 7_000)
-            assertNotNull("initial save for songA must arrive and settle", initialSave)
-            assertEquals("initial save must be songA", "svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
-            val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
-            while (System.nanoTime() < ackUntil) {
-                syncClockAndIdle()
-                Thread.sleep(15)
-            }
-            assertEquals("cursor must still be on songA before passTo(1)", 0, player.queue.cursor)
-            assertTrue("player must still intend to play before passTo(1)", exo.playWhenReady)
-
-            // Error-skip via PlaybackService.passTo(1): moves cursor from songA (0) to songB (1)
-            // without a user press and without Media3 AUTO transition.
-            ReflectionHelpers.callInstanceMethod<Unit>(
-                svc,
-                "passTo",
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
-            )
+        startLocalPlayback(svc)
+        val initialSave = awaitWhileSyncingMain(saves, 7_000)
+        assertNotNull("initial save for songA must arrive and settle", initialSave)
+        assertEquals("initial save must be songA", "svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < ackUntil) {
             syncClockAndIdle()
-            assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
-
-            // Pause without a new press (wasPlaying = false) and swipe: a save is owed ONLY if passTo marked songMovedOn().
-            exo.playWhenReady = false
-            syncClockAndIdle()
-            svc.onTaskRemoved(null)
-            val save = awaitWhileSyncingMain(saves, 4_000)
-            assertNotNull("error skip passTo must trigger songMovedOn so the new song is saved", save)
-            assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
-        } finally {
-            holdStream = null
-            streamBlocker.countDown()
+            Thread.sleep(15)
         }
+        assertEquals("cursor must still be on songA before passTo(1)", 0, player.queue.cursor)
+        assertTrue("player must still intend to play before passTo(1)", exo.playWhenReady)
+
+        // Error-skip via PlaybackService.passTo(1): moves cursor from songA (0) to songB (1)
+        // without a user press and without Media3 AUTO transition.
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "passTo",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
+        )
+        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
+        assertNotNull(
+            "passTo(1) must call songMovedOn() and record movedAt",
+            ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"),
+        )
+
+        // Pause without a new press (wasPlaying = false), let ExoPlayer's async seek/pause callbacks
+        // settle so queueRevision stops changing before onTaskRemoved snapshots it, then swipe.
+        exo.playWhenReady = false
+        val settleExoUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (System.nanoTime() < settleExoUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        svc.onTaskRemoved(null)
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        val movedAt = ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt")
+        val leaving = ReflectionHelpers.getField<Boolean>(sharingQueue, "leaving")
+        val lastSend = ReflectionHelpers.getField<Long>(sharingQueue, "lastSend")
+        val activeLeave = ReflectionHelpers.getField<Any?>(sharingQueue, "activeLeave")
+        val scope = app.graph.nexus?.sharingSession?.value?.scope
+        val hasClock = scope?.let { app.graph.nexus?.sharingClockReport(it) != null }
+        val qRev = ReflectionHelpers.getField<Long>(svc, "queueRevision")
+        val qCur = ReflectionHelpers.getField<Int>(svc, "queueSharingCursor")
+        assertNotNull(
+            "error skip passTo must trigger songMovedOn so the new song is saved " +
+                "(movedAt=$movedAt leaving=$leaving lastSend=$lastSend activeLeave=${activeLeave != null} " +
+                "hasClock=$hasClock cursor=${player.queue.cursor} qCur=$qCur qRev=$qRev)",
+            save,
+        )
+        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
     }
 
     @Test
