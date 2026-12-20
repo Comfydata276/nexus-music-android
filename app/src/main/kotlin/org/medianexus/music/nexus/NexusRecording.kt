@@ -1,6 +1,7 @@
 package org.medianexus.music.nexus
 
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.nio.ByteBuffer
@@ -95,12 +96,18 @@ internal class NexusRecording(
         journal.confirmRecap(status?.scope?.takeIf { status.confirmed }, emit)
     }
 
-    fun recapEffect(thing: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) {
-        journal.recapEffect(thing, emit, complete)
+    fun recapEffect(thing: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) =
+        recapEffect(thing, emit, 0, complete)
+
+    /** [turn]: the core turn it was said in (a Switch on lifts only an Off said before it). */
+    fun recapEffect(thing: JsonObject, emit: RecordingEvent, turn: Long, complete: (Boolean) -> Unit) {
+        journal.recapEffect(thing, emit, turn, complete)
     }
 
+    /** A2: core has said Off for these in its turn [turn] (see [ListeningJournal.offSaid]). */
+    fun offSaid(scopes: List<JournalScope>, turn: Long) = scopes.forEach { journal.offSaid(it, turn) }
 
-    fun recaps(scope: JournalScope): Boolean = journal.recapScope == scope
+    fun recaps(scope: JournalScope): Boolean = journal.recapScope == scope && !journal.offHeld(scope)
 
     fun scope(): JournalScope? = journal.current
     internal fun losses(): JournalLoss = journal.losses()
@@ -140,7 +147,7 @@ internal class NexusRecording(
     fun press(person: String): ActionPress? {
         if (!recapEnabled) return null
         val scope = scopeFor(person) ?: return null
-        if (journal.recapScope != scope) return null
+        if (journal.recapScope != scope || journal.offHeld(scope)) return null
         val id = journal.takeId() ?: return null
         val at = wall()
         return ActionPress(id.wire(), scope.wire(), at, RecapTime.at(at).wire())
@@ -280,7 +287,7 @@ internal class ListeningJournal(
         data class Change(val effect: JsonObject, val complete: (Boolean) -> Unit) : Job
         data class RecapRecent(val scope: JournalScope, val reply: CompletableDeferred<JsonArray?>) : Job
         data class RecapConsent(val confirmed: JournalScope?, val emit: RecordingEvent) : Job
-        data class RecapEffect(val effect: JsonObject, val emit: RecordingEvent, val complete: (Boolean) -> Unit) : Job
+        data class RecapEffect(val effect: JsonObject, val emit: RecordingEvent, val turn: Long, val complete: (Boolean) -> Unit) : Job
         data class ReaderMiss(val scope: JournalScope) : Job
         data class Action(val scope: JournalScope, val press: ActionPress, val actions: List<RecapAction>, val claim: Boolean) : Job {
             override fun toString() = "Action(${press.id})"
@@ -327,6 +334,20 @@ internal class ListeningJournal(
         val loss: JournalLoss = JournalLoss(),
         val durableOffers: Long = 0,
     )
+
+    /** A2 (R-A2P round 2, item 1): each account and life core has said Off for, with the core turn
+     *  it said so in, held from the moment the worker receives it, before that change can reach
+     *  this writer (it may wait behind an earlier one). While held, nothing more goes into the
+     *  recap form: plays and searches go the ordinary way and actions are not recorded. Lifted
+     *  only by a Switch on from a later turn, once applied here, so an older On still queued
+     *  cannot undo a newer Off. */
+    private val offsSaid = ConcurrentHashMap<JournalScope, Long>()
+
+    fun offSaid(scope: JournalScope, turn: Long) {
+        offsSaid.merge(scope, turn, ::maxOf)
+    }
+
+    fun offHeld(scope: JournalScope) = offsSaid.containsKey(scope)
 
     // Writer's own fields. None is read by the player or the separate reader.
     private var active: JournalScope? = null
@@ -420,6 +441,7 @@ internal class ListeningJournal(
     // Writer only: an action whose write failed is tried again, with the same ids, while
     // the process lives. One of several rows is finished at the next activation too.
     private fun writeAction(job: Job.Action, now: Long): Boolean {
+        if (offHeld(job.scope)) return true   // (core has said Off: not recorded)
         val result = safe {
             recapCall("recap_action", buildJsonObject {
                 put("scope", job.scope.wire())
@@ -453,9 +475,9 @@ internal class ListeningJournal(
         LockSupport.unpark(writer)
     }
 
-    fun recapEffect(effect: JsonObject, emit: RecordingEvent, complete: (Boolean) -> Unit) {
+    fun recapEffect(effect: JsonObject, emit: RecordingEvent, turn: Long, complete: (Boolean) -> Unit) {
         startWriter()
-        val job = Job.RecapEffect(effect, emit, complete)
+        val job = Job.RecapEffect(effect, emit, turn, complete)
         jobs.offer(job)
         LockSupport.unpark(writer)
         if (!alive && jobs.remove(job)) complete(false)
@@ -733,7 +755,11 @@ internal class ListeningJournal(
         // A2: the journal's Switch on or off for this life changes where its next records go:
         // decided again on this writer before any later capture is written (core's recap_form,
         // in the native writer).
-        if ((kind == "switch_on" || kind == "switch_off") && JournalScope.read(body)?.let { it == active } == true) {
+        val switched = JournalScope.read(body)
+        if (kind == "switch_on" && made && switched != null) {
+            offsSaid.computeIfPresent(switched) { _, off -> off.takeIf { it >= job.turn } }
+        }
+        if ((kind == "switch_on" || kind == "switch_off") && switched == active) {
             activate(now)
         }
         return made
@@ -754,6 +780,7 @@ internal class ListeningJournal(
             first = end
             val switched = when {
                 !recapEnabled -> false
+                offHeld(scope) -> false
                 scope == active -> (recapScope == scope).takeIf { formKnown }
                 else -> readRecapSwitch(scope)
             }

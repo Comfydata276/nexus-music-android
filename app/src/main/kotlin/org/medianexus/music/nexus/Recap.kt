@@ -272,6 +272,18 @@ internal data class RecapStartFacts(
     }
 }
 
+/** A2: the accounts and lives this core turn leaves switched off (its last Switch for each is Off). */
+internal fun recapOffsSaid(out: JsonObject): List<JournalScope> {
+    val last = LinkedHashMap<JournalScope, Boolean>()
+    for (effect in (out["recap_journal"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()) {
+        val (kind, value) = effect.entries.singleOrNull() ?: continue
+        if (kind != "switch_on" && kind != "switch_off") continue
+        val scope = (value as? JsonObject)?.let(JournalScope::read) ?: continue
+        last[scope] = kind == "switch_off"
+    }
+    return last.filterValues { it }.keys.toList()
+}
+
 /** Preserve lifecycle barriers from this core turn and put its status after
  *  the durable account effects. */
 internal fun withRecapEffects(ordinary: List<JsonObject>, out: JsonObject): List<JsonObject> {

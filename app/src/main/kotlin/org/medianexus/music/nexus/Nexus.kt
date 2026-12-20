@@ -1149,6 +1149,9 @@ class Nexus internal constructor(
         if (featureSession.value?.scope != liveApp?.scope) featureSession.value = null
         machineChoice = (out["recap_choice"] as? JsonObject)?.let(JournalScope::read)
         turns++
+        // A2 (R-A2P round 2, item 1): core's Off holds at once, before this batch can wait behind
+        // the journal writer: what is captured meanwhile does not go into the recap form.
+        recording?.offSaid(recapOffsSaid(out), turns)
         ready.addLast(Effects(
             if (recording?.recapEnabled == true) withRecapEffects(does, out) + heldEffects(out) else does, atStart, signOut, line,
             (out["sign_in_is_error"] as? JsonPrimitive)?.booleanOrNull == true,
@@ -1399,7 +1402,7 @@ class Nexus internal constructor(
                     if (recorder != null) {
                         awaiting = waited
                         val done = safe {
-                            recorder.recapEffect(change, sink) { made -> onWorker { resume(waited, made) } }
+                            recorder.recapEffect(change, sink, batch.turn) { made -> onWorker { resume(waited, made) } }
                         }
                         if (done == null) onWorker { resume(waited, false) }
                         return

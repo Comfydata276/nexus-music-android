@@ -107,6 +107,29 @@ class RecordingTest {
         }
     }
 
+    /** A2 (R-A2P round 2, item 1): an Off core said in its turn 5 holds at once; a Switch on said
+     *  before it (turn 3) and applied after it does not lift it; one said after it (turn 6) does. */
+    @Test fun anOnSaidBeforeTheNewestOffDoesNotLiftItAndALaterOneDoes() {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        fun switchOn(turn: Long): Boolean {
+            val receipt = LinkedBlockingQueue<Boolean>()
+            recorder.recapEffect(recordingEvent("switch_on", buildJsonObject {
+                put("account", scope.account)
+                put("life", scope.life)
+            }), events::add, turn, receipt::add)
+            return receipt.poll(8, TimeUnit.SECONDS) ?: error("No receipt")
+        }
+        assertTrue(switchOn(1))
+        assertTrue("on", recorder.recaps(scope))
+        recorder.offSaid(listOf(scope), 5)
+        assertFalse("held at once", recorder.recaps(scope))
+        assertTrue(switchOn(3))
+        assertFalse("an On said before the Off does not lift it", recorder.recaps(scope))
+        assertTrue(switchOn(6))
+        assertTrue("an On said after it does", recorder.recaps(scope))
+    }
+
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
         val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)
