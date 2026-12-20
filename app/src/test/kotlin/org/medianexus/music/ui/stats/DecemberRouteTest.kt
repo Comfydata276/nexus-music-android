@@ -53,7 +53,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.AfterClass
@@ -1229,5 +1232,89 @@ class DecemberRouteTest {
         } finally {
             failAllStats.set(false)
         }
+    }
+
+    private fun serveLivePlaylists(playlists: AtomicReference<List<Pair<String, String>>>) {
+        val server = BackendStandIn::class.java.getDeclaredField("server").apply { isAccessible = true }
+            .get(standIn) as MockWebServer
+        val base = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val endpoint = request.url.encodedPath.substringAfterLast('/').removeSuffix(".view")
+                if (request.url.encodedPath.startsWith("/rest/")) {
+                    val items = playlists.get()
+                    when (endpoint) {
+                        "getPlaylists" -> {
+                            val json = items.joinToString(",") { (id, name) ->
+                                """{"id":"$id","name":"$name","songCount":4,"duration":720}"""
+                            }
+                            return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
+                                .body("""{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"playlists":{"playlist":[$json]}}}""")
+                                .build()
+                        }
+                        "getPlaylist" -> {
+                            val id = request.url.queryParameter("id").orEmpty()
+                            val hit = items.firstOrNull { it.first == id }
+                            if (hit != null) {
+                                return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
+                                    .body("""{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.64.2","openSubsonic":true,"playlist":{"id":"${hit.first}","name":"${hit.second}","songCount":4,"duration":720,"entry":[]}}}""")
+                                    .build()
+                            }
+                        }
+                    }
+                }
+                return base.dispatch(request)
+            }
+        }
+    }
+
+    @Test
+    fun predictiveBackCancelPreservesLivePlaylistRowTarget() {
+        serveLivePlaylists(AtomicReference(listOf("pl-1" to "Night Drive")))
+        val (nexus, listening) = signedInDecember()
+        val activity = mountShell(360, 2400)
+        val ui = waitUi(activity, 360, 2400, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 2400, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        val initialRow = waitUi(activity, 360, 2400, "live clickable Night Drive playlist row on December") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        assertNotNull("Night Drive playlist row is live before predictive Back", initialRow)
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        // Preview Stats underneath via predictive Back, then cancel the gesture.
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(120f, 300f, 0.35f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 2400)
+        frames(100)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+        activity.onBackPressedDispatcher.dispatchOnBackCancelled()
+        layoutWindow(activity, 360, 2400)
+        frames(300)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        assertEquals("cancelling predictive Back stays on December", Route.December, ui.navigator.visible.last().route)
+        val afterCancel = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") }
+        assertNotNull("Night Drive playlist row still rendered after cancelled predictive Back", afterCancel)
+        val click = afterCancel!!.config.getOrNull(SemanticsActions.OnClick)
+        assertNotNull("Night Drive playlist row must remain clickable after cancelled predictive Back", click)
+        click!!.action!!.invoke()
+        val opened = waitUi(activity, 360, 2400, "Route.Playlist opened from live Night Drive row") {
+            (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
+        }
+        assertEquals(Route.Playlist("pl-1", "Night Drive"), opened)
     }
 }
