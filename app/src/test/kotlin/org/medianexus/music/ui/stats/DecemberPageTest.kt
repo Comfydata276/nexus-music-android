@@ -13,9 +13,15 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -111,7 +117,7 @@ class DecemberPageTest {
     }.single()
     private fun whole(tag: String, node: SemanticsNode) {
         val text = layout(node)
-        assertFalse("$tag: '${words(node)}' cut across", text.didOverflowWidth)
+        for (line in 0 until text.lineCount) assertTrue("$tag: '${words(node)}' line $line cut across", text.getLineRight(line) - text.getLineLeft(line) <= text.size.width + 0.5f)
         assertFalse("$tag: '${words(node)}' cut below", text.didOverflowHeight)
         for (line in 0 until text.lineCount) assertFalse("$tag: '${words(node)}' line $line shortened", text.isLineEllipsized(line))
     }
@@ -125,14 +131,16 @@ class DecemberPageTest {
         refreshing: MutableState<Boolean> = mutableStateOf(false),
         onRefresh: () -> Unit = {},
         focus: (FocusManager) -> Unit = {},
+        keyboard: Boolean = false,
     ): ComponentActivity {
+        val keys = object : InputModeManager { override val inputMode get() = if (keyboard) InputMode.Keyboard else InputMode.Touch; override fun requestInputMode(inputMode: InputMode) = true }
         RuntimeEnvironment.setQualifiers("w${widthDp}dp-h${heightDp}dp-mdpi")
         RuntimeEnvironment.setFontScale(scale)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controllers += controller
         val ui = Ui(app.graph, Navigator.fresh())
         controller.get().setContent {
-            CompositionLocalProvider(LocalUi provides ui) {
+            CompositionLocalProvider(LocalUi provides ui, LocalInputModeManager provides keys) {
                 NexusTheme(THEMES[0]) {
                     val manager = LocalFocusManager.current
                     SideEffect { focus(manager) }
@@ -268,27 +276,48 @@ class DecemberPageTest {
         assertNull("not in the library: no keyboard stop", plain.config.getOrNull(SemanticsActions.RequestFocus))
     }
 
-    /** The keyboard goes Back, Refresh, the rows in the library, then the closing text, which
-     *  comes into view on a 640 dp tall phone; rows not in the library are passed over. */
+    /** The keyboard goes Back, Refresh, into the list at its first line, the rows in the library
+     *  to the last, then the closing text, which comes into view on a 640 dp tall phone; rows not
+     *  in the library are passed over. Shift+Tab comes back out the same way. (Tab and Shift+Tab
+     *  as Compose takes them: a move to the next or previous stop.) */
     @Test fun decemberKeyboardReachesTheClosingTextPassingOverRowsNotInTheLibrary() {
         val ready = DecemberFixtures.several()
         var manager: FocusManager? = null
-        val activity = show(360, 640, 1.0f, mutableStateOf(ready), focus = { manager = it })
-        val songs = ready.blocks[1] as DecemberView.Block.Ranked
+        val activity = show(360, 640, 1.0f, mutableStateOf(ready), focus = { manager = it }, keyboard = true)
         val genres = ready.blocks[3] as DecemberView.Block.Ranked
+        fun press(direction: FocusDirection): SemanticsNode? {
+            checkNotNull(manager).moveFocus(direction)
+            settle(activity)
+            return merged(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.Focused) == true }
+        }
         val visited = mutableListOf<String>()
         var closing: SemanticsNode? = null
-        repeat(8) {
+        repeat(10) {
             if (closing != null) return@repeat
-            checkNotNull(manager).moveFocus(FocusDirection.Next)
-            settle(activity)
-            val focused = merged(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.Focused) == true }
+            val focused = press(FocusDirection.Next)
             visited += focused?.let(::said).orEmpty()
             if (focused != null && DecemberFixtures.ABOUT.lines.all(said(focused)::contains)) closing = focused
         }
-        assertEquals(listOf("Back", "Refresh", "Glass Lantern Juniper Static 3 plays", "More options for Glass Lantern", genres.rows[0].spoken), visited.take(5))
+        val rows = listOf(ready.subtitle, "Glass Lantern Juniper Static 3 plays", "More options for Glass Lantern", genres.rows[0].spoken)
+        assertEquals(listOf("Back", "Refresh") + rows, visited.dropLast(1))
         val reached = checkNotNull(closing) { "the closing text was never reached: $visited" }
         assertTrue("the closing text in view: ${reached.boundsInRoot}", reached.boundsInRoot.top >= 0f &&
             reached.boundsInRoot.top < 640 * activity.resources.displayMetrics.density)
+        val back = List(rows.size + 2) { press(FocusDirection.Previous)?.let(::said).orEmpty() }
+        assertEquals("Shift+Tab comes back out", rows.reversed() + listOf("Refresh", "Back"), back)
+    }
+
+    /** The reading `whole` uses still catches text that really is cut: a text given less room
+     *  than it needs, on one line, is flagged. */
+    @Test fun wholeFlagsATextGivenLessRoomThanItNeeds() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            Box(Modifier.width(40.dp)) { BasicText("Glass Lantern", softWrap = false, maxLines = 1) }
+        }
+        settle(controller.get())
+        val node = unmerged(controller.get()).single { words(it) == "Glass Lantern" }
+        val caught = runCatching { whole("40dp", node) }.exceptionOrNull()
+        assertTrue("a cut text is flagged: $caught", caught is AssertionError && "cut across" in caught.message.orEmpty())
     }
 }
