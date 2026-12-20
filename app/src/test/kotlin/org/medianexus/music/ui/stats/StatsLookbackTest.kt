@@ -1451,4 +1451,31 @@ class StatsLookbackTest {
         assertNull(page.listening.state.value.view)
         assertEquals(before, requests.toList())
     }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun disabledMonthLabelsMatchBothDirectionsFromCore() {
+        val page = HabitPage(null, CopyOnWriteArrayList())
+        val latest = found("last month from core") {
+            page.all()
+            page.listening.state.value.takeIf { it.period == 4 && it.status == "ready" }?.view?.habits?.firstOrNull()
+        }
+        val back = latest.previous!!
+        page.named(back.label).config[SemanticsActions.OnClick].action!!.invoke()
+        val earlier = found("previous month from core") {
+            page.all()
+            page.listening.state.value.takeIf { it.browse == 1L }?.view?.habits?.firstOrNull()
+        }
+        val forward = earlier.next!!
+        // Start fresh at each boundary so neither missing label has been seen.
+        val ends = HabitsView(habits = listOf(earlier.copy(previous = null), latest.copy(next = null)))
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val activity = controller.get()
+        activity.setContent { NexusTheme(THEMES[0]) { HabitChartsSection(ends, onMonth = {}) } }
+        settle(activity, 300)
+        val root = checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode
+        val labels = nodes(root).filter { it.config.contains(SemanticsProperties.Disabled) }.map(::words)
+        assertEquals("both disabled labels match core", listOf(back.label, forward.label), labels)
+    }
 }

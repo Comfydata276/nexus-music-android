@@ -168,7 +168,7 @@ class HabitChartsTest {
     }
 
     @Test
-    fun monthButtonsPassExactTokenAndKeepPositionWhenOneDisappears() {
+    fun monthButtonsPassExactTokenAndKeepPositionWhenOneIsDisabled() {
         Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
             val activity = controller.setup().get()
             var chart by mutableStateOf(HabitFixtures.aprilWithBothLinksChart)
@@ -196,7 +196,7 @@ class HabitChartsTest {
             nextBtnBefore.config[SemanticsActions.OnClick].action!!.invoke()
             assertEquals(listOf("2024-03", "2024-05"), tapped)
 
-            // Transition to a first month where Previous disappears: Next must stay at the exact same x position.
+            // Transition to a first month where Previous is disabled: Next must stay at the exact same x position.
             chart = HabitFixtures.leapDayChart
             shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
             val after = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
@@ -265,7 +265,7 @@ class HabitChartsTest {
     }
 
     @Test
-    fun stackedMonthButtonsKeepBoundsWhenEitherDisappears() {
+    fun stackedMonthButtonsKeepBoundsWhenEitherIsDisabled() {
         Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
             val activity = controller.setup().get()
             var chart by mutableStateOf(HabitFixtures.aprilWithBothLinksChart)
@@ -303,13 +303,15 @@ class HabitChartsTest {
                 val noPrev = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
                 val nextAlone = noPrev.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Next month" }.boundsInRoot
                 val plotNoPrev = noPrev.first { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }.boundsInRoot
-                assertEquals(1, noPrev.count { it.config.getOrNull(SemanticsActions.OnClick) != null && it.config.getOrNull(SemanticsProperties.Role) == Role.Button })
-                assertTrue("absent Previous must not leak into semantics", noPrev.none { textOf(it) == "Previous month" })
+                val noPrevButtons = noPrev.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
+                assertEquals(2, noPrevButtons.size)
+                assertTrue(noPrevButtons.single { textOf(it) == "Previous month" }.config.contains(SemanticsProperties.Disabled))
+                assertFalse(noPrevButtons.single { textOf(it) == "Next month" }.config.contains(SemanticsProperties.Disabled))
                 assertEquals("Next top unchanged at ${widthDp}dp", nextBoth.top, nextAlone.top, 1f)
                 assertEquals("Next left unchanged at ${widthDp}dp", nextBoth.left, nextAlone.left, 1f)
                 assertEquals("Next right unchanged at ${widthDp}dp", nextBoth.right, nextAlone.right, 1f)
                 assertEquals("Next bottom unchanged at ${widthDp}dp", nextBoth.bottom, nextAlone.bottom, 1f)
-                assertEquals("Plot top unchanged when Previous removed at ${widthDp}dp", plotBoth.top, plotNoPrev.top, 1f)
+                assertEquals("Plot top unchanged when Previous disabled at ${widthDp}dp", plotBoth.top, plotNoPrev.top, 1f)
 
                 // Restore both, then remove Next: Previous keeps its bounds and plot keeps its top (empty slot keeps height).
                 chart = HabitFixtures.aprilWithBothLinksChart
@@ -319,13 +321,15 @@ class HabitChartsTest {
                 val noNext = nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
                 val prevAlone = noNext.first { it.config.getOrNull(SemanticsActions.OnClick) != null && textOf(it) == "Previous month" }.boundsInRoot
                 val plotNoNext = noNext.first { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }.boundsInRoot
-                assertEquals(1, noNext.count { it.config.getOrNull(SemanticsActions.OnClick) != null && it.config.getOrNull(SemanticsProperties.Role) == Role.Button })
-                assertTrue("absent Next must not leak into semantics", noNext.none { textOf(it) == "Next month" })
+                val noNextButtons = noNext.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
+                assertEquals(2, noNextButtons.size)
+                assertTrue(noNextButtons.single { textOf(it) == "Next month" }.config.contains(SemanticsProperties.Disabled))
+                assertFalse(noNextButtons.single { textOf(it) == "Previous month" }.config.contains(SemanticsProperties.Disabled))
                 assertEquals("Previous top unchanged at ${widthDp}dp", prevBoth.top, prevAlone.top, 1f)
                 assertEquals("Previous left unchanged at ${widthDp}dp", prevBoth.left, prevAlone.left, 1f)
                 assertEquals("Previous right unchanged at ${widthDp}dp", prevBoth.right, prevAlone.right, 1f)
                 assertEquals("Previous bottom unchanged at ${widthDp}dp", prevBoth.bottom, prevAlone.bottom, 1f)
-                assertEquals("Plot top unchanged when Next removed at ${widthDp}dp", plotBoth.top, plotNoNext.top, 1f)
+                assertEquals("Plot top unchanged when Next disabled at ${widthDp}dp", plotBoth.top, plotNoNext.top, 1f)
             }
         }
     }
@@ -524,7 +528,8 @@ class HabitChartsTest {
                 it.config.getOrNull(SemanticsProperties.IsTraversalGroup) == true &&
                     nodes(it).any { n -> textOf(n) == model.title } && it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) == null
             }
-            val header = listOfNotNull(model.title, model.range.takeIf(String::isNotBlank), model.scale, model.previous?.label, model.next?.label)
+            val header = listOfNotNull(model.title, model.range.takeIf(String::isNotBlank), model.scale) +
+                if (model.previous != null || model.next != null) listOf("Previous month", "Next month") else emptyList()
             val stops = nodes(group).filter { textOf(it).isNotBlank() && !it.config.contains(SemanticsProperties.HideFromAccessibility) }
             assertEquals(header + model.bars.first().text, stops.take(header.size + 1).map(::textOf))
             assertTrue(stops.all { it.config.getOrNull(SemanticsProperties.ContentDescription).isNullOrEmpty() })
@@ -687,6 +692,52 @@ class HabitChartsTest {
                 }
                 assertWhole(i)
             }
+        }
+    }
+
+    @Test
+    fun readingStopsInOrderWithoutSelectingOrScrolling() = withPage() {
+        // Inspect the merged tree without OnClick, ScrollToIndex or PageRight.
+        // Only a device walk can check which clipped nodes TalkBack visits.
+        for (model in listOf(chart, HabitFixtures.hourChart(), HabitFixtures.weekdayChart())) {
+            chart = model
+            settle()
+            val stops = nodes(row()).filter { it.config.contains(SemanticsProperties.Selected) }
+            val expected = model.bars.map { it.text }
+            assertEquals("all readings before any action", expected, stops.map(::textOf))
+            assertEquals(expected.asReversed(), stops.asReversed().map(::textOf))
+            assertEquals(expected.size, stops.map { it.id }.distinct().size)
+            assertTrue(stops.none { it.config.contains(SemanticsProperties.HideFromAccessibility) })
+            assertEquals(listOf(stops.first()), stops.filter { it.config[SemanticsProperties.Selected] })
+        }
+    }
+
+    @Test
+    fun monthStopSurvivesActivationAtEitherEndInTouchMode() = withPage(HabitFixtures.aprilWithBothLinksChart) {
+        // An accessibility click does not set keyboard focus. Keep its virtual node alive.
+        val middle = chart
+        for (link in listOf(middle.next!!, middle.previous!!)) {
+            val before = named(link.label)
+            val id = before.id
+            val position = before.boundsInRoot
+            assertTrue(before.config[SemanticsActions.OnClick].action!!.invoke())
+            assertEquals(listOf(link.token), tokens)
+            chart = if (link == middle.next) HabitFixtures.lastMonthChart else HabitFixtures.quietMonthChart.copy(previous = null)
+            settle()
+            val end = all().singleOrNull { it.id == id }
+            assertNotNull("month action retains its node at the boundary", end)
+            assertEquals(link.label, textOf(end!!))
+            assertTrue(exposed(end))
+            assertTrue(end.config.contains(SemanticsProperties.Disabled))
+            assertEquals(Role.Button, end.config[SemanticsProperties.Role])
+            assertEquals(position, end.boundsInRoot)
+            gesture(position.center)
+            assertEquals(listOf(link.token), tokens)
+            chart = middle
+            settle()
+            assertEquals(id, named(link.label).id)
+            assertFalse(named(link.label).config.contains(SemanticsProperties.Disabled))
+            tokens.clear()
         }
     }
 }
