@@ -171,7 +171,10 @@ internal fun DecemberPage(
         }
         Refreshable(refreshing, onRefresh) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                item(key = "subtitle") { Line(view.subtitle) }
+                // The keyboard's way into the list: Tab from Refresh finds nothing on screen to stop
+                // at (the first library row is below the fold), so the first line takes one stop, as
+                // About does; from inside the list Tab goes on through rows not yet drawn.
+                item(key = "subtitle") { Line(view.subtitle, Modifier.semantics(mergeDescendants = true) {}.focusable()) }
                 item(key = "rule") { Line(view.ruleNote) }
                 when (view.status) {
                     Status.LOADING, Status.ERROR ->
