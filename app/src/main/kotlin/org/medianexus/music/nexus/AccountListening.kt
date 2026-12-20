@@ -964,6 +964,15 @@ internal class AccountListening(
                     if (filterOut["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
                     filterChips = decodeChips(filterOut["filters"] as? JsonArray)
                 }
+            } else if (firstMs != null) {
+                val interim = safe { cal.filters(firstMs) }
+                if (!interim.isNullOrEmpty()) {
+                    filterChips = if (projPeriod >= 1000 && interim.none { it.second == projPeriod }) {
+                        interim + (projPeriod.toString() to projPeriod)
+                    } else {
+                        interim
+                    }
+                }
             }
 
             // Final current guard immediately before publishing to UI state.

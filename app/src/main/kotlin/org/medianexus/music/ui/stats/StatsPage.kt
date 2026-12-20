@@ -230,12 +230,13 @@ internal fun StatsPage(
     } else {
         activeScreen?.firstMs ?: statsFirstMs(screen, scope, online, capable, held)
     }
-    val filters = remember(activeScreen?.filters, first) {
-        if (viewOverride == null && activeScreen != null && activeScreen.filters.isNotEmpty()) {
+    val filters = remember(activeScreen?.filters, first, period) {
+        val base = if (viewOverride == null && activeScreen != null && activeScreen.filters.isNotEmpty()) {
             activeScreen.filters
         } else {
             StatsCalendar().filters(first)
         }
+        if (period >= 1000 && base.none { it.second == period }) base + (period.toString() to period) else base
     }
     var refreshing by remember { mutableStateOf(false) }
     val work = rememberCoroutineScope()
