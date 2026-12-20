@@ -617,13 +617,22 @@ impl OwnerState {
                 self.calendar = None;
                 self.month = None;
                 self.browse = 0;
+                if !self.hidden {
+                    self.december_visit = None;
+                }
             }
             Some(want) => {
                 let (page, period, span, query) = match want.page() {
-                    Page::Stats { period, span, query } => ("stats", Some(period), Some(span), query),
+                    Page::Stats { period, span, query } => {
+                        self.december_visit = None;
+                        ("stats", Some(period), Some(span), query)
+                    }
                     Page::December(query) => ("december", None, None, Some(query)),
                 };
-                if let Some(parsed) = sample {
+                if let Some(parsed) = sample.filter(|p| p.want == Some(want)) {
+                    if page == "december" && parsed.next_visit.is_some() {
+                        self.december_visit = parsed.next_visit;
+                    }
                     let changed = self.calendar.as_ref().is_none_or(|old| {
                         old.today != parsed.today
                             || old.offset_min != parsed.offset_min
@@ -728,6 +737,7 @@ struct ParsedLive {
     today: lookback::LocalDate,
     offset_min: i32,
     want: Option<Want>,
+    next_visit: Option<(AppScope, u64)>,
 }
 
 fn december_entry_decision(snap: &MachineSnapshot, now: &DateTime<FixedOffset>) -> december::EntryDecision {
@@ -740,11 +750,12 @@ fn december_entry_decision(snap: &MachineSnapshot, now: &DateTime<FixedOffset>) 
 }
 
 /// Validates a `LiveRoute` sample and computes `Option<Want>` against `snap` and `account`.
+/// Pure (side-effect free): callers apply `next_visit` only on accepted route transitions.
 /// Returns `Err(())` only if the sample itself is malformed (invalid offset/date/period/span).
 fn resolve_live(
     account: (BackendId, AccountId),
     snap: &MachineSnapshot,
-    december_visit: &mut Option<(AppScope, u64)>,
+    december_visit: Option<(AppScope, u64)>,
     live: Option<&LiveRoute>,
 ) -> Result<Option<ParsedLive>, ()> {
     let Some(live) = live else { return Ok(None) };
@@ -756,9 +767,8 @@ fn resolve_live(
     let now = utc.with_timezone(&offset);
     let today = lookback::LocalDate::new(now.date_naive()).ok_or(())?;
     let matching_access = snap.access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
-    let want = match live.page.as_str() {
+    let (want, next_visit) = match live.page.as_str() {
         "stats" => {
-            *december_visit = None;
             let period = live.period.ok_or(())?;
             if !(period <= 6 || (1000..=9999).contains(&period)) {
                 return Err(());
@@ -768,30 +778,28 @@ fn resolve_live(
                 return Err(());
             }
             let core_span = stats::Span { from_ms: span.from_ms, before_ms: span.before_ms };
-            matching_access.and_then(|a| a.stats(period, &now, core_span))
+            (matching_access.and_then(|a| a.stats(period, &now, core_span)), None)
         }
         "december" => {
+            let mut visit = december_visit;
             let want = matching_access
                 .filter(|_| matches!(december_entry_decision(snap, &now), december::EntryDecision::Shown(_)))
                 .and_then(|a| {
                     if live.opening_visit {
-                        *december_visit = Some((a.session.scope, snap.december_epoch));
+                        visit = Some((a.session.scope, snap.december_epoch));
                     }
-                    match *december_visit {
+                    match visit {
                         Some((scope, epoch)) if scope == a.session.scope && epoch == snap.december_epoch => {
                             a.december(december::query(live.offset_min as i16), &now)
                         }
                         _ => None,
                     }
                 });
-            if want.is_none() {
-                *december_visit = None;
-            }
-            want
+            (want, if want.is_some() { visit } else { None })
         }
         _ => return Err(()),
     };
-    Ok(Some(ParsedLive { now, today, offset_min: live.offset_min, want }))
+    Ok(Some(ParsedLive { now, today, offset_min: live.offset_min, want, next_visit }))
 }
 
 fn status_name(status: Status) -> &'static str {
@@ -1013,7 +1021,7 @@ pub(crate) fn stats_write_locked(
         });
     };
     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let parsed = resolve_live(owner.account, snap, &mut state.december_visit, sw.live.as_ref());
+    let parsed = resolve_live(owner.account, snap, state.december_visit, sw.live.as_ref());
     let (sample, fresh) = match &parsed {
         Ok(Some(p)) => (Some(p), p.want),
         Ok(None) | Err(()) => (None, None),
@@ -1218,8 +1226,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 if live.page != "stats" || live.period != Some(0) {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 }
-                let mut ignored_visit = None;
-                let Ok(Some(parsed)) = resolve_live(account, &snap, &mut ignored_visit, Some(&live)) else {
+                let Ok(Some(parsed)) = resolve_live(account, &snap, None, Some(&live)) else {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 };
                 if parsed.want.is_none() {
@@ -1284,7 +1291,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }
                 state.saw_route_event = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1316,7 +1323,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 state.attached_once = true;
                 state.hidden = false;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1355,7 +1362,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1381,7 +1388,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1455,7 +1462,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1492,7 +1499,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
@@ -1531,7 +1538,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                         _ => Err(TransportError::Stopped),
                     };
                     let completed = call.decode(reply);
-                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
@@ -1565,7 +1572,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
@@ -1598,7 +1605,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     if state.active_timer == Some(token) {
                         state.active_timer = None;
                     }
-                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
@@ -1645,7 +1652,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "effects": [], "projection": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                if state.queue.generation() != generation {
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": state.queue.selected().is_some(), "effects": [], "projection": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1745,7 +1756,11 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                if state.queue.generation() != generation {
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1792,7 +1807,14 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
+                if state.queue.generation() != generation {
+                    let current_gen = state.queue.generation();
+                    return Ok(json!({
+                        "owner": owner.id, "source": source, "generation": current_gen,
+                        "allowed": false, "selected": state.queue.selected().is_some(), "effects": [],
+                    }));
+                }
+                let parsed = resolve_live(owner.account, &snap, state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -2056,7 +2078,7 @@ mod tests {
         let snap = with_machine_access(machine, false, None, false, |snap| snap);
         let owner = registry().lock().unwrap().lookup(owner_id).expect("owner present");
         let mut state = owner.state.lock().unwrap();
-        let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, Some(&live_route)).unwrap();
+        let parsed = resolve_live(owner.account, &snap, state.december_visit, Some(&live_route)).unwrap();
         let fresh = parsed.as_ref().and_then(|p| p.want);
         let call = state.attempts.get(&(call_id, attempt)).expect("prepared attempt present").call;
         let perm = state.queue.claim(call, fresh);
