@@ -516,6 +516,19 @@ class HabitChartsTest {
     }
 
     @Test
+    fun slowDragSettlesOnTheNearestReadingAtRelease() = withPage() {
+        val bounds = row().boundsInRoot
+        val axis = row().config[SemanticsProperties.HorizontalScrollAxisRange]
+        val step = axis.maxValue() / chart.bars.lastIndex
+        gesture(Offset(bounds.right - 40f, bounds.center.y), Offset(-3f * step, 0f))
+        assertWhole(3)
+        assertHighlight(3)
+        gesture(Offset(bounds.left + 40f, bounds.center.y), Offset(3f * step, 0f))
+        assertWhole(0)
+        assertHighlight(0)
+    }
+
+    @Test
     fun allReadingsReachableAtLargeType() = withPage() {
         val charts = listOf(chart, HabitFixtures.hourChart(), HabitFixtures.weekdayChart())
         for (landscape in listOf(false, true)) for (font in listOf(1f, 1.3f, 2f)) for (model in charts) {
