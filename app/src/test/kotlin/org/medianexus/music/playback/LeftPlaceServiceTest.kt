@@ -850,8 +850,12 @@ class LeftPlaceServiceTest {
         val first = CompletableDeferred<Unit>()
         val second = CompletableDeferred<Unit>()
         var arrived = 0
-        svc.resumptionWaited = { if (++arrived == 1) first.await() else second.await() }
         val loser = requestPlay(inside)
+        val firstTicket = Choices.latest
+        svc.resumptionWaited = { ticket ->
+            arrived++
+            if (ticket == firstTicket) first.await() else second.await()
+        }
         var fallback = false
         // MediaSessionImpl 1.11.1 runs this listener inline on the application looper.
         loser.addListener({

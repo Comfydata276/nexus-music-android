@@ -946,7 +946,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Tests only: what a Play waiting for the saved queue does once it has waited (a gate). */
     @androidx.annotation.VisibleForTesting
-    internal var resumptionWaited: suspend () -> Unit = {}
+    internal var resumptionWaited: suspend (Long?) -> Unit = {}
 
     /** Playing could not be started from where it was asked for: said on the session, in
      *  the player's error line, until the next start that works (see [cannotStart]). */
@@ -3675,7 +3675,7 @@ class PlaybackService : MediaLibraryService() {
         private suspend fun resumption(controller: MediaSession.ControllerInfo, isForPlayback: Boolean, place: Long?): MediaItemsWithStartPosition {
             val era = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
             val ready = era != null && withTimeoutOrNull(RESUME_WAIT_MILLIS) { era.restoring.await() } != null && era === this@PlaybackService.era
-            resumptionWaited()
+            resumptionWaited(place)
             if (BuildConfig.DEBUG && withContext(Dispatchers.IO) {
                     org.medianexus.music.update.DebugUpdates.installerFault(this@PlaybackService) == "hold-play"
                 }) kotlinx.coroutines.delay(3_000)
