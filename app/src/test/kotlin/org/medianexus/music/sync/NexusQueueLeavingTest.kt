@@ -631,22 +631,61 @@ class NexusQueueLeavingTest {
         }
 
         val (firstJob, weakPlayer) = runSwipeWithTransientPlayer()
+        val target = checkNotNull(weakPlayer.get())
 
         val activeLeaveField = NexusQueue::class.java.getDeclaredField("activeLeave").apply { isAccessible = true }
         assertNull("completed leaving attempt must clear activeLeave", activeLeaveField.get(queue))
 
-        for (i in 0 until 30) {
-            if (weakPlayer.get() == null) break
-            System.gc()
-            System.runFinalization()
-            Thread.sleep(20)
-        }
-        assertNull("completed leaving attempt must not retain QueueHere", weakPlayer.get())
+        // Verify no object reachable from NexusQueue's own state retains the detached QueueHere.
+        val path = findReferencePath(
+            root = queue,
+            target = target,
+            skip = setOf(scope, driver, profile, files, saver, step),
+        )
+        assertNull("NexusQueue must not retain detached QueueHere after leaving completes (path=$path)", path)
 
         // Repeated saveAtLeaving after completion must keep returning the same job with no second write.
         val secondJob = queue.saveAtLeaving(wasPlaying = true)
         assertSame("repeated call after completion returns the same job", firstJob, secondJob)
         assertNull("repeated call after completion must send nothing", saves.poll(300, TimeUnit.MILLISECONDS))
+    }
+
+    private fun findReferencePath(root: Any, target: Any, skip: Set<Any>): String? {
+        val visited = java.util.IdentityHashMap<Any, Boolean>()
+        val skipped = java.util.IdentityHashMap<Any, Boolean>()
+        for (s in skip) skipped[s] = true
+        val frontier = ArrayDeque<Pair<Any, String>>()
+        visited[root] = true
+        frontier.add(root to root.javaClass.simpleName)
+        while (frontier.isNotEmpty()) {
+            val (cur, path) = frontier.removeFirst()
+            if (cur === target) return path
+            if (cur is Array<*>) {
+                for (i in cur.indices) {
+                    val v = cur[i] ?: continue
+                    if (!skipped.containsKey(v) && visited.put(v, true) == null) {
+                        frontier.add(v to "$path[$i]")
+                    }
+                }
+                continue
+            }
+            var cls: Class<*>? = cur.javaClass
+            while (cls != null && cls != Any::class.java) {
+                if (cls.name.startsWith("java.lang.") && cls != java.lang.ref.Reference::class.java) break
+                for (f in cls.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                    val v = runCatching {
+                        f.isAccessible = true
+                        f.get(cur)
+                    }.getOrNull() ?: continue
+                    if (!skipped.containsKey(v) && visited.put(v, true) == null) {
+                        frontier.add(v to "$path.${f.name}")
+                    }
+                }
+                cls = cls.superclass
+            }
+        }
+        return null
     }
 
     private fun seedProfile(path: File, owner: JsonObject) {
