@@ -26,6 +26,7 @@ import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import org.medianexus.music.ui.theme.Theme
@@ -44,7 +45,7 @@ internal fun rememberHabitReadings(chart: HabitChart): PagerState {
 @Composable
 internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
     val colors = Theme.colors
-    val style = Theme.type.body.copy(color = colors.text)
+    val style = Theme.type.body.copy(color = colors.text, textAlign = TextAlign.Center)
     val shape = RoundedCornerShape(Theme.dimens.radius)
     val minSize = Theme.dimens.touch
     val padding = 8.dp
@@ -84,7 +85,7 @@ internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
                     .padding(padding),
                 contentAlignment = Alignment.Center,
             ) {
-                BasicText(bars[index].text, style = style)
+                BasicText(bars[index].text, Modifier.fillMaxWidth(), style = style)
             }
         }
     }
