@@ -1665,6 +1665,35 @@ class SignInTest {
     }
 
     @Test
+    fun signInPressedWhileSignOutNoteIsWaitingCompletesOnceClockRuns() {
+        val first = plainGraph()
+        standIn.account = 73
+        standIn.signIn(app)
+        val firstDriver = first.nexus!!
+        // Sign out while the backend is unreachable so the durable sign-out note stays waiting on disk.
+        standIn.backendThere = false
+        firstDriver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        shown(firstDriver) { it.screen == "sign_in" }
+        until { Unit.takeIf { first.session.state.value == SessionState.SignedOut } }
+        assertTrue(
+            "Sign-out note must remain waiting on disk before restart",
+            first.nexusKept.load()?.notes?.isNotEmpty() == true,
+        )
+
+        // Restart the app with the backend back and press sign-in while the note is still waiting.
+        val before = standIn.asked.size
+        val second = plainGraph()
+        standIn.account = 74
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+
+        assertTrue("Second sign-in must reach SignedIn", second.session.state.value is SessionState.SignedIn)
+        val sent = standIn.asked.drop(before)
+        val signOutAt = sent.indexOf("POST /nexus/api/signout")
+        val signInAt = sent.indexOf("POST /nexus/api/signin")
+        assertTrue("Expected POST /nexus/api/signout before POST /nexus/api/signin; saw $sent", signOutAt >= 0 && signInAt > signOutAt)
+    }
+
+    @Test
     fun firstVersionTwoNoticeBlocksCaptureEvenWithAnAcknowledgementForAnotherOwner() {
         File(app.noBackupFilesDir, "nexus-notices-seen.json").writeText("""[
             {"backend_id":"${BackendStandIn.BACKEND_ID}","account":8},
