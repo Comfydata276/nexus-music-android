@@ -104,7 +104,7 @@ internal fun DecemberRoute(
     val work = rememberCoroutineScope()
 
     if (viewOverride == null) {
-        LaunchedEffect(candidates) { nexus?.listening?.updateCandidates(candidates) }
+        LaunchedEffect(visible, candidates) { if (visible) nexus?.listening?.updateCandidates(candidates, visit) }
         DisposableEffect(nexus, visible) {
             if (nexus != null && visible) { nexus.recapWanted(Nexus.RecapDemand.DECEMBER); onDispose { nexus.recapUnwanted(Nexus.RecapDemand.DECEMBER) } }
             else onDispose {}

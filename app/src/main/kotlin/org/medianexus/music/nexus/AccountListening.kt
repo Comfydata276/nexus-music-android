@@ -687,9 +687,10 @@ internal class AccountListening(
 
     /** Library or playlist candidates changed: bumps monotonic revision synchronously and
      *  triggers off-thread reprojection without making any network call. */
-    fun updateCandidates(candidates: StatsCandidates) {
+    fun updateCandidates(candidates: StatsCandidates, visit: Long = 0L) {
         if (stopped) return
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
             if (candidates == latestCandidates) return@synchronized null
             latestCandidates = candidates
             if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null

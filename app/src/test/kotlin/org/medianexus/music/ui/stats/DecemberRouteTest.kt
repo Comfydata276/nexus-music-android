@@ -86,6 +86,7 @@ import org.medianexus.music.nexus.BackendStandIn
 import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.RecapPress
+import org.medianexus.music.nexus.StatsCandidates
 import org.medianexus.music.store.SecretBox
 import org.medianexus.music.store.SongTable
 import org.medianexus.music.ui.ComposeAwake
@@ -1268,6 +1269,11 @@ class DecemberRouteTest {
         }
     }
 
+    private fun latestPlaylistCandidates(listening: AccountListening): List<Pair<String, String>> {
+        val field = AccountListening::class.java.getDeclaredField("latestCandidates").apply { isAccessible = true }
+        return (field.get(listening) as StatsCandidates).playlists
+    }
+
     @Test
     fun predictiveBackCancelPreservesLivePlaylistRowTarget() {
         serveLivePlaylists(AtomicReference(listOf("pl-1" to "Night Drive")))
@@ -1293,7 +1299,7 @@ class DecemberRouteTest {
         layoutWindow(activity, 360, 2400)
         settleWorker(nexus)
 
-        // Preview Stats underneath via predictive Back, then cancel the gesture.
+        // (1) Preview Stats underneath via predictive Back, then cancel the gesture.
         activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
         activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(120f, 300f, 0.35f, BackEventCompat.EDGE_LEFT))
         layoutWindow(activity, 360, 2400)
@@ -1311,10 +1317,106 @@ class DecemberRouteTest {
         assertNotNull("Night Drive playlist row still rendered after cancelled predictive Back", afterCancel)
         val click = afterCancel!!.config.getOrNull(SemanticsActions.OnClick)
         assertNotNull("Night Drive playlist row must remain clickable after cancelled predictive Back", click)
-        click!!.action!!.invoke()
-        val opened = waitUi(activity, 360, 2400, "Route.Playlist opened from live Night Drive row") {
+
+        // (2) Non-owner visit refusal: a stale/foreign visit calling updateCandidates(empty) is refused.
+        listening.updateCandidates(StatsCandidates(), visit = listening.newVisit())
+        settleWorker(nexus)
+        layoutWindow(activity, 360, 2400)
+        assertTrue("non-owner updateCandidates must not clear latest playlist candidates", latestPlaylistCandidates(listening).isNotEmpty())
+        val afterForeign = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        assertNotNull("non-owner updateCandidates must leave Night Drive clickable", afterForeign)
+
+        // (3) December visible gate: hiding December under Now Playing must not wipe playlist candidates.
+        ui.nowPlaying = true
+        layoutWindow(activity, 360, 2400)
+        frames(60)
+        layoutWindow(activity, 360, 2400)
+        assertTrue("hidden December must not overwrite playlist candidates with empty list", latestPlaylistCandidates(listening).isNotEmpty())
+        ui.nowPlaying = false
+        val afterNowPlaying = waitUi(activity, 360, 2400, "Night Drive clickable after Now Playing closes") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+
+        // (4) Mirror case: tap Night Drive -> Route.Playlist; predictive Back previewing December -> cancel -> commit -> Night Drive clickable again.
+        afterNowPlaying.config[SemanticsActions.OnClick].action!!.invoke()
+        val opened1 = waitUi(activity, 360, 2400, "Route.Playlist opened from live Night Drive row") {
             (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
         }
-        assertEquals(Route.Playlist("pl-1", "Night Drive"), opened)
+        assertEquals(Route.Playlist("pl-1", "Night Drive"), opened1)
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(120f, 300f, 0.35f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 2400)
+        frames(100)
+        layoutWindow(activity, 360, 2400)
+        activity.onBackPressedDispatcher.dispatchOnBackCancelled()
+        layoutWindow(activity, 360, 2400)
+        frames(300)
+        layoutWindow(activity, 360, 2400)
+        assertEquals("cancelling predictive Back from Playlist stays on Playlist", Route.Playlist("pl-1", "Night Drive"), ui.navigator.visible.last().route)
+
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 300f, 0.5f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 2400)
+        activity.onBackPressedDispatcher.onBackPressed()
+        val decAfterCommit = waitUi(activity, 360, 2400, "Night Drive clickable on December after committed Back from Playlist") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+        decAfterCommit.config[SemanticsActions.OnClick].action!!.invoke()
+        val opened2 = waitUi(activity, 360, 2400, "Route.Playlist reopened after mirror Back commit") {
+            (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
+        }
+        assertEquals(Route.Playlist("pl-1", "Night Drive"), opened2)
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+
+        // Return to December, then preview Stats via predictive Back -> COMMIT: Stats receives its candidates and its playlist card opens Route.Playlist.
+        ui.navigator.backPressed()
+        waitUi(activity, 360, 2400, "returned to December before Stats commit") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 300f, 0.5f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 2400)
+        frames(100)
+        layoutWindow(activity, 360, 2400)
+        activity.onBackPressedDispatcher.onBackPressed()
+        val statsPlaylistCard = waitUi(activity, 360, 2400, "live Night Drive card on Stats after committed predictive Back") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.Stats(0) || listening.state.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        // (5) Stats visible gate: hiding Stats under Now Playing must not wipe playlist candidates.
+        ui.nowPlaying = true
+        layoutWindow(activity, 360, 2400)
+        frames(60)
+        layoutWindow(activity, 360, 2400)
+        assertTrue("hidden Stats must not overwrite playlist candidates with empty list", latestPlaylistCandidates(listening).isNotEmpty())
+        ui.nowPlaying = false
+        val statsPlaylistAgain = waitUi(activity, 360, 2400, "Night Drive card clickable on Stats after Now Playing closes") {
+            if (listening.state.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        statsPlaylistAgain.config[SemanticsActions.OnClick].action!!.invoke()
+        val openedFromStats = waitUi(activity, 360, 2400, "Route.Playlist opened from Stats Night Drive card") {
+            (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
+        }
+        assertEquals(Route.Playlist("pl-1", "Night Drive"), openedFromStats)
     }
 }

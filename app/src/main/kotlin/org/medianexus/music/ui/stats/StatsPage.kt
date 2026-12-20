@@ -259,7 +259,7 @@ internal fun StatsPage(
 
     val visit = remember(nexus, route) { nexus?.listening?.newVisit() ?: 0L }
     if (viewOverride == null) {
-        LaunchedEffect(candidates) { nexus?.listening?.updateCandidates(candidates) }
+        LaunchedEffect(visible, candidates) { if (visible) nexus?.listening?.updateCandidates(candidates, visit) }
         DisposableEffect(nexus, visible) {
             if (nexus != null && visible) { nexus.recapWanted(Nexus.RecapDemand.STATS); onDispose { nexus.recapUnwanted(Nexus.RecapDemand.STATS) } }
             else onDispose {}
