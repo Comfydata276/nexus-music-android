@@ -294,7 +294,8 @@ class DecemberRouteTest {
                         statsEmptyToday -> "lookback_empty"
                         else -> "lookback"
                     }
-                    standIn.feature(kind, life = life, change = change, day = "2026-12-08")
+                    val day = if (rule == "heard_30s") "2026-12-08" else query["from_date"]?.jsonPrimitive?.content ?: "2027-01-02"
+                    standIn.feature(kind, life = life, change = change, day = day)
                 }
                 SEND -> {
                     val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
