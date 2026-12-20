@@ -8,6 +8,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -797,5 +799,337 @@ class StatsReadQueueTest {
         assertEquals(0L, decodedEmpty.starts)
         assertEquals("No song starts recorded today.", decodedEmpty.empty)
         assertEquals("Some records couldn’t be read. These figures may be incomplete.", decodedEmpty.habitsNote)
+    }
+
+    /**
+     * Regression guard for the `live?.let { put("live", it) } ?: put("live", JsonNull)` overwrite:
+     * `AccountListening.open(0)` must serialize a non-null `"live"` route across `admit`,
+     * `stats_write`, `transport_ended`, and `driver_done` so the summary + look-back reach the
+     * server and publish a ready 6-figure view.
+     */
+    @Test
+    fun adapterPreservesLiveRouteAcrossAdmitAndWriteCallbacks() {
+        val graph = makeGraph()
+        val statsCalls = AtomicInteger(0)
+        val lookbackCalls = AtomicInteger(0)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsCalls.incrementAndGet()
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    lookbackCalls.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 38
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview && it.statsLookback } }
+
+        nexus.listening.open(0)
+        val ready = awaitValue(seconds = 3) {
+            nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+        }
+        assertNotNull("adapter must preserve live route across admit/stats_write and load Today", ready)
+        assertTrue("summary request reached server", statsCalls.get() >= 1)
+        assertTrue("lookback request reached server", lookbackCalls.get() >= 1)
+        assertEquals("loaded Today view has 6 figures", 6, ready!!.view!!.figures.size)
+        assertNull("no error words stamped", ready.words)
+    }
+
+    /**
+     * Second-read risk #1 (prefetch handoff): when a visible "This week" open revokes an in-flight
+     * Today prefetch, BOTH completion orders (driver_done before transport_ended when the socket
+     * is held, and transport_ended before driver_done when the socket closes first) must hand off
+     * to the visible This week route without suppressing `show` or reselecting Today.
+     */
+    @Test
+    fun prefetchHandoffToVisibleWeekSucceedsInBothCompletionOrders() {
+        // Order A: driver_done finishes first (via revoke -> giveUp) while the granted prefetch
+        // socket is still held at MockWebServer; transport_ended runs second and emits the visible
+        // This-week prepare.
+        run {
+            val graph = makeGraph()
+            val prefetchArrived = CountDownLatch(1)
+            val releasePrefetch = CountDownLatch(1)
+            val heldFirst = AtomicBoolean(true)
+            standIn.answer = { request ->
+                when (request.url.encodedPath) {
+                    "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                    "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                    "/nexus/api/events/stats" -> {
+                        if (heldFirst.compareAndSet(true, false)) {
+                            prefetchArrived.countDown()
+                            releasePrefetch.await(10, TimeUnit.SECONDS)
+                            standIn.feature("stats")
+                        } else {
+                            standIn.feature("stats")
+                        }
+                    }
+                    "/nexus/api/events/lookback" -> {
+                        val body = request.body?.utf8().orEmpty()
+                        val day = requestedDay(body)
+                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                        else standIn.feature("lookback", day = day)
+                    }
+                    else -> standIn.there(request)
+                }
+            }
+            try {
+                graph.resumed.value = true
+                standIn.account = 39
+                standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+                val nexus = graph.nexus!!
+                found("verified session (order A)") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+                assertTrue("prefetch arrived on wire (order A)", prefetchArrived.await(5, TimeUnit.SECONDS))
+                // Open This week (period 1) while prefetch is granted on wire: revoke completes
+                // driver_done FIRST; releasing the socket triggers transport_ended SECOND.
+                nexus.listening.open(1)
+                Thread.sleep(150)
+                releasePrefetch.countDown()
+                val weekReady = awaitValue(seconds = 3) {
+                    nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+                }
+                assertNotNull("order A (driver_done then transport_ended) published visible This week", weekReady)
+                assertEquals("order A kept This week period", 1, weekReady!!.period)
+                assertEquals("order A loaded 6 figures", 6, weekReady.view!!.figures.size)
+                assertNull("order A stamped no error", weekReady.words)
+            } finally {
+                releasePrefetch.countDown()
+            }
+        }
+
+        // Order B: transport_ended runs first (socket finishes with 503 right before driver_done
+        // delivers) while a visible This week route has already attached and superseded Today.
+        run {
+            val graph = makeGraph()
+            val prefetchArrived = CountDownLatch(1)
+            val releasePrefetch = CountDownLatch(1)
+            val heldFirst = AtomicBoolean(true)
+            standIn.answer = { request ->
+                when (request.url.encodedPath) {
+                    "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                    "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                    "/nexus/api/events/stats" -> {
+                        if (heldFirst.compareAndSet(true, false)) {
+                            prefetchArrived.countDown()
+                            releasePrefetch.await(10, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(503).build()
+                        } else {
+                            standIn.feature("stats")
+                        }
+                    }
+                    "/nexus/api/events/lookback" -> {
+                        val body = request.body?.utf8().orEmpty()
+                        val day = requestedDay(body)
+                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                        else standIn.feature("lookback", day = day)
+                    }
+                    else -> standIn.there(request)
+                }
+            }
+            try {
+                graph.resumed.value = true
+                standIn.account = 40
+                standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+                val nexus = graph.nexus!!
+                found("verified session (order B)") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+                assertTrue("prefetch arrived on wire (order B)", prefetchArrived.await(5, TimeUnit.SECONDS))
+                releasePrefetch.countDown()
+                nexus.listening.open(1)
+                val weekReady = awaitValue(seconds = 3) {
+                    nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+                }
+                assertNotNull("order B (transport_ended then driver_done) published visible This week", weekReady)
+                assertEquals("order B kept This week period", 1, weekReady!!.period)
+                assertEquals("order B loaded 6 figures", 6, weekReady.view!!.figures.size)
+                assertNull("order B stamped no error", weekReady.words)
+            } finally {
+                releasePrefetch.countDown()
+            }
+        }
+    }
+
+    /**
+     * Second-read risk #2 (worker-led generation change): if the clock rolls past midnight while
+     * a summary is in flight, the worker's `transport_ended`/`driver_done` callback causes core's
+     * `ReadQueue` to advance from `G` to `G+1` without a UI route call. `AccountListening` must
+     * adopt `G+1` under `routeLock` and publish the new day's projection rather than dropping it.
+     */
+    @Test
+    fun workerLedMidnightBoundaryAdvancesGenerationAndPublishesNewDay() {
+        val graph = makeGraph()
+        val armed = AtomicBoolean(false)
+        val heldFirst = AtomicBoolean(true)
+        val firstArrived = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (armed.get() && heldFirst.compareAndSet(true, false)) {
+                        firstArrived.countDown()
+                        releaseFirst.await(10, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        val zone = ZoneId.of("Australia/Brisbane")
+        val clock = AtomicReference(Instant.parse("2026-12-20T13:59:59Z")) // 2026-12-20 23:59:59 +10:00
+        var customListening: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 41
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            customListening = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+                clockNow = { clock.get() },
+                zoneNow = { zone },
+            )
+            armed.set(true)
+            customListening.open(0)
+            assertTrue("Dec 20 summary reached wire", firstArrived.await(5, TimeUnit.SECONDS))
+            val genBeforeMidnight = customListening.state.value.generation
+            assertTrue("initial generation recorded", genBeforeMidnight > 0L)
+
+            // Roll clock past midnight WITHOUT calling boundary() or open(): only the worker's
+            // transport_ended/driver_done callback sees 2026-12-21 and advances core to G+1!
+            clock.set(Instant.parse("2026-12-20T14:00:05Z")) // 2026-12-21 00:00:05 +10:00
+            releaseFirst.countDown()
+
+            val rolledReady = awaitValue(seconds = 5) {
+                customListening.state.value.takeIf {
+                    it.period == 0 && it.status == "ready" && it.view != null &&
+                        it.range?.get("day")?.jsonPrimitive?.contentOrNull == "2026-12-21"
+                }
+            }
+            assertNotNull("worker-led midnight generation advance must publish Dec 21 view", rolledReady)
+            assertTrue("generation advanced past Dec 20", rolledReady!!.generation > genBeforeMidnight)
+            assertEquals("Dec 21 view has 6 figures", 6, rolledReady.view!!.figures.size)
+        } finally {
+            releaseFirst.countDown()
+            customListening?.shutdown()
+        }
+    }
+
+    /**
+     * Second-read risk #3 (shutdown): cancelling `AccountListening` via `shutdown()` while a
+     * retained `prepare` is queued or suspended must submit `driver_done(Stopped)` exactly once so
+     * the native `ReadQueue` slot drains and a subsequent adapter on the same account loads cleanly.
+     */
+    @Test
+    fun shutdownRetiresRetainedAttemptSoReentryLoadsCleanly() {
+        val graph = makeGraph()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        var firstAdapter: AccountListening? = null
+        var secondAdapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 42
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            val enteredPost = CountDownLatch(1)
+            val neverReturns = CompletableDeferred<FeatureResult>()
+            firstAdapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { _, _, _ ->
+                    enteredPost.countDown()
+                    neverReturns.await()
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+            firstAdapter.open(0)
+            assertTrue("first adapter entered postStats with retained attempt", enteredPost.await(5, TimeUnit.SECONDS))
+
+            // Shut down the first adapter immediately while its retained attempt is suspended.
+            firstAdapter.shutdown()
+            firstAdapter = null
+
+            // Also verify back-to-back open()+shutdown() before Dispatchers.IO enters launchPrepare.
+            val racingAdapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+            racingAdapter.open(0)
+            racingAdapter.shutdown()
+
+            // A fresh adapter on the same account must find the native ReadQueue slot drained and load cleanly.
+            secondAdapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+            secondAdapter.open(0)
+            val ready = awaitValue(seconds = 5) {
+                secondAdapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("re-entry adapter after shutdown must load cleanly", ready)
+            assertEquals("re-entry loaded 6 figures", 6, ready!!.view!!.figures.size)
+            assertNull("no error words stamped", ready.words)
+        } finally {
+            firstAdapter?.shutdown()
+            secondAdapter?.shutdown()
+        }
     }
 }

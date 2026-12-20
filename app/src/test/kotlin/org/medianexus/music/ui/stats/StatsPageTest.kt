@@ -86,6 +86,7 @@ import org.medianexus.music.nexus.PlayBegan
 import org.medianexus.music.nexus.PlayOrigin
 import org.medianexus.music.nexus.PlaySound
 import org.medianexus.music.nexus.StatsCalendar
+import org.medianexus.music.nexus.StatsScreenState
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.playback.PlayerConnection
 import org.medianexus.music.playback.PlayingFrom
@@ -334,12 +335,15 @@ class StatsPageTest {
         assertEquals("7 starts • Lantern Crew", statsAlbumSubtitle(albumWithArtist))
         assertEquals("7 starts", statsAlbumSubtitle(albumNoArtist))
 
+        val scope = AppScope(buildJsonObject { put("backend", "aa"); put("account", 1); put("restore", 1); put("life", 1) })
+        val screen = StatsScreenState(scope = scope, period = 0, firstMs = 1_700_000_000_000L)
+        assertEquals(1_700_000_000_000L, statsFirstMs(screen, scope, online = true, capable = true, held = false))
+        assertNull(statsFirstMs(screen, scope, online = false, capable = true, held = false))
+
         val sampleView = StatsView.fromOverview(sampleOverview())
-        assertEquals("Err", statsError("Err", sampleView))
-        assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice("Err", sampleView))
+        assertEquals("Err", statsNotice("Err", sampleView))
         assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice(null, sampleView))
-        assertEquals("Err", statsError("Err", StatsView.empty))
-        assertNull(statsNotice("Err", StatsView.empty))
+        assertEquals("Err", statsNotice("Err", StatsView.empty))
         assertEquals(StatsWords.empty(0), statsEmpty("Err", StatsView.empty, 0))
         assertEquals("Checking", statsEmpty("Checking", null, 0))
     }
@@ -424,7 +428,7 @@ class StatsPageTest {
     }
 
     @Test
-    fun refreshFailureKeepsPartialCapNoticeAndCachedFiguresWithErrorAboveBoth() {
+    fun refreshFailureReplacesPartialCapNoticeAboveFiguresAndKeepsEmptyMessage() {
         val fixture = signedInWithStatsFixture(sampleOverview())
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controllers += controller
@@ -443,20 +447,19 @@ class StatsPageTest {
             val list = nodes(root)
             list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
         }
-        // Fail the next refresh and trigger explicit refresh: cached figures + separate partial notice stay, with error above both!
+        // Fail the next refresh and trigger explicit refresh: cached figures stay, and error replaces partial cap notice (matching Windows src/pages.rs:32-34).
         fixture.failNext.set(true)
         fixture.ui.graph.nexus!!.listening.refresh(force = true)
-        val all = found("refresh error shown above partial notice and figures") {
+        val all = found("refresh error replaces partial cap notice above figures") {
             frames(100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
         }
         val error = all.first { StatsWords["unavailable"] in words(it) }
-        val partial = all.first { "Showing the latest 32,000" in words(it) }
         val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
-        assertTrue("error sits above partial cap notice", error.boundsInRoot.bottom <= partial.boundsInRoot.top)
-        assertTrue("partial cap notice stays above figures", partial.boundsInRoot.bottom <= figures.boundsInRoot.top)
+        assertTrue("error notice sits above figures", error.boundsInRoot.bottom <= figures.boundsInRoot.top)
+        assertFalse("partial cap note is hidden while refresh error stands", all.any { "Showing the latest 32,000" in words(it) })
     }
 
     @Test
@@ -510,9 +513,15 @@ class StatsPageTest {
                 }
             }
         }
-        frames(600)
-        val root = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
-        val all = nodes(root)
+        val all = found("landscape figures loaded") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf {
+                it.any { n -> "45" in words(n) && "minutes listened" in words(n) } &&
+                    it.any { n -> "2" in words(n) && "artists" in words(n) }
+            }
+        }
         val fig1 = all.first { "45" in words(it) && "minutes listened" in words(it) }
         val fig4 = all.first { "2" in words(it) && "artists" in words(it) }
         assertEquals("all four figures fit on one row at 640dp landscape", fig1.boundsInRoot.top, fig4.boundsInRoot.top, 1f)

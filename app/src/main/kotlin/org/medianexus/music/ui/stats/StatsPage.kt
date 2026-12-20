@@ -68,6 +68,7 @@ import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.HeldWords
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsCandidates
+import org.medianexus.music.nexus.StatsScreenState
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.downloads.RowMark
 import org.medianexus.music.ui.downloads.rememberDownloadMarks
@@ -148,6 +149,16 @@ internal fun fitTitleToLines(title: String, fits: (String) -> Boolean): String {
  *  matching finishes and duplicate/unmatched rows never collide. */
 internal fun statsRankKey(kind: CardKind, index: Int, rowKey: String, rowName: String): String =
     "$kind/#$index/$rowKey/$rowName"
+
+/** Remembered `first_ms` across period tabs for the current online, capable, unheld session
+ *  (Stage 2 C3 replaces stub). */
+internal fun statsFirstMs(
+    screen: StatsScreenState?,
+    scope: AppScope?,
+    online: Boolean,
+    capable: Boolean,
+    held: Boolean,
+): Long? = null
 
 /** The partial-cap notice shown above the figures when data is present (kept separate from
  *  any refresh error shown above it, matching LBQ §3 and Windows' `pages::stats_page`). */
