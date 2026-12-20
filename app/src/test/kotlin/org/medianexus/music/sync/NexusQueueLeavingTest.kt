@@ -1,6 +1,7 @@
 package org.medianexus.music.sync
 
 import java.io.File
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -35,6 +36,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -88,6 +90,7 @@ class NexusQueueLeavingTest {
     private lateinit var session: SharingSession
     private lateinit var profile: SharingProfile
     private lateinit var player: FakeSharingPlayer
+    private lateinit var step: QueueStep
     private lateinit var files: QueueFiles
     private lateinit var saver: QueueSaver
     private lateinit var queue: NexusQueue
@@ -286,7 +289,7 @@ class NexusQueueLeavingTest {
         files = QueueFiles(File(dataDir, "queue.json"), File(dataDir, "queue.place.json"))
         saver = QueueSaver(scope, Dispatchers.Unconfined)
         player = FakeSharingPlayer(listOf(trackA, trackB), files, saver)
-        val step = QueueStep(
+        step = QueueStep(
             save = { _, _ -> },
             saved = { Timed(PlayQueue(), null) },
             deviceId = { "01020304" },
@@ -590,6 +593,60 @@ class NexusQueueLeavingTest {
         assertTrue("sounding save carries live place", newSongSave["place"] != null && newSongSave["place"] != JsonNull)
         assertEquals("song-b", (newSongSave.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
         assertEquals(newPlayPress.at, (newSongSave.getValue("claimed_at") as JsonPrimitive).long)
+    }
+
+    @Test
+    fun a_completed_leaving_attempt_releases_the_player_and_repeated_calls_return_same_job() = runBlocking {
+        suspend fun runSwipeWithTransientPlayer(): Pair<kotlinx.coroutines.Job, WeakReference<QueueHere>> {
+            val transientPlayer = FakeSharingPlayer(listOf(trackA, trackB), files, saver)
+            val weak = WeakReference<QueueHere>(transientPlayer)
+            step.here = transientPlayer
+            transientPlayer.cursor = 0
+            transientPlayer.position = 5.0
+            transientPlayer.sounding = true
+            transientPlayer.revision++
+            transientPlayer.writeLocal()
+            val press = checkNotNull(queue.atPress(PlaybackPress.AppStart))
+            queue.claimed(press)
+            advanceAndPulse(3_500L)
+            assertNotNull("initial save must arrive", saves.poll(5, TimeUnit.SECONDS))
+            awaitAcknowledged()
+
+            // Play on inside the 60 s refresh window, then swipe away.
+            elapsedMs.addAndGet(20_000L)
+            nowSeconds.addAndGet(20L)
+            transientPlayer.position = 25.0
+            transientPlayer.sounding = false
+            transientPlayer.writeLocal()
+            val job = queue.saveAtLeaving(wasPlaying = true)
+            assertNotNull("leaving save job must be returned", job)
+            job!!.join()
+            val leavingSave = saves.poll(5, TimeUnit.SECONDS)
+            assertNotNull("leaving save payload must arrive", leavingSave)
+            assertFalse("leaving save is silent", (leavingSave!!.getValue("sounding") as JsonPrimitive).boolean)
+
+            // Detach the service's QueueHere (as onDestroy does).
+            step.here = null
+            return job to weak
+        }
+
+        val (firstJob, weakPlayer) = runSwipeWithTransientPlayer()
+
+        val activeLeaveField = NexusQueue::class.java.getDeclaredField("activeLeave").apply { isAccessible = true }
+        assertNull("completed leaving attempt must clear activeLeave", activeLeaveField.get(queue))
+
+        for (i in 0 until 30) {
+            if (weakPlayer.get() == null) break
+            System.gc()
+            System.runFinalization()
+            Thread.sleep(20)
+        }
+        assertNull("completed leaving attempt must not retain QueueHere", weakPlayer.get())
+
+        // Repeated saveAtLeaving after completion must keep returning the same job with no second write.
+        val secondJob = queue.saveAtLeaving(wasPlaying = true)
+        assertSame("repeated call after completion returns the same job", firstJob, secondJob)
+        assertNull("repeated call after completion must send nothing", saves.poll(300, TimeUnit.MILLISECONDS))
     }
 
     private fun seedProfile(path: File, owner: JsonObject) {

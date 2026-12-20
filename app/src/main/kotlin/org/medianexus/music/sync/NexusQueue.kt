@@ -57,7 +57,6 @@ internal class NexusQueue(
     /** `fence`: one-host mode's writer fence as it stood at the choice ([HostFence]). */
     private class LocalChoice(val press: Press?, val fence: Long = HostFence.mark())
     private class LeavingAttempt(
-        val id: Long,
         val choice: LocalChoice,
         val scope: AppScope,
         val generation: Long,
@@ -94,7 +93,6 @@ internal class NexusQueue(
     @Volatile private var leaving = false
     @Volatile private var unacknowledgedClaim = false
     private val leaveLock = Any()
-    private var leavingId = 0L
     @Volatile private var activeLeave: LeavingAttempt? = null
     private var leavingJob: Job? = null
     private var wake: Job? = null
@@ -122,7 +120,6 @@ internal class NexusQueue(
         if (choice != null) {
             synchronized(leaveLock) {
                 leaving = false
-                leavingId++
                 activeLeave = null
                 leavingJob = null
             }
@@ -147,7 +144,6 @@ internal class NexusQueue(
     fun disarmLeaving() {
         synchronized(leaveLock) {
             leaving = true
-            leavingId++
             activeLeave = null
             leavingJob = null
             wake?.cancel()
@@ -189,7 +185,6 @@ internal class NexusQueue(
                 return null
             }
             val attempt = LeavingAttempt(
-                id = ++leavingId,
                 choice = choiceOfQueue,
                 scope = turn.scope,
                 generation = sharingGeneration(),
@@ -199,7 +194,13 @@ internal class NexusQueue(
             )
             activeLeave = attempt
             return scope.launch(Dispatchers.IO) {
-                record.working { sending.withLock { save(leavingAttempt = attempt) } }
+                try {
+                    record.working { sending.withLock { save(leavingAttempt = attempt) } }
+                } finally {
+                    synchronized(leaveLock) {
+                        if (activeLeave === attempt) activeLeave = null
+                    }
+                }
             }.also { leavingJob = it }
         }
     }
@@ -233,7 +234,6 @@ internal class NexusQueue(
         }
         synchronized(leaveLock) {
             leaving = false
-            leavingId++
             activeLeave = null
             leavingJob = null
         }
