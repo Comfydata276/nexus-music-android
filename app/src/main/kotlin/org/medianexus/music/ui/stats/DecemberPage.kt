@@ -109,11 +109,11 @@ internal fun decemberTargets(
     menu: (Song) -> Unit = {},
     /** The phone's own state of a song at its place (`start`, as given to [play]) in its list. */
     songState: (song: Song, start: Int) -> DecemberSongState = { _, _ -> DecemberSongState() },
-    render: DecemberLibrary = library(),
+    render: DecemberLibrary? = null,
 ): DecemberTargets {
     val songLists = view.blocks.filterIsInstance<Block.Ranked>().filter { it.section == Section.SONGS }
     return DecemberTargets { target ->
-        val now = render
+        val now = render ?: library()
         when (target.kind) {
             TargetKind.SONG -> now.songs[target.id]?.let { song ->
                 val list = songLists.firstOrNull { block -> block.rows.any { it.target == target } }

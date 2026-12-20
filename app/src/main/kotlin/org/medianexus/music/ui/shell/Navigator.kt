@@ -115,7 +115,8 @@ class Navigator private constructor(saved: Saved?) {
         private set
     var motion: Motion = Motion.SWITCH
         private set
-    private var next = saved?.next ?: 0L
+    @Volatile private var next = saved?.next ?: 0L
+    val nextPlaceId: Long get() = next
     private val stacks: Map<Tab, SnapshotStateList<Place>> = Tab.entries.associateWith { tab ->
         mutableStateListOf<Place>().apply {
             // (A history saved by a build with pages this one doesn't have, requests' or jams',
@@ -188,12 +189,12 @@ class Navigator private constructor(saved: Saved?) {
         return moved
     }
 
-    /** Pop withdrawn December routes from every tab without calling [pressed]. */
-    fun removeDecember(keepId: Long = -1L): Boolean {
+    /** Pop withdrawn December routes from every tab (optionally only places created before [beforeId]) without calling [pressed]. */
+    fun removeDecember(beforeId: Long = Long.MAX_VALUE): Boolean {
         val top = visible.lastOrNull()
-        val moved = top?.route == Route.December && top.id != keepId
+        val moved = top?.route == Route.December && top.id < beforeId
         if (moved) motion = Motion.POP
-        stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December && it.id != keepId } }
+        stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December && it.id < beforeId } }
         return moved
     }
 

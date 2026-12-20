@@ -132,7 +132,12 @@ fun Shell(graph: Graph) {
             graph.toasts.show(org.medianexus.music.requests.RequestsWords["revoked"])
         }
     }
-    val decemberRevoked by (graph.nexus?.listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L to -1L) }).collectAsStateWithLifecycle()
+    val listening = graph.nexus?.listening
+    androidx.compose.runtime.DisposableEffect(listening, navigator) {
+        listening?.bindPlaceWatermark { navigator.nextPlaceId }
+        onDispose { listening?.bindPlaceWatermark(null) }
+    }
+    val decemberRevoked by (listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L to 0L) }).collectAsStateWithLifecycle()
     var seenDecemberRevoked by remember { mutableStateOf(decemberRevoked.first) }
     LaunchedEffect(decemberRevoked) {
         if (decemberRevoked.first != seenDecemberRevoked) { seenDecemberRevoked = decemberRevoked.first; navigator.removeDecember(decemberRevoked.second) }

@@ -233,12 +233,17 @@ internal class AccountListening(
     private val decemberScreen = MutableStateFlow(DecemberScreenState())
     val decemberState: StateFlow<DecemberScreenState> = decemberScreen.asStateFlow()
 
-    private val decemberRevocations = MutableStateFlow(0L to -1L)
+    private val decemberRevocations = MutableStateFlow(0L to 0L)
     val decemberInvalidated: StateFlow<Pair<Long, Long>> = decemberRevocations.asStateFlow()
     private val nextVisitId = java.util.concurrent.atomic.AtomicLong(1L)
     fun newVisit(): Long = nextVisitId.getAndIncrement()
-    private fun invalidateDecemberRoute(keepPlaceId: Long = -1L) {
-        decemberRevocations.update { (seq, _) -> (seq + 1L) to keepPlaceId }
+    @Volatile private var placeWatermark: (() -> Long)? = null
+    fun bindPlaceWatermark(read: (() -> Long)?) {
+        synchronized(routeLock) { placeWatermark = read; decemberRevocations.update { (seq, _) -> seq to 0L } }
+    }
+    private fun currentPlaceCutoff(): Long = placeWatermark?.invoke() ?: Long.MAX_VALUE
+    private fun invalidateDecemberRoute(beforePlaceId: Long = currentPlaceCutoff()) {
+        decemberRevocations.update { (seq, prev) -> (seq + 1L) to maxOf(prev, beforePlaceId) }
     }
 
     private val sent = MutableStateFlow(0L)
@@ -347,13 +352,16 @@ internal class AccountListening(
         )
     }
 
-    private fun resetDecemberLocked(withdrawn: Boolean, sendReset: Boolean = false, keepScope: AppScope? = null): JsonObject? {
+    private fun resetDecemberLocked(
+        withdrawn: Boolean, sendReset: Boolean = false, keepScope: AppScope? = null, beforePlaceId: Long = currentPlaceCutoff(),
+    ): JsonObject? {
         val owner = activeOwner
         val source = activeSource
         if (withdrawn) {
             activeOwner = 0L; activeSource = 0L; activeGeneration = 0L; activeOwnerPerson = null
             activePage = null; activePeriod = null; activeVisible = false; activeScope = null; activeVisit = 0L; activePlaceId = -1L
-            invalidateDecemberRoute()
+            disarmMidnightLocked()
+            invalidateDecemberRoute(beforePlaceId)
         }
         activeSequence = 0L
         decemberScreen.value = DecemberScreenState(
@@ -424,10 +432,9 @@ internal class AccountListening(
         return true
     }
 
-    private fun armMidnight() {
+    private fun armMidnightLocked() {
         midnightJob?.cancel()
-        val visible = synchronized(routeLock) { activeVisible && activeOwner != 0L && activeSource != 0L }
-        if (!visible || stopped) { midnightJob = null; return }
+        if (stopped || !activeVisible || activeOwner == 0L || activeSource == 0L) { midnightJob = null; return }
         val cal = calendar()
         val nowMs = (clockNowForTests?.invoke() ?: clockNow()).toEpochMilli()
         val boundaryDelay = decemberEntryFlow.value.nextBoundaryMs?.let { (it - nowMs).coerceAtLeast(1L) }
@@ -435,10 +442,12 @@ internal class AccountListening(
         midnightJob = workers.launch { delay(delayMs); boundary() }
     }
 
-    private fun disarmMidnight() {
+    private fun disarmMidnightLocked() {
         midnightJob?.cancel()
         midnightJob = null
     }
+
+    private fun armMidnight() { synchronized(routeLock) { armMidnightLocked() } }
 
     private fun retirePrefetchLocked(): JsonObject? {
         if (activeOwner != 0L || prefetchOwner == 0L || prefetchSource == 0L) return null
@@ -576,10 +585,9 @@ internal class AccountListening(
     /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
      *  any outstanding drivers for terminal completion. Also retires a prefetch-only owner. */
     fun hide(visit: Long = 0L) {
-        var hid = false
         val out = synchronized(routeLock) {
             if (visit != 0L && activeVisit != visit) return@synchronized null
-            hid = true
+            disarmMidnightLocked()
             if (activeOwner == 0L && prefetchOwner != 0L && prefetchSource != 0L) {
                 return@synchronized retirePrefetchLocked()
             }
@@ -596,7 +604,6 @@ internal class AccountListening(
                 }
             }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
         }
-        if (hid) disarmMidnight()
         out?.let { dispatchEffects(it) }
     }
 
@@ -614,13 +621,12 @@ internal class AccountListening(
      *  When [visit] or [expectedPage] is set, ignores disposal of an outgoing route that no
      *  longer owns the shared slot (e.g. predictive Back cancel or rapid Back/reopen). */
     fun leave(expectedPage: String? = null, visit: Long = 0L) {
-        var detached = false
         val out = synchronized(routeLock) {
             if (visit != 0L && activeVisit != visit) return@synchronized null
             if (expectedPage != null && activePage != null && activePage != expectedPage) {
                 return@synchronized null
             }
-            detached = true
+            disarmMidnightLocked()
             val owner = activeOwner
             val source = activeSource
             activeOwner = 0L
@@ -649,7 +655,6 @@ internal class AccountListening(
                 }
             }
         }
-        if (detached) disarmMidnight()
         out?.let { dispatchEffects(it) }
     }
 
@@ -668,7 +673,8 @@ internal class AccountListening(
         val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
         activeGeneration = nextGen
         if (page == "december" && result["selected"]?.jsonPrimitive?.booleanOrNull == false) {
-            resetDecemberLocked(withdrawn = true, sendReset = true)
+            val close = resetDecemberLocked(withdrawn = true, sendReset = true)?.effectsArray().orEmpty()
+            return if (close.isEmpty()) result else JsonObject(result + ("effects" to JsonArray(result.effectsArray() + close)))
         } else if (nextGen != prevGen) {
             if (page == "december") resetDecemberLocked(withdrawn = false, keepScope = currentScope())
             else clearDisplayed(keepFirstForScope = currentScope())
@@ -726,7 +732,6 @@ internal class AccountListening(
         if (stopped) return
         val scope = session?.scope
         val ineligibleEntry = session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback
-        var withdrew = false
         val out = synchronized(routeLock) {
             val scopeChanged = lastEligibleScope != null && lastEligibleScope != scope
             if (ineligibleEntry || scopeChanged) invalidateDecemberRoute()
@@ -742,7 +747,6 @@ internal class AccountListening(
                 return@synchronized null
             }
             if (activePage == "december" && (scope == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback || activeScope != scope)) {
-                withdrew = true
                 return@synchronized resetDecemberLocked(withdrawn = true, sendReset = true)
             }
             if (scope == null || session.offline || !session.verified || !session.statsOverview || activeScope != scope) {
@@ -759,17 +763,13 @@ internal class AccountListening(
             }
             null
         }
-        if (withdrew) disarmMidnight()
         if (!ineligibleEntry) evaluateDecemberEntry()
         out?.let { dispatchEffects(it) }
     }
 
     fun shutdown() {
-        stopped = true
-        synchronized(routeLock) { clearDecemberEntryLocked() }
-        disarmMidnight()
-        timers.values.forEach(Job::cancel)
-        timers.clear()
+        synchronized(routeLock) { stopped = true; clearDecemberEntryLocked(); disarmMidnightLocked() }
+        synchronized(timers) { timers.values.forEach(Job::cancel); timers.clear() }
         leave()
         workers.cancel()
         // Terminal path (2): retire every retained prepare synchronously once so the native slot
@@ -807,7 +807,7 @@ internal class AccountListening(
                 genAdvanced = true
             }
         }
-        if (withdrew) { disarmMidnight(); evaluateDecemberEntry(); closeOut?.let(::dispatchEffects) }
+        if (withdrew) { evaluateDecemberEntry(); closeOut?.let(::dispatchEffects) }
         if (genAdvanced) armMidnight()
 
         val effects = response.effectsArray()
@@ -817,7 +817,7 @@ internal class AccountListening(
             when (effect["kind"]?.jsonPrimitive?.contentOrNull) {
                 "cancel_timer" -> {
                     val token = effect["token"]?.jsonPrimitive?.longOrNull ?: continue
-                    timers.remove(owner to token)?.cancel()
+                    synchronized(timers) { timers.remove(owner to token)?.cancel() }
                 }
                 "revoke" -> {
                     val callId = effect["call"]?.jsonPrimitive?.longOrNull ?: continue
@@ -849,34 +849,37 @@ internal class AccountListening(
     }
 
     private fun scheduleWait(owner: Long, source: Long, token: Long, dueMs: Long) {
-        if (stopped) return
-        val check = safe {
-            nativeStats("installable") {
-                put("owner", owner)
-                put("token", token)
-                put("due_ms", dueMs)
-            }
-        }
-        if (check?.get("allowed")?.jsonPrimitive?.booleanOrNull != true) return
         val key = owner to token
-        val job = workers.launch {
-            val waitMs = (dueMs - elapsedNow()).coerceAtLeast(0L)
-            if (waitMs > 0L) delay(waitMs)
-            timers.remove(key)
-            val live = liveFor(owner, source)
-            val out = safe {
-                nativeStats("timer") {
-                    attachFields(this)
+        synchronized(timers) {
+            if (stopped) return
+            val check = safe {
+                nativeStats("installable") {
                     put("owner", owner)
-                    put("source", source)
                     put("token", token)
-                    put("now_ms", elapsedNow())
-                    put("live", live ?: JsonNull)
+                    put("due_ms", dueMs)
                 }
-            } ?: return@launch
-            dispatchEffects(out)
+            }
+            if (check?.get("allowed")?.jsonPrimitive?.booleanOrNull != true) return
+            val job = workers.launch {
+                val waitMs = (dueMs - elapsedNow()).coerceAtLeast(0L)
+                if (waitMs > 0L) delay(waitMs)
+                val self = coroutineContext[Job]
+                synchronized(timers) { if (timers[key] === self) timers.remove(key) }
+                val live = liveFor(owner, source)
+                val out = safe {
+                    nativeStats("timer") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("token", token)
+                        put("now_ms", elapsedNow())
+                        put("live", live ?: JsonNull)
+                    }
+                } ?: return@launch
+                dispatchEffects(out)
+            }
+            timers.put(key, job)?.cancel()
         }
-        timers.put(key, job)?.cancel()
     }
 
     private fun launchPrepare(owner: Long, source: Long, effect: JsonObject) {
@@ -1263,9 +1266,9 @@ internal class AccountListening(
         } catch (error: ListeningFailure) {
             val now = currentScope()
             if (now != null && now.sameSession(scope) && now != scope) {
-                val cutoff = nextVisitId.get()
+                val placeCutoff = currentPlaceCutoff()
                 clearHistory(now)
-                resetAfterDelete(scope, now, cutoff)
+                resetAfterDelete(scope, now, placeCutoff)
                 return ListeningResult.Error("Your listening history was already deleted.", now)
             }
             return said(scope, if (error.unreachable) kind("unreachable") else notDone(error.words), error.waitS)
@@ -1300,26 +1303,24 @@ internal class AccountListening(
         return said(scope, outcome, waitS)
     }
 
-    private fun resetAfterDelete(deletedScope: AppScope, atLife: AppScope, cutoffVisit: Long) {
-        var withdrew = false
+    private fun resetAfterDelete(deletedScope: AppScope, atLife: AppScope, placeCutoff: Long) {
         var shouldBoundary = false
         val resetOut = synchronized(routeLock) {
             val now = currentScope()
             val scopeMatches = now == deletedScope || now == atLife
             if (rememberedFirstMs?.first == deletedScope || rememberedFirstMs?.first == atLife) rememberedFirstMs = null
-            val activeIsNewer = activePage == "december" && activeVisit >= cutoffVisit && activeScope != deletedScope
-            if (activePage == "december" && !activeIsNewer) {
-                withdrew = true
+            val activeAffected = activePage == "december" &&
+                (activeScope == deletedScope || (activeScope == atLife && activePlaceId < placeCutoff))
+            if (activeAffected) {
                 shouldBoundary = scopeMatches
-                resetDecemberLocked(withdrawn = true, sendReset = true)
+                resetDecemberLocked(withdrawn = true, sendReset = true, beforePlaceId = placeCutoff)
             } else {
-                if (scopeMatches) invalidateDecemberRoute(keepPlaceId = if (activeIsNewer) activePlaceId else -1L)
+                if (scopeMatches) invalidateDecemberRoute(beforePlaceId = placeCutoff)
                 if (scopeMatches && activeVisible && activePeriod != null) clearDisplayed()
-                shouldBoundary = scopeMatches && !activeIsNewer
+                shouldBoundary = scopeMatches && !(activePage == "december" && activeScope == atLife && activePlaceId >= placeCutoff)
                 null
             }
         }
-        if (withdrew) disarmMidnight()
         resetOut?.let { dispatchEffects(it) }
         if (shouldBoundary) boundary()
     }
@@ -1336,11 +1337,11 @@ internal class AccountListening(
             coreScope()?.takeIf { now -> now.sameSession(scope) && ((now.life as? JsonPrimitive)?.longOrNull ?: 0) >= done }
                 ?: AppScope(JsonObject(scope.wire + ("life" to JsonPrimitive(done))))
         }
-        val cutoff = nextVisitId.get()
+        val placeCutoff = currentPlaceCutoff()
         if (shown["clear"]?.jsonPrimitive?.boolean == true && atLife != null) clearHistory(atLife)
         return when (shown.getValue("shown").jsonPrimitive.content) {
             "deleted" -> {
-                resetAfterDelete(scope, atLife ?: scope, cutoff)
+                resetAfterDelete(scope, atLife ?: scope, placeCutoff)
                 ListeningResult.Done(atLife ?: scope)
             }
             "signed_out" -> {

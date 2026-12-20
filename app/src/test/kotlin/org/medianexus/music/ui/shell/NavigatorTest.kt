@@ -79,4 +79,26 @@ class NavigatorTest {
         assertEquals(listOf(Route.Home, Route.Search), nav.routes())
         assertFalse(nav.removeRequests())
     }
+
+    @Test
+    fun removeDecemberBeforeIdPrunesOnlyOlderPlacesAcrossTabs() {
+        val nav = Navigator.fresh()
+        nav.select(Tab.LIBRARY)
+        nav.open(Route.Stats(0))
+        nav.open(Route.December)
+        val cutoff = nav.nextPlaceId
+        nav.select(Tab.HOME)
+        nav.open(Route.Stats(0))
+        nav.open(Route.December)
+        nav.open(Route.Album("al-1", "First Light"))
+
+        assertFalse(nav.removeDecember(beforeId = cutoff))
+        assertEquals(listOf(Route.Library, Route.Stats(0)), nav.stack(Tab.LIBRARY).map { it.route })
+        assertEquals(
+            listOf(Route.Home, Route.Stats(0), Route.December, Route.Album("al-1", "First Light")),
+            nav.stack(Tab.HOME).map { it.route },
+        )
+        assertFalse(nav.removeDecember())
+        assertEquals(listOf(Route.Home, Route.Stats(0), Route.Album("al-1", "First Light")), nav.stack(Tab.HOME).map { it.route })
+    }
 }

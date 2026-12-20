@@ -1459,6 +1459,12 @@ class DecemberRouteTest {
         val jobAfter = midnightField.get(listening) as? Job
         assertTrue("session loss with December open must disarm midnightJob", jobAfter == null || !jobAfter.isActive)
 
+        // Racing/subsequent boundary & entry refresh while detached must not re-arm midnightJob.
+        listening.boundary()
+        listening.refreshDecemberEntry()
+        val jobAfterBoundary = midnightField.get(listening) as? Job
+        assertTrue("detached boundary/entry refresh must not install a sleeper midnightJob", jobAfterBoundary == null || !jobAfterBoundary.isActive)
+
         // Restore session eligibility and verify sign-in prefetch is not blocked by a retained owner.
         listening.sessionChanged(savedSession)
         listening.prefetch(savedSession.scope)
@@ -1476,7 +1482,20 @@ class DecemberRouteTest {
             got
         }
 
-        // Hold clearHistory(atLife) so a newer eligible December visit can open while local erasure runs.
+        // Place an OLDER pre-delete December on Library tab, then switch to Home before starting delete.
+        ui.navigator.select(Tab.LIBRARY)
+        ui.open(Route.Stats(0))
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "older pre-delete December ready on Library tab") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        ui.navigator.select(Tab.HOME)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        assertTrue("older December sits on hidden Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+
+        // Hold clearHistory(atLife) so a newer eligible December visit can open (and navigate to an album) while local erasure runs.
         val clearField = AccountListening::class.java.getDeclaredField("clearHistory").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
         val origClear = clearField.get(listening) as suspend (org.medianexus.music.nexus.AppScope) -> Unit
@@ -1501,7 +1520,8 @@ class DecemberRouteTest {
             }
             assertEquals("delete reached clearHistory(atLife)", 0L, clearArrived.count)
 
-            // Wait for core session to settle on the post-delete life, then open a NEW eligible December visit.
+            // Wait for core session to settle on the post-delete life, open a NEW eligible December visit,
+            // then open an Album from it and let December dispose (leave() forgets activePlaceId).
             waitUi(activity, 360, 640, "post-delete eligible session") {
                 nexus.appSession.value?.takeIf { it.verified && it.statsLookback && it.scope != oldScope }
             }
@@ -1516,6 +1536,9 @@ class DecemberRouteTest {
             }
             frames(400)
             layoutWindow(activity, 360, 640)
+            ui.open(Route.Album("al-1", "First Light", "Paper Lanterns"))
+            frames(400)
+            layoutWindow(activity, 360, 640)
             settleWorker(nexus)
         } finally {
             clearRelease.countDown()
@@ -1527,20 +1550,29 @@ class DecemberRouteTest {
         layoutWindow(activity, 360, 640)
         settleWorker(nexus)
 
+        assertFalse(
+            "older pre-delete December on Library stack must still be pruned",
+            ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December },
+        )
         assertEquals(
-            "late delete cleanup must not dismiss a newer eligible December visit opened during clearHistory",
-            Route.December,
+            "Album opened from newer December stays on top when late delete cleanup lands",
+            Route.Album("al-1", "First Light", "Paper Lanterns"),
             ui.navigator.visible.last().route,
         )
-        assertEquals(
-            "newer eligible December visit must remain ready after late delete cleanup",
-            "ready",
-            listening.decemberState.value.status,
+        assertTrue(
+            "newer post-delete December underneath Album must survive late delete cleanup even after leave()",
+            ui.navigator.stack(Tab.HOME).any { it.route == Route.December },
         )
-        assertNotNull(
-            "newer eligible December visit must keep its view after late delete cleanup",
-            listening.decemberState.value.viewJson,
-        )
+
+        // Pressing Back from the Album must return to the newer December (not skip it to Stats) and load Ready.
+        ui.navigator.backPressed()
+        waitUi(activity, 360, 640, "Back from Album returns to newer December ready") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.December) return@waitUi null
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        assertEquals(Route.December, ui.navigator.visible.last().route)
+        assertEquals("ready", listening.decemberState.value.status)
+        assertNotNull(listening.decemberState.value.viewJson)
     }
 
     @Test
@@ -1582,6 +1614,10 @@ class DecemberRouteTest {
             "playlist removed from live feed before recomposition must not open former playlist at tap",
             Route.December,
             ui.navigator.visible.last().route,
+        )
+        assertNull(
+            "removed playlist row loses click action after next-frame recomposition",
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") }?.config?.getOrNull(SemanticsActions.OnClick),
         )
     }
 }
