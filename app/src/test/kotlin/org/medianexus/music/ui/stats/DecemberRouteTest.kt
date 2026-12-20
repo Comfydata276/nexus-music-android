@@ -1051,6 +1051,7 @@ class DecemberRouteTest {
         waitUi(activity, 360, 640, "forced refresh recovers after held auto-refresh failure") {
             val hasNewLookback = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBeforeA
             if (!hasNewLookback || listening.decemberState.value.status != "ready") return@waitUi null
+            if (nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") }) return@waitUi null
             nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
         }
         assertEquals("forced refresh stays on same generation", genBeforeA, listening.decemberState.value.generation)
@@ -1095,6 +1096,7 @@ class DecemberRouteTest {
         waitUi(activity, 360, 640, "new December visit recovers after held old-visit failure") {
             val hasNewLookback = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBeforeB
             if (!hasNewLookback || listening.decemberState.value.status != "ready") return@waitUi null
+            if (nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") }) return@waitUi null
             nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
         }
         frames(400)
