@@ -91,6 +91,9 @@ class LeftPlaceServiceTest {
 
         override fun onCreate() = true
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, order: String?): Cursor? {
+            if (context?.applicationContext !== activeApp) {
+                return MatrixCursor(arrayOf("CarConnectionState")).apply { addRow(arrayOf<Any>(CarPresence.NOT_CONNECTED)) }
+            }
             val gate = queuedGates.poll()
             val resolved = if (gate != null) {
                 gate.started.countDown()
@@ -112,6 +115,7 @@ class LeftPlaceServiceTest {
         override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?) = 0
 
         companion object {
+            @Volatile var activeApp: android.content.Context? = null
             @Volatile var answer: Any? = CarPresence.NOT_CONNECTED
             @Volatile var holdQuery: CountDownLatch? = null
             @Volatile var queryStarted: LinkedBlockingQueue<Unit>? = null
@@ -124,6 +128,7 @@ class LeftPlaceServiceTest {
             }
 
             fun reset() {
+                activeApp = null
                 holdQuery?.countDown()
                 holdQuery = null
                 queryStarted = null
@@ -437,6 +442,7 @@ class LeftPlaceServiceTest {
     }
 
     private fun installAutoProvider(initial: Any?) {
+        TestAutoProvider.activeApp = app
         TestAutoProvider.answer = initial
         Robolectric.setupContentProvider(TestAutoProvider::class.java, "androidx.car.app.connection")
         shadowOf(app.packageManager).addOrUpdateProvider(ProviderInfo().apply {
@@ -1531,7 +1537,8 @@ class LeftPlaceServiceTest {
             Thread.sleep(10)
         }
         assertFalse(
-            "an older NOT_CONNECTED query started before a newer AA connection must NOT stop the service while the newer query is still held",
+            "an older NOT_CONNECTED query started before a newer AA connection must NOT stop the service while the newer query is still held " +
+                "(protection=${app.graph.car.protection.value} reads=${app.graph.car.reads})",
             shadowOf(svc).isStoppedBySelf,
         )
 
