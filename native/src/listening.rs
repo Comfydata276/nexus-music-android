@@ -2255,6 +2255,66 @@ mod tests {
             "generation": p_sum2["generation"], "call": p_sum2["call"], "attempt": p_sum2["attempt"],
             "now_ms": 200, "transport": "stopped", "live": Value::Null,
         })).unwrap();
-        let _ = (backend, account);
+        let _ = (&guard, backend, account);
+    }
+
+    #[test]
+    fn retire_prefetch_changes_nothing_once_visible_source_is_attached() {
+        let (guard, backend, account) = signed_in_machine(405, true);
+        let machine = guard.0;
+        let t0 = 1_797_724_800_000i64;
+        let live0 = live_day(0, t0, 600);
+
+        let pre = stats_step_json(json!({
+            "step": "prefetch", "machine": machine, "live": live0,
+        })).unwrap();
+        assert_eq!(pre["allowed"], true);
+        let owner = pre["owner"].as_u64().unwrap();
+        let pre_src = pre["source"].as_u64().unwrap();
+        let p_pre = pre["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected prefetch prepare in {pre}")).clone();
+
+        // Visible route attaches and opens Today (settling the revoked prefetch first).
+        let att = stats_step_json(json!({ "step": "attach", "machine": machine })).unwrap();
+        assert_eq!(att["owner"], owner);
+        let vis_src = att["source"].as_u64().unwrap();
+        let opened = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": vis_src, "live": live0,
+        })).unwrap();
+        let vis_gen = opened["generation"].as_u64().unwrap();
+        let settled = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": pre_src,
+            "generation": p_pre["generation"], "call": p_pre["call"], "attempt": p_pre["attempt"],
+            "now_ms": 100, "transport": "stopped", "live": live0,
+        })).unwrap();
+        let p_vis = settled["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected visible summary prepare in {settled}")).clone();
+
+        // retire_prefetch with either the old prefetch source OR the visible source is a strict no-op.
+        for candidate_src in [pre_src, vis_src] {
+            let noop = stats_step_json(json!({
+                "step": "retire_prefetch", "owner": owner, "source": candidate_src,
+            })).unwrap();
+            assert!(noop["effects"].as_array().unwrap().is_empty(), "expected no effects for src {candidate_src}: {noop}");
+            assert_eq!(noop["generation"].as_u64().unwrap(), vis_gen);
+            assert_eq!(noop["source"].as_u64().unwrap(), vis_src);
+        }
+
+        // Visible route's prepared summary still admits cleanly.
+        let admitted = stats_step_json(json!({
+            "step": "admit", "machine": machine, "owner": owner, "source": vis_src,
+            "generation": p_vis["generation"], "call": p_vis["call"], "attempt": p_vis["attempt"],
+            "now_ms": 110, "live": live0,
+        })).unwrap();
+        assert_eq!(admitted["allowed"], true, "visible route admission must stay intact after retire_prefetch: {admitted}");
+
+        // Clean up visible source.
+        let _ = stats_step_json(json!({ "step": "close", "owner": owner, "source": vis_src })).unwrap();
+        let _ = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
+            "generation": p_vis["generation"], "call": p_vis["call"], "attempt": p_vis["attempt"],
+            "now_ms": 120, "transport": "stopped", "live": Value::Null,
+        })).unwrap();
+        let _ = (&guard, backend, account);
     }
 }
