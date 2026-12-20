@@ -133,7 +133,7 @@ class DecemberPageTest {
         return controller.get()
     }
 
-    /** Plan's first layout test. 640 dp cases are landscape widths; the window is tall so every
+    /** Plan's first layout test. 640 dp cases are landscape widths; the window is tall (4000 dp) so every
      *  block is laid out and measured (what is checked is cutting, wrapping and alignment). */
     @Test fun decemberTimeAndFiguresSurviveSmallWidthAnd2xText() {
         val view = DecemberFixtures.several(LONG_TITLE)
@@ -141,7 +141,7 @@ class DecemberPageTest {
         data class Case(val widthDp: Int, val scale: Float, val columns: Int)
         for (case in listOf(Case(360, 1.0f, 2), Case(360, 1.3f, 2), Case(360, 2.0f, 1), Case(640, 1.0f, 3), Case(640, 1.3f, 3), Case(640, 2.0f, 1))) {
             val tag = "${case.widthDp}dp@${case.scale}x"
-            val activity = show(case.widthDp, 2400, case.scale, mutableStateOf(view))
+            val activity = show(case.widthDp, 4000, case.scale, mutableStateOf(view))
             val texts = unmerged(activity)
             val widthPx = case.widthDp * activity.resources.displayMetrics.density
 
@@ -175,8 +175,12 @@ class DecemberPageTest {
             val rows = merged(activity)
             val playable = rows.single { said(it) == songs.rows[0].spoken }
             val plain = rows.single { said(it) == songs.rows[1].spoken }
-            assertEquals("$tag: a row in the library is a button", Role.Button, playable.config.getOrNull(SemanticsProperties.Role))
-            assertNotNull("$tag: and can be chosen", playable.config.getOrNull(SemanticsActions.OnClick))
+            // A song row is heard and chosen as a Your stats song row (TrackRow.kt:130-134): "Play", no role.
+            assertEquals("$tag: a song in the library says Play", "Play", playable.config.getOrNull(SemanticsActions.OnClick)?.label)
+            assertNull("$tag: as on Your stats, no button role", playable.config.getOrNull(SemanticsProperties.Role))
+            val genre = rows.single { said(it) == (view.blocks[3] as DecemberView.Block.Ranked).rows[0].spoken }
+            assertEquals("$tag: another row in the library is a button", Role.Button, genre.config.getOrNull(SemanticsProperties.Role))
+            assertNotNull("$tag: and can be chosen", genre.config.getOrNull(SemanticsActions.OnClick))
             assertNull("$tag: a row not in the library is no button", plain.config.getOrNull(SemanticsProperties.Role))
             assertNull("$tag: and cannot be chosen", plain.config.getOrNull(SemanticsActions.OnClick))
         }
