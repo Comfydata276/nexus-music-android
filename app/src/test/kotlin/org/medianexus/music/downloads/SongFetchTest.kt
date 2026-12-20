@@ -80,9 +80,14 @@ class SongFetchTest {
     /** The bytes here are not audio: what is and isn't a song is WholeDownloadTest's. Here a
      *  stand-in says each file is the kind it was asked for as, an MP3 running as long as its
      *  bytes come to at 128 kbps. */
-    private fun fetcher() = SongFetch(http, catalogue, check = { file, suffix, _ ->
-        if (suffix == "mp3") Inspected("mp3", true, file.length() * 1_000_000 / 16_000) else Inspected("flac", true, -1)
-    })
+    private fun fetcher(calledOff: () -> Boolean = { false }) = SongFetch(
+        http,
+        catalogue,
+        check = { file, suffix, _ ->
+            if (suffix == "mp3") Inspected("mp3", true, file.length() * 1_000_000 / 16_000) else Inspected("flac", true, -1)
+        },
+        calledOff = calledOff,
+    )
 
     private fun files() = catalogue.dir.listFiles()!!.filter { it.isFile }.map { it.name }.sorted()
 
@@ -264,5 +269,68 @@ class SongFetchTest {
         // What the free-space check expects of each.
         assertEquals(300_000L, expectedBytes(song, 0))
         assertEquals(10L * 160 * 125, expectedBytes(song, 160))
+    }
+
+    @Test
+    fun calledOffBeforeMarkDoesNotRecreateItsResumeRecord() {
+        val part = File(catalogue.dir, SongFetch.partName("tr-1.flac"))
+        val meta = File(catalogue.dir, SongFetch.metaName("tr-1.flac"))
+        var calledOff = false
+        val fetch = fetcher(calledOff = { calledOff })
+        try {
+            fetch.fetch(song, SavedForm(0, "flac"), url()) { got, _ ->
+                if (got >= 128 * 1024) {
+                    // Same order as a small removal while a transfer is live: mark the song
+                    // called off, cancel the fetch, and unlink its part files before attempt()
+                    // unwinds into catch (IOException) -> mark().
+                    calledOff = true
+                    fetch.cancel()
+                    assertTrue(part.delete())
+                    assertTrue(meta.delete())
+                }
+            }
+            fail("cancelled")
+        } catch (_: Cancelled) {
+        }
+        assertFalse(catalogue.has(song.id))
+        assertFalse(part.exists())
+        assertFalse("a called-off fetch must not recreate its resume record", meta.exists())
+    }
+
+    @Test
+    fun aConnectionDroppedPartWayWithoutBeingCalledOffKeepsItsResumeRecord() {
+        val part = File(catalogue.dir, SongFetch.partName("tr-1.flac"))
+        val meta = File(catalogue.dir, SongFetch.metaName("tr-1.flac"))
+        val modified = "Mon, 23 Nov 2026 07:57:08 GMT"
+        val cutAt = 150_000
+        GatedServer().use { gated ->
+            val gate = GatedServer.Gate()
+            gated.handler = { GatedServer.file(it, file, modified, hold = cutAt to gate) }
+            val drop = Thread {
+                gate.awaitReached()
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (part.length() < cutAt && System.nanoTime() < deadline) Thread.yield()
+                gate.dropHere()
+            }
+            drop.start()
+            try {
+                fetcher(calledOff = { false }).fetch(song, SavedForm(0, "flac"), gated.url("/rest/stream?id=${song.id}"))
+                fail("dropped connection")
+            } catch (e: DownloadFailure) {
+                assertTrue(e.network)
+            } finally {
+                drop.join()
+            }
+            assertFalse(catalogue.has(song.id))
+            assertTrue(part.isFile)
+            assertEquals(cutAt.toLong(), part.length())
+            assertTrue(meta.isFile)
+            assertTrue("synced checkpoint was written: ${meta.readText()}", "\"synced\":$cutAt" in meta.readText())
+            // Resuming asks only for the rest and finishes the whole song.
+            gated.handler = { GatedServer.file(it, file, modified) }
+            fetcher(calledOff = { false }).fetch(song, SavedForm(0, "flac"), gated.url("/rest/stream?id=${song.id}"))
+            assertEquals("bytes=$cutAt-", gated.asked.last().headers["range"])
+            assertArrayEquals(file, catalogue.fileOf(song.id)!!.readBytes())
+        }
     }
 }

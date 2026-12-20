@@ -436,7 +436,7 @@ class SongFetch(
                 } catch (e: IOException) {
                     // Stopped, or the connection went: what did arrive is kept to carry on
                     // from, once it is on the disk and the record says how much.
-                    runCatching { mark() }
+                    if (!calledOff()) runCatching { mark() }
                     throw e
                 }
             }
