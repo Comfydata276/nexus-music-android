@@ -1573,6 +1573,7 @@ class SignInTest {
         val graph = plainGraph()
         graph.resumed.value = true
         val reads = AtomicInteger()
+        val summaryAtLife2 = AtomicInteger()
         val life = AtomicInteger(1)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
@@ -1585,7 +1586,11 @@ class SignInTest {
                     reads.incrementAndGet()
                     standIn.feature("overview", life = life.get().toLong())
                 }
-                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/stats" -> {
+                    val currentLife = life.get().toLong()
+                    if (currentLife == 2L) summaryAtLife2.incrementAndGet()
+                    standIn.feature("stats", life = currentLife)
+                }
                 "/nexus/api/grant" -> standIn.feature("granted")
                 "/nexus/api/delete-listening-data" -> {
                     life.set(2)
@@ -1614,9 +1619,11 @@ class SignInTest {
         assertEquals(1, reads.get())
         assertEquals(JsonPrimitive(2), newScope.life)
         accountNetworkTurn(restoredDriver)
+        val summaryBeforeOpen = summaryAtLife2.get()
         restoredDriver.listening.open(0)
         val afterRestore = clockRunning { withTimeout(30_000) { restoredDriver.listening.state.first { it.period == 0 && it.status == "ready" && it.view != null } } }
         assertNotNull("Could not read today's overview after the restore", afterRestore.view)
+        assertTrue("Expected Summary (/nexus/api/events/stats) at life 2 after restore", summaryAtLife2.get() > summaryBeforeOpen)
         assertEquals(2, reads.get())
     }
 
