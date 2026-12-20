@@ -416,7 +416,7 @@ mod tests {
         })
     }
 
-    fn done_reply<T: serde::Serialize>(
+    fn done_reply<T: serde::Serialize + nexus_core::nexus::account::ReplyResult>(
         backend: nexus_core::nexus::proto::BackendId,
         account: nexus_core::nexus::account::AccountId,
         change: u64,
