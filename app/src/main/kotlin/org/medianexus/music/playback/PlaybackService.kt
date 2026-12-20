@@ -698,8 +698,9 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (Recovery.carriesOnWhenSwipedAway(confirmedCarInCharge())) return
-        if (Recovery.carriesOnWhenSwipedAway(graph.car.protection.value.awaitingConnectRead)) {
+        val initialCar = graph.car.protection.value
+        if (Recovery.carriesOnWhenSwipedAway(automotiveConnected() || initialCar.confirmed)) return
+        if (Recovery.carriesOnWhenSwipedAway(initialCar.awaitingConnectRead)) {
             cancelPendingSwipeStop()
             val generation = swipeStopGeneration
             swipeStopCarWatch = scope.launch {
