@@ -907,6 +907,7 @@ class SignInTest {
         val history: File
         val deletes = AtomicInteger()
         val arrived = CountDownLatch(1)
+        val reconcileStatsArrived = CountDownLatch(1)
         val release = CountDownLatch(1)
         @Volatile var doesIt = true
         @Volatile var spent = false
@@ -924,7 +925,10 @@ class SignInTest {
             until { graph.recording.scope() }
             standIn.answer = { request ->
                 when (request.url.encodedPath) {
-                    "/nexus/api/events/stats" -> standIn.feature("stats", life = if (spent) 2 else 1)
+                    "/nexus/api/events/stats" -> {
+                        if (deletes.get() > 0) reconcileStatsArrived.countDown()
+                        standIn.feature("stats", life = if (spent) 2 else 1)
+                    }
                     "/nexus/api/events/overview" -> standIn.feature("overview", life = if (spent) 2 else 1)
                     "/nexus/api/grant" -> standIn.feature("granted")
                     "/nexus/api/delete-listening-data" -> {
@@ -1037,7 +1041,20 @@ class SignInTest {
         val rig = DeleteRig()
         rig.doesIt = doesIt
         rig.answer = spoiledAnswers.getValue(how)
-        val result = clockRunning(after = rig.arrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+        // Clear sign-in's HELLO_FLOOR_MS (1,000 ms) so post-cut reconciliation hello goes at once.
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        val began = System.nanoTime()
+        val result = if (doesIt) {
+            // Done at the server: run the line clock at 1x real time (as on a phone) so core's
+            // RECONCILE_MS = 10,000 ms stays 10 real seconds instead of being compressed to 1 s.
+            clockRunning(after = rig.arrived, stepMs = 250L, sleepMs = 250L) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+        } else {
+            // Not done: start the 10x clock only after the first post-delete reconciliation stats
+            // look arrives, so post-cut hello + stats never race the 10 s reconciliation deadline.
+            clockRunning(after = rig.reconcileStatsArrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+        }
+        val tookMs = (System.nanoTime() - began) / 1_000_000
+        if (doesIt) println("SignInTest.spoiledDelete($how, done): ${tookMs} ms -> $result")
         val case = "$how, ${if (doesIt) "done" else "not done"} at the server: $result; asked ${standIn.asked.takeLast(12)}"
         assertEquals(case, 1, rig.deletes.get())
         if (doesIt) {
@@ -1264,14 +1281,19 @@ class SignInTest {
      *  so core's own checks and its reconciliation of a delete come due. When `after` is given,
      *  the 10x clock waits for that latch (e.g. the delete arriving at the server) so pre-flight
      *  handshakes keep core's real 22 s send budget instead of 2.2 s of wall time. */
-    private fun <T> clockRunning(after: CountDownLatch? = null, work: suspend () -> T): T {
+    private fun <T> clockRunning(
+        after: CountDownLatch? = null,
+        stepMs: Long = 250L,
+        sleepMs: Long = 25L,
+        work: suspend () -> T,
+    ): T {
         val running = java.util.concurrent.atomic.AtomicBoolean(true)
         val ticker = Thread {
             try {
                 after?.await()
                 while (running.get()) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(250))
-                    Thread.sleep(25)
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(stepMs))
+                    Thread.sleep(sleepMs)
                 }
             } catch (_: InterruptedException) {
             }
