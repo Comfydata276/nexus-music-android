@@ -90,13 +90,13 @@ internal fun HabitReadings(bars: List<HabitBar>, state: MutableIntState) {
             object : FlingBehavior {
                 override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
                     val current = state.intValue
-                    val distance = scroll.value - current * step
-                    val direction = when {
-                        distance >= step / 2f || initialVelocity > step -> 1
-                        distance <= -step / 2f || initialVelocity < -step -> -1
-                        else -> 0
-                    }
-                    val target = (current + direction).coerceIn(bars.indices)
+                    // Snap to the release point. Only a short flick needs a velocity step.
+                    val target = when {
+                        kotlin.math.abs(scroll.value - current * step) >= step / 2f -> (scroll.value + step / 2) / step
+                        initialVelocity > step -> current + 1
+                        initialVelocity < -step -> current - 1
+                        else -> current
+                    }.coerceIn(bars.indices)
                     animate(scroll.value.toFloat(), (target * step).toFloat(), animationSpec = tween(180)) { value, _ ->
                         scrollBy(value - scroll.value)
                     }
