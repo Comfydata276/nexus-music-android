@@ -252,6 +252,31 @@ class StatsLookbackTest {
         return textNode
     }
 
+    private fun overviewWire(overview: ListeningOverview): JsonObject {
+        fun rankList(rows: List<ListeningOverview.Rank>) = JsonArray(rows.map { r ->
+            buildJsonObject {
+                put("key", r.key)
+                put("name", r.name)
+                put("detail", r.detail)
+                put("album", r.album)
+                put("starts", r.starts.substringBefore(' ').toLongOrNull() ?: 1L)
+            }
+        })
+        return buildJsonObject {
+            put("starts", overview.starts)
+            overview.firstMs?.let { put("first_ms", it) }
+            put("unique_songs", 2L)
+            put("unique_artists", 2L)
+            put("heard_ms", 45L * 60_000L)
+            put("partial", overview.partial != null)
+            put("songs", rankList(overview.songs))
+            put("artists", rankList(overview.artists))
+            put("albums", rankList(overview.albums))
+            put("playlists", rankList(overview.playlists))
+            put("genres", rankList(overview.genres))
+        }
+    }
+
     private fun signedIn(
         overview: ListeningOverview? = null,
         artists: List<Artist> = defaultArtists(),
@@ -264,6 +289,7 @@ class StatsLookbackTest {
             override fun open(sealed: ByteArray): ByteArray? = sealed
         }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
 
+        val wireOverview = overview?.let(::overviewWire)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> {
@@ -274,6 +300,8 @@ class StatsLookbackTest {
                 }
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
                 "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/overview" -> if (wireOverview != null) standIn.feature("overview_custom", overview = wireOverview)
+                    else standIn.feature("overview")
                 else -> standIn.there(request)
             }
         }
@@ -283,27 +311,7 @@ class StatsLookbackTest {
         val nexus: Nexus = graph.nexus!!
         found("recording notice") { nexus.shown.value?.notice }
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
-        val session = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
-
-        if (overview != null) {
-            // Wait for Nexus's startup listening.prefetch(scope) to finish before seeding our
-            // cached overview, so a slow 404 under load cannot overwrite kept[0] afterwards.
-            found("startup listening prefetch settled") {
-                nexus.listening.pages.value[0]?.takeIf { it.scope == session.scope }
-            }
-            @Suppress("UNCHECKED_CAST")
-            val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
-                .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
-            kept.value = mapOf(
-                0 to AccountListening.Page(
-                    scope = session.scope,
-                    period = 0,
-                    stats = overview,
-                    change = 999UL,
-                    span = StatsCalendar().span(0),
-                ),
-            )
-        }
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
 
         val account = found("account graph") { graph.accounts.state.value }
         found("startup library copy and likes settled") {

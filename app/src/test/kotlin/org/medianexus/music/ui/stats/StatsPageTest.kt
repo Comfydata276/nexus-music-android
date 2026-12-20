@@ -171,12 +171,49 @@ class StatsPageTest {
         } ?: throw AssertionError("not found: $what" + diag().takeIf(String::isNotEmpty)?.let { " ($it)" }.orEmpty())
     }
 
-    private fun signedInWithStats(overview: ListeningOverview, words: String? = null): Pair<Ui, Route.Stats> {
+    private class StatsFixture(
+        val ui: Ui,
+        val route: Route.Stats,
+        val overview: java.util.concurrent.atomic.AtomicReference<ListeningOverview>,
+        val change: java.util.concurrent.atomic.AtomicLong,
+        val failNext: java.util.concurrent.atomic.AtomicBoolean,
+    )
+
+    private fun overviewWire(overview: ListeningOverview): JsonObject {
+        fun rankList(rows: List<ListeningOverview.Rank>) = JsonArray(rows.map { r ->
+            buildJsonObject {
+                put("key", r.key)
+                put("name", r.name)
+                put("detail", r.detail)
+                put("album", r.album)
+                put("starts", r.starts.substringBefore(' ').toLongOrNull() ?: 1L)
+            }
+        })
+        return buildJsonObject {
+            put("starts", overview.starts)
+            overview.firstMs?.let { put("first_ms", it) }
+            put("unique_songs", 2L)
+            put("unique_artists", 2L)
+            put("heard_ms", 45L * 60_000L)
+            put("partial", overview.partial != null)
+            put("songs", rankList(overview.songs))
+            put("artists", rankList(overview.artists))
+            put("albums", rankList(overview.albums))
+            put("playlists", rankList(overview.playlists))
+            put("genres", rankList(overview.genres))
+        }
+    }
+
+    private fun signedInWithStatsFixture(overview: ListeningOverview): StatsFixture {
         retire(app.graph)
         val graph = Graph(app, object : SecretBox {
             override fun seal(plain: ByteArray) = plain
             override fun open(sealed: ByteArray): ByteArray? = sealed
         }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+
+        val currentOverview = java.util.concurrent.atomic.AtomicReference(overview)
+        val currentChange = java.util.concurrent.atomic.AtomicLong(1L)
+        val failNext = java.util.concurrent.atomic.AtomicBoolean(false)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
@@ -187,7 +224,16 @@ class StatsPageTest {
                     MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
                 }
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/stats" -> if (failNext.get()) {
+                    MockResponse.Builder().code(503).build()
+                } else {
+                    standIn.feature("stats", change = currentChange.get())
+                }
+                "/nexus/api/events/overview" -> if (failNext.get()) {
+                    MockResponse.Builder().code(503).build()
+                } else {
+                    standIn.feature("overview_custom", change = currentChange.get(), overview = overviewWire(currentOverview.get()))
+                }
                 else -> standIn.there(request)
             }
         }
@@ -197,28 +243,7 @@ class StatsPageTest {
         val nexus: Nexus = graph.nexus!!
         found("recording notice") { nexus.shown.value?.notice }
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
-        val session = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
-
-        // Wait for Nexus's startup listening.prefetch(scope) to finish before seeding our cached
-        // overview, so a slow 404 under load cannot overwrite kept[0] afterwards.
-        found("startup listening prefetch settled") {
-            nexus.listening.pages.value[0]?.takeIf { it.scope == session.scope }
-        }
-
-        // Seed the cached overview with a future change mark so the revision check keeps our fixture.
-        @Suppress("UNCHECKED_CAST")
-        val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
-            .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
-        kept.value = mapOf(
-            0 to AccountListening.Page(
-                scope = session.scope,
-                period = 0,
-                stats = overview,
-                words = words,
-                change = 999UL,
-                span = StatsCalendar().span(0),
-            ),
-        )
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
 
         val account = found("account graph") { graph.accounts.state.value }
         // Wait for AccountGraph's startup copy.open() -> checkCopy() -> likes.refresh() to finish
@@ -258,8 +283,11 @@ class StatsPageTest {
         ui.account = account
         ui.navigator.open(Route.Stats())
         val route = ui.navigator.visible.last().route as Route.Stats
-        return ui to route
+        return StatsFixture(ui, route, currentOverview, currentChange, failNext)
     }
+
+    private fun signedInWithStats(overview: ListeningOverview): Pair<Ui, Route.Stats> =
+        signedInWithStatsFixture(overview).let { it.ui to it.route }
 
     private fun composeRoot(view: View): ViewRootForTest? = when (view) {
         is ViewRootForTest -> view
@@ -306,15 +334,12 @@ class StatsPageTest {
         assertEquals("7 starts • Lantern Crew", statsAlbumSubtitle(albumWithArtist))
         assertEquals("7 starts", statsAlbumSubtitle(albumNoArtist))
 
-        val scope = AppScope(buildJsonObject { put("backend", "aa"); put("account", 1); put("restore", 1); put("life", 1) })
-        val pages = mapOf(0 to AccountListening.Page(scope, 0, sampleOverview()))
-        assertEquals(1_700_000_000_000L, statsFirstMs(pages, scope, StatsWords.all, overview = null, online = true, capable = true, held = false))
-        assertNull(statsFirstMs(pages, scope, StatsWords.all, overview = null, online = false, capable = true, held = false))
-
         val sampleView = StatsView.fromOverview(sampleOverview())
-        assertEquals("Err", statsNotice("Err", sampleView))
+        assertEquals("Err", statsError("Err", sampleView))
+        assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice("Err", sampleView))
         assertEquals("Showing the latest 32,000 song starts in this period.", statsNotice(null, sampleView))
-        assertEquals("Err", statsNotice("Err", StatsView.empty))
+        assertEquals("Err", statsError("Err", StatsView.empty))
+        assertNull(statsNotice("Err", StatsView.empty))
         assertEquals(StatsWords.empty(0), statsEmpty("Err", StatsView.empty, 0))
         assertEquals("Checking", statsEmpty("Checking", null, 0))
     }
@@ -399,26 +424,39 @@ class StatsPageTest {
     }
 
     @Test
-    fun refreshFailureReplacesPartialCapNoticeAboveFiguresAndKeepsEmptyMessage() {
-        val (ui, route) = signedInWithStats(sampleOverview(), words = StatsWords["unavailable"])
+    fun refreshFailureKeepsPartialCapNoticeAndCachedFiguresWithErrorAboveBoth() {
+        val fixture = signedInWithStatsFixture(sampleOverview())
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controllers += controller
         controller.get().setContent {
             NexusTheme(THEMES[0]) {
-                CompositionLocalProvider(LocalUi provides ui) {
+                CompositionLocalProvider(LocalUi provides fixture.ui) {
                     Box(Modifier.width(360.dp).height(1200.dp)) {
-                        StatsPage(route)
+                        StatsPage(fixture.route)
                     }
                 }
             }
         }
-        frames(500)
-        val root = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
-        val all = nodes(root)
+        found("initial figures and partial cap notice loaded") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
+        }
+        // Fail the next refresh and trigger explicit refresh: cached figures + separate partial notice stay, with error above both!
+        fixture.failNext.set(true)
+        fixture.ui.graph.nexus!!.listening.refresh(force = true)
+        val all = found("refresh error shown above partial notice and figures") {
+            frames(100)
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
+        }
         val error = all.first { StatsWords["unavailable"] in words(it) }
+        val partial = all.first { "Showing the latest 32,000" in words(it) }
         val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
-        assertTrue("error notice sits above figures", error.boundsInRoot.bottom <= figures.boundsInRoot.top)
-        assertFalse("partial cap note is hidden while refresh error stands", all.any { "Showing the latest 32,000" in words(it) })
+        assertTrue("error sits above partial cap notice", error.boundsInRoot.bottom <= partial.boundsInRoot.top)
+        assertTrue("partial cap notice stays above figures", partial.boundsInRoot.bottom <= figures.boundsInRoot.top)
     }
 
     @Test
@@ -579,7 +617,9 @@ class StatsPageTest {
     @OptIn(DelicateCoilApi::class)
     @Config(qualifiers = "w360dp-h2400dp-mdpi")
     fun newPlayWhileOpenDoesNotBlinkMatches() {
-        val (ui, route) = signedInWithStats(sampleOverview(partial = null))
+        val fixture = signedInWithStatsFixture(sampleOverview(partial = null))
+        val ui = fixture.ui
+        val route = fixture.route
         // Seed cover art, a liked heart, and an active playing highlight on song-1 and alb-unique.
         val song1 = Song(
             id = "song-1",
@@ -665,23 +705,26 @@ class StatsPageTest {
             frames(100)
             val requestsBeforePlay = coverRequests.toList()
 
-            // A new play arrives while Your stats stays open: overview updates from 7 starts to 8 starts.
+            // A new play arrives while Your stats stays open: overview updates from 7 starts to 8 starts
+            // through the real LBQ refresh path at an advanced change mark.
             val nexus = ui.graph.nexus!!
-            val scope = nexus.appSession.value!!.scope
-            @Suppress("UNCHECKED_CAST")
-            val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
-                .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
             val updated = sampleOverview(partial = null).copy(
                 starts = 13,
                 songs = sampleOverview(partial = null).songs.mapIndexed { idx, row ->
                     if (idx == 0) row.copy(starts = "8 starts") else row
                 },
             )
-            kept.value = mapOf(
-                0 to AccountListening.Page(scope = scope, period = 0, stats = updated, change = 1000UL, span = StatsCalendar().span(0)),
-            )
-            // Recompose while the background rematch is still queued (has not completed yet).
-            frames(100)
+            fixture.overview.set(updated)
+            fixture.change.incrementAndGet()
+            nexus.listening.eventsSent()
+            // Wait until the real LBQ projection delivers the updated 8-starts view to Compose
+            // while the background library rematch is still queued on `controlled`.
+            found("updated 8 starts view arrived with rematch still pending") {
+                frames(100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                Unit.takeIf { queued.isNotEmpty() && list.any { "Recorded Foghorn" in words(it) && "8 starts" in words(it) } }
+            }
             assertTrue("rematch should still be pending on the background dispatcher", queued.isNotEmpty())
             val rootWhileRematching = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
             val allWhileRematching = nodes(rootWhileRematching)
@@ -781,16 +824,6 @@ class StatsPageTest {
         val copyState = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
             .get(ui.account!!.copy) as MutableStateFlow<LibrarySnapshot?>
         copyState.value = LibrarySnapshot(table, emptyList(), emptyList(), CopyStamp(2, "", 1), complete = true)
-
-        val nexus = ui.graph.nexus!!
-        val scope = nexus.appSession.value!!.scope
-        @Suppress("UNCHECKED_CAST")
-        val kept = AccountListening::class.java.getDeclaredField("kept").apply { isAccessible = true }
-            .get(nexus.listening) as MutableStateFlow<Map<Int, AccountListening.Page>>
-        kept.value = mapOf(
-            0 to AccountListening.Page(scope = scope, period = 0, stats = overview, change = 999UL, span = StatsCalendar().span(0)),
-            StatsWords.all to AccountListening.Page(scope = scope, period = StatsWords.all, stats = overview, change = 999UL, span = StatsCalendar().span(StatsWords.all)),
-        )
 
         data class Played(val ids: List<String>, val start: Int, val context: String, val source: String)
         val played = mutableListOf<Played>()

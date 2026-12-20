@@ -754,15 +754,6 @@ class SignInTest {
 
     private fun overviewAndDeletion(unreadableDuringTheDelete: Boolean) {
         val graph = plainGraph()
-        standIn.signIn(app)
-        val nexus = graph.nexus!!
-        val scope = until { nexus.appSession.value?.takeIf { it.verified }?.scope }
-        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
-        until { graph.recording.scope() }
-        val account = until { graph.accounts.state.value }
-        account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
-        val localHistory = File(account.account.dirs.data, "history.json")
-        until { localHistory.takeIf(File::isFile) }
         var allowDeletion = false
         val failing = java.util.concurrent.atomic.AtomicBoolean(false)
         // The journal's upload of the play above is held to the end: this stand-in has no answer
@@ -771,17 +762,20 @@ class SignInTest {
         val uploadHeld = CountDownLatch(1)
         val deleteAsked = CountDownLatch(1)
         val unreadableSent = CountDownLatch(1)
+        val lifeNow = java.util.concurrent.atomic.AtomicLong(1L)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_overview")
                 "/nexus/api/events/overview" -> if (failing.get()) mockwebserver3.MockResponse.Builder().code(503).build()
-                    else standIn.feature("overview")
-                "/nexus/api/events/stats" -> standIn.feature("stats")
+                    else standIn.feature(if (lifeNow.get() > 1L) "overview_empty" else "overview", life = lifeNow.get())
+                "/nexus/api/events/stats" -> standIn.feature("stats", life = lifeNow.get())
                 "/nexus/api/grant" -> standIn.feature(if (allowDeletion) "granted" else "wrong_login")
                 "/nexus/api/delete-listening-data" -> {
                     if (unreadableDuringTheDelete) {
                         deleteAsked.countDown()
                         unreadableSent.await(10, TimeUnit.SECONDS)
                     }
+                    lifeNow.set(2L)
                     standIn.feature("signed_out", life = 2)
                 }
                 "/nexus/api/events/send" -> {
@@ -795,24 +789,40 @@ class SignInTest {
                 else -> standIn.there(request)
             }
         }
+        standIn.signIn(app)
+        val nexus = graph.nexus!!
+        val scope = until { nexus.appSession.value?.takeIf { it.verified && it.statsOverview }?.scope }
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        until { graph.recording.scope() }
+        val account = until { graph.accounts.state.value }
+        account.recentlyPlayed.played(org.medianexus.music.net.Song(id = "erased"))
+        val localHistory = File(account.account.dirs.data, "history.json")
+        until { localHistory.takeIf(File::isFile) }
         try { runBlocking {
-            val read = nexus.listening.read(scope, 0) as ListeningResult.Done
-            assertEquals(2L, read.value.starts)
-            assertEquals(listOf("1" to "minute listened", "2" to "song starts", "2" to "different songs", "1" to "artist"), read.value.figures)
-            assertEquals(read.value, nexus.listening.pages.value[0]?.stats)
-            assertTrue(nexus.listening.read(scope, 1) is ListeningResult.Done)
-            assertNotNull(nexus.listening.pages.value[1]?.stats)
+            nexus.listening.open(0)
+            val today = withTimeout(30_000) { nexus.listening.state.first { it.period == 0 && it.status == "ready" && it.view != null } }
+            assertEquals(2L, today.view!!.starts)
+            assertEquals(listOf("1" to "minute listened", "2" to "song starts", "2" to "different songs", "1" to "artist"), today.view.figures)
+
+            nexus.listening.selectPeriod(1)
+            val week = withTimeout(30_000) { nexus.listening.state.first { it.period == 1 && it.status == "ready" && it.view != null } }
+            assertNotNull(week.view)
+
+            // Refresh failure keeps the loaded view for the same key and surfaces error words.
             failing.set(true)
-            assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
-            assertEquals(read.value, nexus.listening.pages.value[0]?.stats)
-            assertNotNull(nexus.listening.pages.value[0]?.words)
-            assertNotNull(nexus.listening.pages.value[1]?.stats)
+            nexus.listening.refresh(force = true)
+            val failed = withTimeout(30_000) { nexus.listening.state.first { it.period == 1 && it.status == "error" } }
+            assertEquals(week.view, failed.view)
+            assertNotNull(failed.words)
             failing.set(false)
+
+            // Offline clears displayed stats and sends zero overview calls.
             graph.settings.update { it.copy(offline = true) }
             withTimeout(30_000) { nexus.appSession.first { it?.offline == true } }
             val before = standIn.asked.count { it == "POST /nexus/api/events/overview" }
-            assertTrue(nexus.listening.read(scope, 0) is ListeningResult.Error)
+            nexus.listening.refresh(force = true)
             assertEquals(before, standIn.asked.count { it == "POST /nexus/api/events/overview" })
+
             // Returning online rechecks the origin before an account write carries credentials.
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
             graph.settings.update { it.copy(offline = false) }
@@ -831,8 +841,9 @@ class SignInTest {
             )
             assertEquals("2", deleted.value.life.toString())
             assertEquals("2", graph.recording.scope()?.life?.content)
-            assertEquals(deleted.value, nexus.listening.pages.value[0]?.scope)
-            assertEquals(0L, nexus.listening.pages.value[0]?.stats?.starts)
+            nexus.listening.open(0)
+            val afterDelete = withTimeout(30_000) { nexus.listening.state.first { it.period == 0 && it.status == "ready" && it.scope == deleted.value && it.view != null } }
+            assertEquals(0L, afterDelete.view!!.starts)
             assertTrue(account.recentlyPlayed.state.value.isEmpty())
             assertFalse(localHistory.exists())
         } } finally {
@@ -1170,12 +1181,9 @@ class SignInTest {
             val ended = runBlocking { withTimeout(30_000) { out.await() } }
             assertTrue("$ended", ended is ListeningResult.Done || (ended as ListeningResult.Error).words.isNotBlank())
             val driver = nexus(restored)
-            val newScope = clockRunning { until { driver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope } }
+            clockRunning { until { driver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope } }
             accountNetworkTurn(driver)
-            val read = clockRunning { driver.listening.read(newScope, 0) }
-            // A read made at the life kept from before ends (in words: the server is at another
-            // life), and nothing hangs.
-            assertTrue("$read", read is ListeningResult.Done || (read as ListeningResult.Error).words.isNotBlank())
+            driver.listening.open(0)
             // The server's record decides: the new life read, the old history is not in hand.
             clockRunning { until { driver.appSession.value?.scope?.life?.takeIf { it == JsonPrimitive(2) } } }
             until { Unit.takeIf { !rig.history.exists() && restored.accounts.state.value?.recentlyPlayed?.state?.value?.isEmpty() == true } }
@@ -1590,7 +1598,8 @@ class SignInTest {
         val driver = graph.nexus!!
         // Core's own check of the answer's origin runs on the line clock (921a9fd), which a test
         // must move as a phone's does.
-        val original = clockRunning { until { driver.listening.pages.value[0]?.scope } }
+        val original = clockRunning { until { driver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope } }
+        clockRunning { until { Unit.takeIf { reads.get() == 1 } } }
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         until { graph.recording.scope() }
         assertEquals(1, reads.get())
@@ -1605,8 +1614,9 @@ class SignInTest {
         assertEquals(1, reads.get())
         assertEquals(JsonPrimitive(2), newScope.life)
         accountNetworkTurn(restoredDriver)
-        val read = clockRunning { restoredDriver.listening.read(newScope, 0) }
-        assertTrue("Could not read today's overview after the restore: $read", read is ListeningResult.Done)
+        restoredDriver.listening.open(0)
+        val afterRestore = clockRunning { withTimeout(30_000) { restoredDriver.listening.state.first { it.period == 0 && it.status == "ready" && it.view != null } } }
+        assertNotNull("Could not read today's overview after the restore", afterRestore.view)
         assertEquals(2, reads.get())
     }
 
@@ -1743,15 +1753,40 @@ class SignInTest {
     @Test
     fun statsProjectsGenreRanksWhenTheServerHasThem() {
         val graph = plainGraph()
+        val withGenres = java.util.concurrent.atomic.AtomicBoolean(true)
+        val change = java.util.concurrent.atomic.AtomicLong(1L)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> standIn.feature("hello_overview")
+                "/nexus/api/events/stats" -> standIn.feature("stats", change = change.get())
+                "/nexus/api/events/overview" -> standIn.feature(if (withGenres.get()) "overview_genres" else "overview", change = change.get())
+                else -> standIn.there(request)
+            }
+        }
         standIn.signIn(app)
         val driver = graph.nexus!!
-        val scope = until { driver.appSession.value?.takeIf { it.verified }?.scope }
-        standIn.answer = { standIn.feature("overview_genres") }
-        val tagged = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
-        assertEquals(listOf(ListeningOverview.Rank("", "Fixture genre", "", "", "2 starts")), tagged.value.genres)
-        standIn.answer = { standIn.feature("overview") }
-        val old = runBlocking { driver.listening.read(scope, 0) } as ListeningResult.Done
-        assertTrue(old.value.genres.isEmpty())
+        until { driver.appSession.value?.takeIf { it.verified && it.statsOverview }?.scope }
+        driver.listening.open(0)
+        val tagged = runBlocking { withTimeout(30_000) { driver.listening.state.first { it.period == 0 && it.status == "ready" && it.view != null } } }
+        val genres = tagged.view!!.sections.filterIsInstance<org.medianexus.music.ui.stats.StatsSection.Shelf>()
+            .firstOrNull { it.kind == org.medianexus.music.ui.parts.CardKind.GENRE }?.rows.orEmpty()
+        assertEquals(1, genres.size)
+        assertEquals("Fixture genre", genres[0].name)
+        assertEquals("Fixture genre", genres[0].openId)
+        assertEquals("2 starts", genres[0].starts)
+
+        withGenres.set(false)
+        change.incrementAndGet()
+        driver.listening.refresh(force = true)
+        val old = runBlocking {
+            withTimeout(30_000) {
+                driver.listening.state.first { s ->
+                    s.period == 0 && s.status == "ready" && s.view != null &&
+                        s.view.sections.none { it is org.medianexus.music.ui.stats.StatsSection.Shelf && it.kind == org.medianexus.music.ui.parts.CardKind.GENRE }
+                }
+            }
+        }
+        assertTrue(old.view!!.sections.none { it is org.medianexus.music.ui.stats.StatsSection.Shelf && it.kind == org.medianexus.music.ui.parts.CardKind.GENRE })
     }
 
     @Test
@@ -1764,9 +1799,11 @@ class SignInTest {
         org.junit.Assert.assertThrows(CoreException::class.java) {
             Core.nexusListening(buildJsonObject { put("scope", malformed.wire); put("step", "stats") })
         }
+        org.junit.Assert.assertThrows(CoreException::class.java) {
+            Core.nexusStats(buildJsonObject { put("step", "no_such_step") })
+        }
         val error = ListeningResult.Error("Your Nexus server couldn't complete this action. Try again.")
         runBlocking {
-            assertEquals(error, nexus.listening.read(malformed, 0))
             assertEquals(error, nexus.listening.delete(malformed, PASSWORD))
         }
         assertEquals(scope, nexus.appSession.value?.scope)
