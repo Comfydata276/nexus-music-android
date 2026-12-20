@@ -606,6 +606,14 @@ class Downloads(
         }
     }
 
+    /** Clears `calledOff` for requested live rows still in `asks` that were never submitted for removal. */
+    private fun uncallRetained(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val removingNow = manager.currentDownloads.filter { it.state == Download.STATE_REMOVING }.mapTo(HashSet()) { it.request.id }
+        val retained = ids.filterTo(HashSet()) { it in asks && it !in submittedForRemoval && it !in removingNow }
+        if (retained.isNotEmpty()) calledOff.removeAll(retained)
+    }
+
     private fun needsQueueRow(song: Song): Boolean =
         catalogue.entry(song.id)?.stale != false && song.id !in asks
 
@@ -670,9 +678,7 @@ class Downloads(
             }
             if (own) proper.mapTo(later.singles) { it.id }
         }
-        val removingNow = manager.currentDownloads.filter { it.state == Download.STATE_REMOVING }.mapTo(HashSet()) { it.request.id }
-        val retained = proper.mapNotNull { it.id.takeIf { id -> id in asks && id !in submittedForRemoval && id !in removingNow } }
-        if (retained.isNotEmpty()) calledOff.removeAll(retained.toSet())
+        uncallRetained(proper.map { it.id })
         if (fresh.isEmpty()) {
             if (list != null || own) {
                 publish()
@@ -1251,7 +1257,7 @@ class Downloads(
                 obsoleteStartupRows = deferred
                 onDisk { finishSavedPlaylist(removal, keep = preserved, deferredRows = deferred) == Catalogue.SelectedResult.DONE }
             } else {
-                val stopped = withContext(Dispatchers.Main.immediate) { stopSelected(selectedLiveRows(ids)) }
+                val stopped = withContext(Dispatchers.Main.immediate) { uncallRetained(preserved); stopSelected(selectedLiveRows(ids)) }
                 stopped && onDisk {
                     finishSavedPlaylist(removal, keep = preserved) == Catalogue.SelectedResult.DONE && !savedRemovalPending
                 }
@@ -1794,10 +1800,7 @@ class Downloads(
             // What was waiting when the app last stopped: its songs, from what they were asked
             // for with. And what a download cut short left in the folder (part files with no
             // download waiting) is cleared away.
-            if (reopened != null) {
-                asks.clear()
-                submittedForRemoval.clear()
-            }
+            if (reopened != null) { asks.clear(); submittedForRemoval.clear() }
             for (download in downloadManager.currentDownloads) if (!download.isTerminalState && download.state != Download.STATE_REMOVING) ask(download)?.let { asks[it.song.id] = it }
             queue.reset(downloadManager.currentDownloads) { download -> asks[download.request.id]?.song ?: ask(download)?.song }
             if (reopened != null) {
