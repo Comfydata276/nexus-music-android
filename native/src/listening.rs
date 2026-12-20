@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use nexus_core::nexus::account::{self, AccountId, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
-use nexus_core::nexus::client::{Client, words as account_words};
+use nexus_core::nexus::client::{AppScope, Client, words as account_words};
 use nexus_core::nexus::events::{
-    self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, habits, lookback,
-    read_queue::{Access, Call, Data, Effects, Page, ReadQueue, Status, Version, Wake, Want},
+    self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, december, habits, lookback,
+    read_queue::{Call, Data, Effects, Page, ReadQueue, Status, Version, Wake, Want},
     stats,
 };
 use nexus_core::nexus::proto::BackendId;
@@ -606,6 +606,8 @@ struct OwnerState {
     attempts: HashMap<(u64, u64), RetainedAttempt>,
     active_timer: Option<u64>,
     log_gate: lookback::LookbackLogGate,
+    /// Opening `(scope, december_epoch)` binding the active December 2026 visit.
+    december_visit: Option<(AppScope, u64)>,
 }
 
 impl OwnerState {
@@ -728,11 +730,21 @@ struct ParsedLive {
     want: Option<Want>,
 }
 
-/// Validates a `LiveRoute` sample and computes `Option<Want>` against `access` and `account`.
+fn december_entry_decision(snap: &MachineSnapshot, now: &DateTime<FixedOffset>) -> december::EntryDecision {
+    let Some(a) = snap.access else { return december::EntryDecision::Hidden { next_boundary_ms: None }; };
+    let session = december::EntrySession {
+        signed_in: true, verified: a.session.verified, offline: a.session.offline, stats_lookback: a.overview && a.lookback,
+    };
+    let history = if a.held { december::HistoryState::Held } else { december::HistoryState::Open };
+    december::entry(now, session, history, snap.recording, december::Policy::default())
+}
+
+/// Validates a `LiveRoute` sample and computes `Option<Want>` against `snap` and `account`.
 /// Returns `Err(())` only if the sample itself is malformed (invalid offset/date/period/span).
 fn resolve_live(
     account: (BackendId, AccountId),
-    access: Option<Access>,
+    snap: &MachineSnapshot,
+    december_visit: &mut Option<(AppScope, u64)>,
     live: Option<&LiveRoute>,
 ) -> Result<Option<ParsedLive>, ()> {
     let Some(live) = live else { return Ok(None) };
@@ -743,9 +755,10 @@ fn resolve_live(
     let utc = DateTime::from_timestamp_millis(live.utc_ms).ok_or(())?;
     let now = utc.with_timezone(&offset);
     let today = lookback::LocalDate::new(now.date_naive()).ok_or(())?;
-    let matching_access = access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
+    let matching_access = snap.access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
     let want = match live.page.as_str() {
         "stats" => {
+            *december_visit = None;
             let period = live.period.ok_or(())?;
             if !(period <= 6 || (1000..=9999).contains(&period)) {
                 return Err(());
@@ -758,8 +771,23 @@ fn resolve_live(
             matching_access.and_then(|a| a.stats(period, &now, core_span))
         }
         "december" => {
-            // December entry rules arrive in S7A/S7b; reserve the page tag cleanly without inventing policy.
-            None
+            let want = matching_access
+                .filter(|_| matches!(december_entry_decision(snap, &now), december::EntryDecision::Shown(_)))
+                .and_then(|a| {
+                    if live.opening_visit {
+                        *december_visit = Some((a.session.scope, snap.december_epoch));
+                    }
+                    match *december_visit {
+                        Some((scope, epoch)) if scope == a.session.scope && epoch == snap.december_epoch => {
+                            a.december(december::query(live.offset_min as i16), &now)
+                        }
+                        _ => None,
+                    }
+                });
+            if want.is_none() {
+                *december_visit = None;
+            }
+            want
         }
         _ => return Err(()),
     };
@@ -914,6 +942,10 @@ fn envelope(owner: u64, source: u64, generation: u64, effects: Vec<Value>) -> Va
     })
 }
 
+fn envelope_selected(owner: u64, source: u64, generation: u64, selected: bool, effects: Vec<Value>) -> Value {
+    json!({"owner": owner, "source": source, "generation": generation, "selected": selected, "effects": effects})
+}
+
 fn envelope_allowed(owner: u64, source: u64, generation: u64, allowed: bool, effects: Vec<Value>) -> Value {
     json!({
         "owner": owner,
@@ -972,16 +1004,16 @@ pub(crate) fn stats_write_locked(
     client: &mut Client,
     registered_and_online: bool,
     sw: StatsWriteIn,
-    access: Option<Access>,
+    snap: &MachineSnapshot,
 ) -> Value {
     let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
         return json!({
             "owner": sw.owner, "source": sw.source, "generation": 0,
-            "allowed": false, "withdraw": true, "effects": [],
+            "allowed": false, "withdraw": true, "selected": false, "effects": [],
         });
     };
     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let parsed = resolve_live(owner.account, access, sw.live.as_ref());
+    let parsed = resolve_live(owner.account, snap, &mut state.december_visit, sw.live.as_ref());
     let (sample, fresh) = match &parsed {
         Ok(Some(p)) => (Some(p), p.want),
         Ok(None) | Err(()) => (None, None),
@@ -998,7 +1030,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": true, "effects": effects,
+            "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     };
     let already_withdrawn = state.attempts.get(&(sw.call, sw.attempt)).is_some_and(|a| a.withdrawn);
@@ -1014,6 +1046,7 @@ pub(crate) fn stats_write_locked(
             "owner": owner.id, "source": src, "generation": generation,
             "allowed": false,
             "withdraw": already_withdrawn || !registered_and_online,
+            "selected": state.queue.selected().is_some(),
             "effects": effects,
         });
     }
@@ -1030,7 +1063,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": true, "effects": effects,
+            "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     }
 
@@ -1041,7 +1074,7 @@ pub(crate) fn stats_write_locked(
         let src = active_response_source(&state, sw.source);
         return json!({
             "owner": owner.id, "source": src, "generation": generation,
-            "allowed": false, "withdraw": false, "effects": effects,
+            "allowed": false, "withdraw": false, "selected": state.queue.selected().is_some(), "effects": effects,
         });
     }
 
@@ -1063,6 +1096,7 @@ pub(crate) fn stats_write_locked(
         "generation": generation,
         "allowed": claim.allowed,
         "withdraw": !claim.allowed,
+        "selected": state.queue.selected().is_some(),
         "effects": effects,
     })
 }
@@ -1071,7 +1105,7 @@ pub(crate) fn stats_write_missing_machine(sw: StatsWriteIn) -> Value {
     let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
         return json!({
             "owner": sw.owner, "source": sw.source, "generation": 0,
-            "allowed": false, "withdraw": true, "effects": [],
+            "allowed": false, "withdraw": true, "selected": false, "effects": [],
         });
     };
     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1085,7 +1119,7 @@ pub(crate) fn stats_write_missing_machine(sw: StatsWriteIn) -> Value {
     let src = active_response_source(&state, sw.source);
     json!({
         "owner": owner.id, "source": src, "generation": generation,
-        "allowed": false, "withdraw": true, "effects": effects,
+        "allowed": false, "withdraw": true, "selected": state.queue.selected().is_some(), "effects": effects,
     })
 }
 
@@ -1124,8 +1158,18 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 json!({"words": blocked_status_words(&snap, signed_in, offline_here)})
             }))
         }
-        StatsStep::DecemberEntry { .. } => {
-            Ok(json!({"kind": "hidden", "next_boundary_ms": Value::Null}))
+        StatsStep::DecemberEntry { machine, utc_ms, offset_min, offline_here, published_scope, check_published } => {
+            let hidden = json!({"kind": "hidden", "next_boundary_ms": Value::Null});
+            if !(-840..=840).contains(&offset_min) {
+                return Ok(hidden);
+            }
+            let (Some(offset), Some(utc)) = (FixedOffset::east_opt(offset_min * 60), DateTime::from_timestamp_millis(utc_ms)) else {
+                return Ok(hidden);
+            };
+            let now = utc.with_timezone(&offset);
+            Ok(with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                serde_json::to_value(december_entry_decision(&snap, &now)).unwrap_or(hidden)
+            }))
         }
         StatsStep::Attach { machine, offline_here, published_scope, check_published } => {
             with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
@@ -1174,7 +1218,8 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 if live.page != "stats" || live.period != Some(0) {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 }
-                let Ok(Some(parsed)) = resolve_live(account, snap.access, Some(&live)) else {
+                let mut ignored_visit = None;
+                let Ok(Some(parsed)) = resolve_live(account, &snap, &mut ignored_visit, Some(&live)) else {
                     return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
                 };
                 if parsed.want.is_none() {
@@ -1239,7 +1284,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }
                 state.saw_route_event = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1254,7 +1299,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Restore { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
@@ -1271,7 +1316,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 state.attached_once = true;
                 state.hidden = false;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1280,7 +1325,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let eff = state.queue.restore(next, fresh);
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Hide { owner: owner_id, source } => {
@@ -1310,7 +1355,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1323,7 +1368,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Refresh { machine, owner: owner_id, source, generation, force, offline_here, published_scope, check_published, live } => {
@@ -1336,7 +1381,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1351,7 +1396,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 };
                 let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
-                Ok(envelope(owner.id, source, current_gen, effects))
+                Ok(envelope_selected(owner.id, source, current_gen, state.queue.selected().is_some(), effects))
             })
         }
         StatsStep::Reset { owner: owner_id, source } => {
@@ -1364,6 +1409,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.saw_route_event = true;
+            state.december_visit = None;
             let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
             let next = state.queue.generation() + 1;
             let eff = state.queue.select(next, None);
@@ -1384,6 +1430,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }
                 state.saw_route_event = true;
                 state.active_source = None;
+                state.december_visit = None;
                 state.closed = true;
                 let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
                 let next = state.queue.generation() + 1;
@@ -1408,7 +1455,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1422,7 +1469,10 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let effects = collect_effects(&mut state, perm.effects, sample, fresh, now_ms, &[]);
                 let current_gen = state.queue.generation();
                 let src = active_response_source(&state, source);
-                Ok(envelope_allowed(owner.id, src, current_gen, perm.allowed, effects))
+                Ok(json!({
+                    "owner": owner.id, "source": src, "generation": current_gen,
+                    "allowed": perm.allowed, "selected": state.queue.selected().is_some(), "effects": effects,
+                }))
             })
         }
         StatsStep::NoRoom { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1430,7 +1480,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
                         let current_gen = state.queue.generation();
@@ -1442,17 +1492,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.no_room(call, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::DriverDone { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, status, body, transport, offline_here, published_scope, check_published, live } => {
@@ -1460,7 +1510,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
                         let current_gen = state.queue.generation();
@@ -1481,17 +1531,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                         _ => Err(TransportError::Stopped),
                     };
                     let completed = call.decode(reply);
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.driver_done(completed, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::TransportEnded { machine, ask, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
@@ -1499,7 +1549,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     // Require matching granted ask identity; ignore cleanup of any denied/replaced ask.
                     let matched = state.attempts.get(&(call_id, attempt))
@@ -1515,17 +1565,17 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             state.attempts.remove(&(call_id, attempt));
                         }
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.transport_ended(call, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::Installable { owner: owner_id, token, due_ms } => {
@@ -1543,22 +1593,22 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
                     return Ok(envelope(owner_id, source, 0, Vec::new()));
                 };
-                let (current_gen, src, effects, drained) = {
+                let (current_gen, src, selected, effects, drained) = {
                     let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.active_timer == Some(token) {
                         state.active_timer = None;
                     }
-                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                     let (sample, fresh) = match &parsed {
                         Ok(Some(p)) => (Some(p), p.want),
                         Ok(None) | Err(()) => (None, None),
                     };
                     let eff = state.queue.timer(token, fresh, now_ms);
                     let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
-                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                    (state.queue.generation(), active_response_source(&state, source), state.queue.selected().is_some(), effects, state.is_drained())
                 };
                 maybe_reap_owner(&owner, drained);
-                Ok(envelope(owner.id, src, current_gen, effects))
+                Ok(envelope_selected(owner.id, src, current_gen, selected, effects))
             })
         }
         StatsStep::Candidates { owner: owner_id, source, revision } => {
@@ -1595,7 +1645,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "effects": [], "projection": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1603,32 +1653,33 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let boundary_eff = state.queue.boundary(generation, fresh);
                 let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
                 let current_gen = state.queue.generation();
+                let selected = state.queue.selected().is_some();
                 let target = Version { generation, sequence };
                 if current_gen != generation || state.version != target || state.candidates_rev != revision || state.browse != browse {
-                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
                 }
                 let Some((status, data)) = state.queue.view(target) else {
-                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
+                };
+                let artist_cands: Vec<lookback::ArtistCandidate<'_>> = artists.iter()
+                    .map(|a| lookback::ArtistCandidate { id: a.id.as_str(), name: a.name.as_str() }).collect();
+                let album_cands: Vec<lookback::AlbumCandidate<'_>> = albums.iter()
+                    .map(|a| lookback::AlbumCandidate { id: a.id.as_str(), title: a.title.as_str(), artist: a.artist.as_str() }).collect();
+                let playlist_cands: Vec<lookback::PlaylistCandidate<'_>> = playlists.iter()
+                    .map(|p| lookback::PlaylistCandidate { id: p.id.as_str(), name: p.name.as_str() }).collect();
+                let candidates = lookback::LibraryCandidates {
+                    artists: &artist_cands,
+                    albums: &album_cands,
+                    playlists: &playlist_cands,
                 };
                 let cal = state.calendar.clone();
                 let (page, period, chips, filters, view_json, legacy_overview) = match (cal.as_ref(), data) {
                     (Some(c), Some(Data::Stats(stats_data))) if c.page == "stats" => {
                         let period = c.period.unwrap_or(0);
-                        let artist_cands: Vec<lookback::ArtistCandidate<'_>> = artists.iter()
-                            .map(|a| lookback::ArtistCandidate { id: a.id.as_str(), name: a.name.as_str() }).collect();
-                        let album_cands: Vec<lookback::AlbumCandidate<'_>> = albums.iter()
-                            .map(|a| lookback::AlbumCandidate { id: a.id.as_str(), title: a.title.as_str(), artist: a.artist.as_str() }).collect();
-                        let playlist_cands: Vec<lookback::PlaylistCandidate<'_>> = playlists.iter()
-                            .map(|p| lookback::PlaylistCandidate { id: p.id.as_str(), name: p.name.as_str() }).collect();
-                        let candidates = lookback::LibraryCandidates {
-                            artists: &artist_cands,
-                            albums: &album_cands,
-                            playlists: &playlist_cands,
-                        };
                         let habit_cal = match stats_data {
                             lookback::StatsData::Lookback { .. } => {
                                 let Some(query) = c.query else {
-                                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "selected": selected, "effects": effects, "projection": Value::Null}));
                                 };
                                 Some(habits::Calendar { query, today: c.today, month: state.month.as_deref() })
                             }
@@ -1646,12 +1697,25 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                         let filters = sample.map(|p| stats_filter_chips(period, None, &p.now)).unwrap_or_default();
                         (Some("stats"), Some(period), chips, filters, Value::Null, false)
                     }
+                    (Some(c), _) if c.page == "december" => {
+                        let view_json = if status == Status::Cleared { Value::Null } else {
+                            let (phase, answer) = match (status, data) {
+                                (Status::Loading, _) => (december::ViewPhase::Loading, None),
+                                (Status::Ready, Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref())),
+                                _ => (december::ViewPhase::Failed, None),
+                            };
+                            let view_state = december::ViewState { phase, recording: snap.recording, policy: december::Policy::default() };
+                            serde_json::to_value(december::view(answer, &candidates, view_state)).unwrap_or(Value::Null)
+                        };
+                        (Some("december"), None, Vec::new(), Vec::new(), view_json, false)
+                    }
                     _ => (None, None, Vec::new(), Vec::new(), Value::Null, false),
                 };
                 Ok(json!({
                     "owner": owner.id,
                     "source": source,
                     "generation": current_gen,
+                    "selected": selected,
                     "effects": effects,
                     "projection": {
                         "generation": generation,
@@ -1681,7 +1745,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": current_gen, "allowed": false, "effects": [], "filters": Value::Null}));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1728,7 +1792,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     let current_gen = state.queue.generation();
                     return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
                 }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, live.as_ref());
                 let (sample, fresh) = match &parsed {
                     Ok(Some(p)) => (Some(p), p.want),
                     Ok(None) | Err(()) => (None, None),
@@ -1742,7 +1806,10 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     && state.candidates_rev == revision
                     && state.browse == browse
                     && state.queue.view(target).is_some();
-                Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
+                Ok(json!({
+                    "owner": owner.id, "source": source, "generation": current_gen,
+                    "allowed": allowed, "selected": state.queue.selected().is_some(), "effects": effects,
+                }))
             })
         }
     }
@@ -1986,10 +2053,10 @@ mod tests {
 
     fn claim_for_test(machine: u64, owner_id: u64, call_id: u64, attempt: u64, ask: u64, live: &Value) {
         let live_route: LiveRoute = serde_json::from_value(live.clone()).unwrap();
-        let access = with_machine_access(machine, false, None, false, |snap| snap.access);
+        let snap = with_machine_access(machine, false, None, false, |snap| snap);
         let owner = registry().lock().unwrap().lookup(owner_id).expect("owner present");
         let mut state = owner.state.lock().unwrap();
-        let parsed = resolve_live(owner.account, access, Some(&live_route)).unwrap();
+        let parsed = resolve_live(owner.account, &snap, &mut state.december_visit, Some(&live_route)).unwrap();
         let fresh = parsed.as_ref().and_then(|p| p.want);
         let call = state.attempts.get(&(call_id, attempt)).expect("prepared attempt present").call;
         let perm = state.queue.claim(call, fresh);

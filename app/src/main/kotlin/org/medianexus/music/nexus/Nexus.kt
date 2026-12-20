@@ -427,6 +427,7 @@ class Nexus internal constructor(
     internal fun refreshRecap(scope: JournalScope) = onWorker { recapPress(scope, "recap_refresh") }
 
     internal enum class RecapDemand { SETTINGS, STATS, DECEMBER }
+    private val recapDemands = mutableSetOf<RecapDemand>()
     @Volatile internal var onRecapInputForTests: ((String) -> Unit)? = null
 
     /**
@@ -436,14 +437,16 @@ class Nexus internal constructor(
      * out, Offline or with nothing to ask); the app runs no timer or retry of its own.
      */
     internal fun recapWanted(source: RecapDemand = RecapDemand.SETTINGS) = onWorker {
-        if (machine != 0L) {
+        val wasEmpty = recapDemands.isEmpty()
+        val added = recapDemands.add(source)
+        if (machine != 0L && (wasEmpty || !added)) {
             onRecapInputForTests?.invoke("recap_wanted")
             tellAccount(recordingEvent("recap_wanted", emptyLine))
         }
     }
     /** C64: the recap row is out of view (core asks nothing more for it until it is in view). */
     internal fun recapUnwanted(source: RecapDemand = RecapDemand.SETTINGS) = onWorker {
-        if (machine != 0L) {
+        if (recapDemands.remove(source) && recapDemands.isEmpty() && machine != 0L) {
             onRecapInputForTests?.invoke("recap_unwanted")
             tellAccount(recordingEvent("recap_unwanted", emptyLine))
         }
@@ -550,13 +553,16 @@ class Nexus internal constructor(
         if (keptRecapStatus.value == shown) return
         keptRecapStatus.value = shown
         recording?.recapStatus(shown, sink)
+        listening.accessChanged()
     }
 
 
     private fun showRecapChoice(body: JsonObject?, turn: Long) {
         val shown = body?.let(RecapChoiceView::read)?.takeIf { parts.saved?.let(JournalScope::saved) == it.scope }
+        val changed = keptRecapChoice.value != shown
         keptRecapChoice.value = shown
         recapGate.published(turn, shown)
+        if (changed) listening.accessChanged()
     }
 
     /** Publish consent only after the account state is durable. */

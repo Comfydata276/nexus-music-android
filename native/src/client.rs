@@ -27,6 +27,7 @@ use serde_json::value::RawValue;
 use nexus_core::link::host::ClaimHold;
 use nexus_core::nexus::account::{AccountId, Notice, RequestHead, SessionId, Stamp};
 use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Client, ConnectReason, ConnectShows, LineId, RecapRow};
+use nexus_core::nexus::events::december::RecordingState;
 use nexus_core::nexus::events::read_queue::Access;
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
@@ -35,6 +36,7 @@ use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
 struct Machine {
     client: Client,
     link: Option<LinkMachine>,
+    december_epoch: u64,
     #[cfg(test)]
     test_peer: Option<nexus_core::link::device::LivePeer>,
 }
@@ -97,6 +99,16 @@ pub(crate) struct MachineSnapshot {
     pub(crate) session: Option<AppSession>,
     pub(crate) held: bool,
     pub(crate) overview: bool,
+    pub(crate) recording: RecordingState,
+    pub(crate) december_epoch: u64,
+}
+
+fn december_ineligible(client: &Client, offline_here: bool) -> bool {
+    client.december_recording() != RecordingState::On
+        || client.held_status().is_some()
+        || client.app_session().is_none_or(|s| !s.verified || s.offline || offline_here)
+        || !client.stats_overview_supported()
+        || !client.stats_lookback_supported()
 }
 
 fn snapshot_client(
@@ -104,11 +116,13 @@ fn snapshot_client(
     offline_here: bool,
     published_scope: Option<&AppScopeWire>,
     check_published: bool,
+    december_epoch: u64,
 ) -> MachineSnapshot {
     let raw_session = client.app_session();
     let held = client.held_status().is_some();
     let overview = client.stats_overview_supported();
     let lookback = client.stats_lookback_supported();
+    let recording = client.december_recording();
     let account = raw_session.map(|s| (s.scope.backend, s.scope.account));
     let published_ok = !check_published || match (raw_session, published_scope.and_then(AppScopeWire::to_scope)) {
         (Some(live), Some(pub_scope)) => live.scope == pub_scope,
@@ -122,7 +136,7 @@ fn snapshot_client(
         s.offline |= offline_here;
         s
     });
-    MachineSnapshot { access, account, session, held, overview }
+    MachineSnapshot { access, account, session, held, overview, recording, december_epoch }
 }
 
 /// Sample live machine state under `machines()` before acquiring any stats owner lock.
@@ -135,13 +149,15 @@ pub(crate) fn with_machine_access<T>(
 ) -> T {
     let all = machines().lock().unwrap_or_else(|err| err.into_inner());
     let snap = match all.get(&machine) {
-        Some(entry) => snapshot_client(&entry.client, offline_here, published_scope, check_published),
+        Some(entry) => snapshot_client(&entry.client, offline_here, published_scope, check_published, entry.december_epoch),
         None => MachineSnapshot {
             access: None,
             account: None,
             session: None,
             held: false,
             overview: false,
+            recording: RecordingState::Unknown,
+            december_epoch: 0,
         },
     };
     f(snap)
@@ -153,6 +169,7 @@ pub(crate) fn test_insert_machine(client: Client) -> u64 {
     machines().lock().unwrap().insert(number, Machine {
         client,
         link: None,
+        december_epoch: 0,
         test_peer: None,
     });
     number
@@ -216,7 +233,7 @@ pub(crate) fn test_link_machine(one_host: Option<u64>) -> u64 {
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let link = LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host };
     machines().lock().unwrap().insert(number, Machine {
-        client: Client::default(), link: Some(link), test_peer: None,
+        client: Client::default(), link: Some(link), december_epoch: 0, test_peer: None,
     });
     number
 }
@@ -300,7 +317,7 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env:
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let link = given.link.then(|| LinkMachine { inbox: Inbox::new(one_host.is_some()), phone: OnceLock::new(), one_host });
         machines().lock().map_err(|_| REFUSED.to_string())?.insert(number, Machine {
-            client: Client::default(), link,
+            client: Client::default(), link, december_epoch: 0,
             #[cfg(test)]
             test_peer: None,
         });
@@ -474,22 +491,29 @@ fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
                 && entry.call == sw.call
                 && entry.attempt == sw.attempt
         });
+        if december_ineligible(&machine.client, given.offline_here) {
+            machine.december_epoch = machine.december_epoch.wrapping_add(1);
+        }
         let snap = snapshot_client(
             &machine.client,
             given.offline_here,
             sw.published_scope.as_ref(),
             sw.check_published,
+            machine.december_epoch,
         );
         return Ok(crate::listening::stats_write_locked(
             &mut machine.client,
             registered && !given.offline_here,
             sw,
-            snap.access,
+            &snap,
         ));
     }
     let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
     let call = given.call.ok_or(REFUSED)?;
     let answer = machine.client.call_json(call.get().as_bytes());
+    if december_ineligible(&machine.client, given.offline_here) {
+        machine.december_epoch = machine.december_epoch.wrapping_add(1);
+    }
     let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
     let peek = serde_json::from_str::<Peek>(call.get()).unwrap_or_default();
     app_results_beside(&machine.client, &peek, &mut parsed);
