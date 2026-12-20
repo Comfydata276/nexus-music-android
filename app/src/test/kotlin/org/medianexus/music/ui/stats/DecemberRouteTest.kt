@@ -27,6 +27,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -48,6 +49,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
+import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
@@ -922,6 +924,115 @@ class DecemberRouteTest {
         assertNotNull(
             "rapid Back->reopen keeps December figures drawn",
             nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true },
+        )
+    }
+
+    @Test
+    fun heldAutoRefreshAndHeldOldVisitFailuresRecoverCleanlyWithoutStrandingInError() {
+        val (nexus, listening) = signedInDecember()
+        val baseAnswer = checkNotNull(standIn.answer)
+        val holdNextStats = AtomicReference<Pair<CountDownLatch, CountDownLatch>?>(null)
+        standIn.answer = { request ->
+            val held = if (request.url.encodedPath == STATS) holdNextStats.getAndSet(null) else null
+            if (held != null) {
+                val (arrived, release) = held
+                arrived.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+            } else {
+                baseAnswer(request)
+            }
+        }
+
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 640, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "initial December ready") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+
+        // (A) Held automatic refresh(force = false) + Refresh pressed + held read fails:
+        // ReadQueue must queue self.again = Some(true) and recover to Ready with forced read's figures.
+        val genBeforeA = listening.decemberState.value.generation
+        val postsBeforeA = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
+        val arrivedA = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        holdNextStats.set(arrivedA to releaseA)
+        try {
+            change += 1
+            listening.eventsSent()
+            val deadlineA = System.nanoTime() + 5_000_000_000L
+            while (!arrivedA.await(20, TimeUnit.MILLISECONDS) && System.nanoTime() < deadlineA) {
+                frames(20)
+            }
+            assertEquals("held automatic refresh Summary arrived at stand-in", 0L, arrivedA.count)
+
+            val refreshBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            refreshBtn.config[SemanticsActions.OnClick].action!!.invoke()
+            layoutWindow(activity, 360, 640)
+        } finally {
+            releaseA.countDown()
+        }
+        waitUi(activity, 360, 640, "forced refresh recovers after held auto-refresh failure") {
+            val hasNewLookback = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBeforeA
+            if (!hasNewLookback || listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        assertEquals("forced refresh stays on same generation", genBeforeA, listening.decemberState.value.generation)
+        assertFalse(
+            "page must not remain in Error after forced refresh",
+            nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") },
+        )
+
+        // (B) Held old-visit read across rapid Back -> reopen + old read fails after new visit opens:
+        // generation check drops old visit's failure; new visit ends Ready with figures, never Error.
+        settleWorker(nexus)
+        val postsBeforeB = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
+        val arrivedB = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        holdNextStats.set(arrivedB to releaseB)
+        try {
+            listening.eventsSent()
+            val deadlineB = System.nanoTime() + 5_000_000_000L
+            while (!arrivedB.await(20, TimeUnit.MILLISECONDS) && System.nanoTime() < deadlineB) {
+                frames(20)
+            }
+            assertEquals("held old-visit Summary arrived at stand-in", 0L, arrivedB.count)
+
+            ui.navigator.backPressed()
+            layoutWindow(activity, 360, 640)
+            ui.open(Route.December)
+            layoutWindow(activity, 360, 640)
+            assertEquals(Route.December, ui.navigator.visible.last().route)
+            nodes(activity).firstOrNull { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+                ?.config?.get(SemanticsActions.OnClick)?.action?.invoke()
+            layoutWindow(activity, 360, 640)
+        } finally {
+            releaseB.countDown()
+        }
+        waitUi(activity, 360, 640, "new December visit recovers after held old-visit failure") {
+            val hasNewLookback = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBeforeB
+            if (!hasNewLookback || listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        assertEquals("new December visit stays ready after old Place disposes", "ready", listening.decemberState.value.status)
+        assertFalse(
+            "new December visit must not show Error from old visit's failed read",
+            nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") },
         )
     }
 }
