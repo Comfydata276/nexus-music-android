@@ -225,6 +225,7 @@ internal class AccountListening(
     private var activePeriod: Int? = null
     private var activeVisible: Boolean = false
     private var activeScope: AppScope? = null
+    private var activeOwnerPerson: String? = null
     private var prefetchOwner: Long = 0L
     private var prefetchSource: Long = 0L
     private var rememberedFirstMs: Pair<AppScope, Long>? = null
@@ -348,7 +349,7 @@ internal class AccountListening(
                 clearDisplayed()
                 return@synchronized null
             }
-            val needAttach = activeOwner == 0L || activeSource == 0L || activeScope?.person != scope.person
+            val needAttach = activeOwner == 0L || activeSource == 0L || activeOwnerPerson != scope.person
             val extraEffects = mutableListOf<JsonObject>()
             if (needAttach) {
                 if (activeOwner != 0L && activeSource != 0L) {
@@ -369,11 +370,13 @@ internal class AccountListening(
                     activeOwner = 0L
                     activeSource = 0L
                     activeGeneration = 0L
+                    activeOwnerPerson = null
                     clearDisplayed()
                     return@synchronized null
                 }
                 activeOwner = owner
                 activeSource = source
+                activeOwnerPerson = scope.person
                 activeGeneration = attached["generation"]?.jsonPrimitive?.longOrNull ?: 0L
                 activeCandidatesRev = attached["candidates_rev"]?.jsonPrimitive?.longOrNull ?: 0L
                 extraEffects += attached.effectsArray()
@@ -476,6 +479,7 @@ internal class AccountListening(
             activePeriod = null
             activeVisible = false
             activeScope = null
+            activeOwnerPerson = null
             prefetchOwner = 0L
             prefetchSource = 0L
             rememberedFirstMs = null
@@ -589,9 +593,10 @@ internal class AccountListening(
         val out = synchronized(routeLock) {
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             if (activeOwner == 0L || activeSource == 0L) return@synchronized null
-            if (scope == null || session.offline || !session.verified || !session.statsOverview) {
+            if (scope == null || session.offline || !session.verified || !session.statsOverview || activeScope != scope) {
                 val owner = activeOwner
                 val source = activeSource
+                activeScope = null
                 clearDisplayed()
                 return@synchronized safe {
                     nativeStats("reset") {
@@ -599,12 +604,6 @@ internal class AccountListening(
                         put("source", source)
                     }
                 }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
-            }
-            if (activeVisible && activeScope != scope) {
-                // Account or life changed while visible: re-open cleanly under the new scope.
-                val period = activePeriod ?: return@synchronized null
-                activeScope = null // force restore
-                return@synchronized null.also { workers.launch { open(period, latestCandidates) } }
             }
             null
         }
