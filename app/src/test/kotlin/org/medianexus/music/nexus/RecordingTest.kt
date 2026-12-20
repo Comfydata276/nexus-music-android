@@ -342,6 +342,43 @@ class RecordingTest {
         assertEquals(before, onDisk())
     }
 
+    /** RECENT-OFFLINE-OFF round 2 (SHOULD 1): an Off said while the writer is busy, before it
+     *  has applied the Off (the recap form still in hand), is read on the reader at once: the
+     *  list comes before the writer is let go. The writer is held on a change of its own (the
+     *  only port call here), so a list queued for the writer would wait for the release. */
+    @Test fun recentlyPlayedWithAnOffHeldBehindABusyWriterIsReadAtOnce() = runBlocking {
+        val holding = java.util.concurrent.atomic.AtomicBoolean(false)
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, port = { request ->
+            if (holding.get() && request.containsKey("change")) {
+                held.countDown()
+                release.await(20, TimeUnit.SECONDS)
+            }
+            Core.nexusJournal(request)
+        }, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        try {
+            val scope = publish(recorder, 1)
+            requireNotNull(recorder.capture(Listening.Start(Song(id = "zero"), PlayOrigin.from(""),
+                PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+            assertEquals(listOf("zero"), recentUntil(recorder, scope, listOf("zero")))
+            assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+            now.addAndGet(10_000)
+            requireNotNull(recorder.capture(Listening.Start(Song(id = "one"), PlayOrigin.from(""),
+                PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+            waitFor("recap_waiting") { it["pending"] == JsonPrimitive(1) }
+            holding.set(true)
+            recorder.journal(recordingEvent("resend_all", buildJsonObject { put("backend_id", backend) }), true, events::add) {}
+            assertTrue("the writer is held", held.await(8, TimeUnit.SECONDS))
+            recorder.offSaid(listOf(scope), 2)
+            assertFalse(recorder.recaps(scope))
+            val found = songs(kotlinx.coroutines.withTimeoutOrNull(3_000) { recorder.recent(scope) })
+            assertEquals("the list before the writer is let go", listOf("one", "zero"), found)
+        } finally {
+            release.countDown()
+        }
+    }
+
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
         val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)

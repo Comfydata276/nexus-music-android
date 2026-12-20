@@ -11,6 +11,7 @@ const STOP: &str = "03030303030303030303030303030303";
 const BACKEND: &str = "02020202020202020202020202020202";
 const SECOND: &str = "06060606060606060606060606060606";
 const THIRD: &str = "07070707070707070707070707070707";
+const FOURTH: &str = "08080808080808080808080808080808";
 const NOW: u64 = 1_800_000_000_000;
 
 fn account() -> Value {
@@ -284,17 +285,43 @@ fn recently_played_while_off_in_the_same_run_keeps_the_plays_from_before_the_off
 }
 
 /// The shipped rows are read only as far as their writer has made them visible: just before
-/// the newest ordinary play it is not there, and exactly at it, it is. The recap rows of the
-/// life are there either way.
+/// the newest ordinary play it is not there, and exactly at it, it is. B is written into a
+/// segment that is already visible at B-1 (an earlier ordinary play opened it), so it is the
+/// check on each row that leaves B out, not the segment's first number. The recap rows of the
+/// life are there either way, beside the ordinary play that is.
 #[test]
 fn recently_played_while_off_reads_the_ordinary_rows_through_the_visible_bound() {
     let root = TestRoot::new();
     assert_eq!(activate(&root, 1, true)["switched"], true);
     append(&root, vec![start()]).unwrap();
     switch(&root, false, 1, 1);
+    let a = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
+    let b = ordinary_start(&root, 1, THIRD, "track-three", NOW + 40_000);
+    assert!(a < b, "{a} {b}");
+    let shipped = root.0.join("nexus-listening").join(BACKEND).join("1").join("1");
+    let firsts: Vec<u64> = fs::read_dir(&shipped).unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "events"))
+        .filter_map(|path| path.file_stem()?.to_str()?.parse().ok()).collect();
+    assert!(firsts.iter().all(|first| *first < b), "B went into a segment opened before it: {firsts:?}, B {b}");
+    assert_eq!(recent_read(&root, 1, b - 1), vec![json!("track-two"), json!("track-one")], "just before B");
+    assert_eq!(recent_read(&root, 1, b), vec![json!("track-three"), json!("track-two"), json!("track-one")], "exactly at B");
+}
+
+/// RECENT-OFFLINE-OFF round 2 (MUST): with no ordinary Start in it, the Off read answers as the
+/// line did, nothing, so the phone shows its own Recently played file exactly as before. The
+/// recap rows from before the Off come in only beside at least one ordinary Start.
+#[test]
+fn recently_played_while_off_answers_nothing_when_no_ordinary_play_is_in_it() {
+    let root = TestRoot::new();
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start(), stop()]).unwrap();
+    switch(&root, false, 1, 1);
+    assert_eq!(recent_read(&root, 1, 0), Vec::<Value>::new(), "no ordinary journal at all");
+    later(|| assert_eq!(recent_read(&root, 1, 0), Vec::<Value>::new(), "the same at a later start"));
     let b = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
-    assert_eq!(recent_read(&root, 1, b - 1), vec![json!("track-one")], "just before B");
-    assert_eq!(recent_read(&root, 1, b), vec![json!("track-two"), json!("track-one")], "exactly at B");
+    assert_eq!(recent_read(&root, 1, b - 1), Vec::<Value>::new(), "the ordinary Start there but not yet visible");
+    assert_eq!(recent_read(&root, 1, b), vec![json!("track-two"), json!("track-one")], "beside an ordinary Start");
+    assert_eq!(rows_on_disk(&root), 2, "the recap rows are still there, untouched");
 }
 
 /// A life the recap journal has moved on from is not read, though its folder is still there
@@ -326,7 +353,9 @@ fn recently_played_for_an_older_life_never_reads_its_recap_journal_left_behind()
 fn reading_recently_played_while_off_writes_nothing_and_leaves_every_repair_to_the_writers() {
     let root = TestRoot::new();
     // One ordinary row first, then one recap row: the two reservations differ.
-    let through = ordinary_start(&root, 1, SECOND, "track-two", NOW - 20_000);
+    ordinary_start(&root, 1, SECOND, "track-two", NOW - 20_000);
+    // The same song again, adjacent: folded into one row, and it gives the bound room below it.
+    let through = ordinary_start(&root, 1, FOURTH, "track-two", NOW - 19_000);
     assert_eq!(activate(&root, 1, true)["switched"], true);
     append(&root, vec![start()]).unwrap();
     // The Off holds in memory on this thread, but its marker could not be written.
@@ -338,15 +367,21 @@ fn reading_recently_played_while_off_writes_nothing_and_leaves_every_repair_to_t
     let account = recap_root.join(BACKEND).join("1");
     fs::write(account.join("life.json"), b"not a life").unwrap();
     fs::write(recap_root.join("sequence.json"), b"{").unwrap();
-    // A removal queued in the shipped journal, for a segment still on disk.
+    // A removal queued in the shipped journal, for a segment still on disk whose Starts are a
+    // song of their own and within the visible bound: only the queued removal keeps them out.
     let legacy_folder = root.0.join("nexus-listening").join(BACKEND).join("1").join("1");
-    let segment = fs::read_dir(&legacy_folder).unwrap().map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "events")).unwrap();
-    let queued = legacy_folder.join("999.events");
-    fs::copy(&segment, &queued).unwrap();
+    let segments: Vec<PathBuf> = fs::read_dir(&legacy_folder).unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "events")).collect();
+    let taken: Vec<u64> = segments.iter().filter_map(|path| path.file_stem()?.to_str()?.parse().ok()).collect();
+    let first = (1..=through).find(|number| !taken.contains(number))
+        .unwrap_or_else(|| panic!("no segment number free within the bound {through}: {taken:?}"));
+    let queued = legacy_folder.join(format!("{first}.events"));
+    let gone = fs::read_to_string(&segments[0]).unwrap().replace("\"track-two\"", "\"track-gone\"");
+    assert!(gone.contains("\"track-gone\""), "the queued segment holds a Start of its own");
+    fs::write(&queued, gone).unwrap();
     let state_path = root.0.join("nexus-listening").join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    state["repairs"].as_array_mut().unwrap().push(json!({"scope": scope(1), "first": 999, "remove": true}));
+    state["repairs"].as_array_mut().unwrap().push(json!({"scope": scope(1), "first": first, "remove": true}));
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
 
     let before = files(&root);
