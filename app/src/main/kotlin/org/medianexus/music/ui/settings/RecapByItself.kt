@@ -172,17 +172,23 @@ internal fun RecapNoticeByItself(
     LaunchedEffect(status, offer) { offer.says(status) }
     // RECAP-A1b: up in this screen and then hidden by `first` going false under it. (A screen made
     // anew starts with nothing up, so its first frames, before `shown` arrives, hide nothing.)
-    val showing = status != null && first && offer.open == status.scope && recapNoticeText(status) != null
+    val owned = status != null && first && offer.open == status.scope && recapNoticeText(status) != null
     val wasUp = remember(offer) { mutableStateOf(false) }
-    LaunchedEffect(showing, status?.scope) {
+    // R-A2P round 2, item 3: as the one-time notice, a window is not made with the car in the way
+    // (a car not known yet is, unless this screen's own wait opened it); one already up stays.
+    // Blocked at its making, it lets go, and comes back only through the wait.
+    val waited = remember(offer) { mutableStateOf(false) }
+    val carInTheWay = carConnected == true || carConnected == null && !carSettled && !waited.value
+    val showing = owned && (wasUp.value || !carInTheWay)
+    LaunchedEffect(showing, owned, status?.scope) {
         if (showing) wasUp.value = true
-        else if (wasUp.value) { wasUp.value = false; status?.scope?.let(offer::hidden) }
+        else if (wasUp.value || owned) { wasUp.value = false; waited.value = false; status?.scope?.let(offer::hidden) }
     }
     if (status == null || !first) return
     val text = recapNoticeText(status)
     if (showing && text != null) return RecapNotice(status, text, told, close = offer::closed, survivesRecreation = true)
     if (!recapOffered(status) || offer.offered(status.scope) || !heldQuiet || place.up || carConnected == true) return
-    OpensByItself(status.scope, offer, place, carConnected, carSettled) { offer.opens(status.scope) }
+    OpensByItself(status.scope, offer, place, carConnected, carSettled) { waited.value = true; offer.opens(status.scope) }
 }
 
 /**
