@@ -693,7 +693,11 @@ internal class AccountListening(
             }
             null
         }
-        evaluateDecemberEntry()
+        if (session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback) {
+            decemberEntryFlow.value = DecemberEntryState()
+        } else {
+            evaluateDecemberEntry()
+        }
         out?.let { dispatchEffects(it) }
     }
 
