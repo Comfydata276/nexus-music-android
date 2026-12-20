@@ -416,22 +416,26 @@ mod tests {
         })
     }
 
-    fn done_reply<T: serde::Serialize + nexus_core::nexus::account::ReplyResult>(
-        backend: nexus_core::nexus::proto::BackendId,
-        account: nexus_core::nexus::account::AccountId,
-        change: u64,
-        result: T,
-    ) -> (u16, String) {
-        use nexus_core::nexus::account::{Receipt, StampTag};
-        let reply = Reply::Done {
-            result,
-            receipt: Receipt {
-                stamp: Stamp { backend, account, restore: 1, life: 1, change, tag: StampTag::from_bytes([1; 32]) },
-                music_login_count: 1,
-            },
-        };
-        let bytes = account::encode(&reply).unwrap();
-        (reply.status(), std::str::from_utf8(bytes.bytes()).unwrap().to_owned())
+    macro_rules! done_reply {
+        ($backend:expr, $account:expr, $change:expr, $result:expr) => {{
+            use nexus_core::nexus::account::{Receipt, StampTag};
+            let reply = Reply::Done {
+                result: $result,
+                receipt: Receipt {
+                    stamp: Stamp {
+                        backend: $backend,
+                        account: $account,
+                        restore: 1,
+                        life: 1,
+                        change: $change,
+                        tag: StampTag::from_bytes([1; 32]),
+                    },
+                    music_login_count: 1,
+                },
+            };
+            let bytes = account::encode(&reply).unwrap();
+            (reply.status(), std::str::from_utf8(bytes.bytes()).unwrap().to_owned())
+        }};
     }
 
     fn sample_lookback(rule: nexus_core::nexus::events::lookback::CountRule, day: &str, starts: u64) -> nexus_core::nexus::events::lookback::Lookback {
@@ -536,7 +540,7 @@ mod tests {
 
         // Finish summary + lookback for visible route and project: 4-arg calendar + open_id + habits!
         let p_sum = late_fail["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
-        let (st, bd) = done_reply(backend, account, 5, StatsPage { starts: 4, recent: vec![], next: None, account_revision: None });
+        let (st, bd) = done_reply!(backend, account, 5, StatsPage { starts: 4, recent: vec![], next: None, account_revision: None });
         let after_sum = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
             "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
@@ -544,7 +548,7 @@ mod tests {
         })).unwrap();
         let p_lb = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
         assert_eq!(p_lb["path"], lookback::PATH);
-        let (st2, bd2) = done_reply(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-20", 4));
+        let (st2, bd2) = done_reply!(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-20", 4));
         let after_lb = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
             "generation": p_lb["generation"], "call": p_lb["call"], "attempt": p_lb["attempt"],
@@ -586,7 +590,7 @@ mod tests {
         let src = att["source"].as_u64().unwrap();
         let opened = stats_step_json(json!({"step": "want", "machine": machine, "owner": owner, "source": src, "live": live0})).unwrap();
         let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
-        let (st, bd) = done_reply(backend, account, 3, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let (st, bd) = done_reply!(backend, account, 3, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
         let after_sum = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": src,
             "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
@@ -594,7 +598,7 @@ mod tests {
         })).unwrap();
         let p_ov = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
         assert_eq!(p_ov["path"], stats::PATH, "legacy server must request overview, never lookback");
-        let (st2, bd2) = done_reply(backend, account, 3, stats::Overview { starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 60_000, ..Default::default() });
+        let (st2, bd2) = done_reply!(backend, account, 3, stats::Overview { starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 60_000, ..Default::default() });
         let after_ov = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": src,
             "generation": p_ov["generation"], "call": p_ov["call"], "attempt": p_ov["attempt"],
@@ -642,14 +646,14 @@ mod tests {
         })).unwrap();
         let p2 = settled["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
         // Summary succeeds at change=5, all_starts succeeds, heard_30s fails -> same mark 5 MUST retry!
-        let (st, bd) = done_reply(backend, account, 5, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let (st, bd) = done_reply!(backend, account, 5, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
         let after_sum = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": src,
             "generation": p2["generation"], "call": p2["call"], "attempt": p2["attempt"],
             "now_ms": 120, "status": st, "body": bd, "live": day2,
         })).unwrap();
         let p_all = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
-        let (st_all, bd_all) = done_reply(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-21", 3));
+        let (st_all, bd_all) = done_reply!(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-21", 3));
         let after_all = stats_step_json(json!({
             "step": "driver_done", "machine": machine, "owner": owner, "source": src,
             "generation": p_all["generation"], "call": p_all["call"], "attempt": p_all["attempt"],
