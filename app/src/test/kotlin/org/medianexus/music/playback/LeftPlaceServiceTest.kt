@@ -830,13 +830,13 @@ class LeftPlaceServiceTest {
         return ReflectionHelpers.getField(local, "press")
     }
 
-    private fun assertPublished(svc: PlaybackService, elapsed: Long) {
+    private fun assertPublished(svc: PlaybackService, elapsed: Long, expected: Song = songB) {
         val press = checkNotNull(currentPress())
         assertEquals(elapsed, press.elapsed)
         assertNull(checkpoint(svc).taken)
         val payload = checkNotNull(awaitWhileSyncingMain(saves, 7_000))
         assertEquals(press.at, (payload.getValue("claimed_at") as JsonPrimitive).long)
-        assertEquals(JsonPrimitive(songB.id), payload.getValue("queue").jsonObject["current"])
+        assertEquals(JsonPrimitive(expected.id), payload.getValue("queue").jsonObject["current"])
         assertNotNull(olderRead(data).sharingClaim)
     }
 
@@ -926,12 +926,8 @@ class LeftPlaceServiceTest {
         val held = CompletableDeferred<Unit>()
         val svc = heldService(held)
         val inside = svc.inside()
-        // Reopen the real, already-seeded account file. Hold the same lock as open().
         val profile = checkNotNull(account.sharingProfile)
-        val lock = ReflectionHelpers.getField<Mutex>(profile, "transition")
-        turnUntil("profile lock") { lock.tryLock() }
-        val phase = ReflectionHelpers.getField<Any>(profile, "phase")
-        ReflectionHelpers.setField(profile, "phase", checkNotNull(phase.javaClass.enumConstants).single { it.toString() == "UNOPENED" })
+        val lock = holdProfileOpening()
         val era = ReflectionHelpers.getField<Any>(svc, "era")
         val at = SystemClock.elapsedRealtime()
         var locked = true
@@ -1032,6 +1028,66 @@ class LeftPlaceServiceTest {
         assertPublished(svc, at)
         assertEquals(1L, minted.get())
         assertEquals(1uL, olderRead(data).sharingClaim?.choice)
+    }
+
+    private fun holdProfileOpening(): Mutex {
+        // Reopen the real, already-seeded account file. Hold the same lock as open().
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = ReflectionHelpers.getField<Mutex>(profile, "transition")
+        turnUntil("profile lock") { lock.tryLock() }
+        val phase = ReflectionHelpers.getField<Any>(profile, "phase")
+        ReflectionHelpers.setField(profile, "phase", checkNotNull(phase.javaClass.enumConstants).single { it.toString() == "UNOPENED" })
+        return lock
+    }
+
+    @Test fun loadedPlayWhileProfileOpens() = loadedChoice(selectSong = false)
+    @Test fun loadedSelectionWhileProfileOpens() = loadedChoice(selectSong = true)
+
+    private fun loadedChoice(selectSong: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = holdProfileOpening()
+        val at: Long
+        try {
+            held.complete(Unit)
+            turnUntil("marked queue restored") { account.queueStep?.here?.sharingState() != null }
+            assertEquals("pc", checkpoint(svc).taken)
+            val queue = inside.player.queue
+            assertEquals(songB.id, queue.current()?.id)
+            assertFalse(inside.exo.playWhenReady)
+            at = SystemClock.elapsedRealtime()
+            if (selectSong) {
+                val ticket = inside.player.beginStart()
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                val next = inside.player.prepare(listOf(songA), 0, "New choice", shuffle = false)
+                assertTrue(inside.player.playFor(ticket, next))
+            } else {
+                val screens = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+                    app.packageName, android.os.Process.myPid(), android.os.Process.myUid(),
+                    androidx.media3.common.MediaLibraryInfo.VERSION_INT, 0, false, Bundle.EMPTY, true,
+                )
+                val args = Bundle().apply {
+                    putString("control", AppCommands.Control.PLAY.name)
+                    AppCommands.aim(this, UpNext(revision = queue.revision, currentEntry = checkNotNull(queue.currentUid())))
+                }
+                val answer = inside.callback.onCustomCommand(inside.session, screens, AppCommands.CONTROL_HERE, args)
+                assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, answer.get().resultCode)
+            }
+            assertTrue(inside.exo.playWhenReady)
+            assertTrue(profile.opening)
+            assertNull(checkpoint(svc).taken)
+            assertNull(saveStarted.poll())
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        } finally {
+            lock.unlock()
+        }
+        runBlocking { profile.open() }
+        assertTrue(profile.cutOver)
+        checkNotNull(account.sharingQueue).changed()
+        assertNotNull("a loaded choice must survive profile opening", currentPress())
+        assertPublished(svc, at, if (selectSong) songA else songB)
     }
 
     private companion object {
