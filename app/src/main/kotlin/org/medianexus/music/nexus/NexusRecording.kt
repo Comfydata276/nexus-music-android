@@ -127,7 +127,8 @@ internal class NexusRecording(
         return id.takeIf { journal.offer(Captured(scope, id, at, event, recapTime(at))) }
     }
 
-    fun search(words: String, person: String, requests: Boolean = false): SearchObservation? {
+    /** `ordinary`: the search was begun so before (the Search page asking again for saved words). */
+    fun search(words: String, person: String, requests: Boolean = false, ordinary: Boolean = false): SearchObservation? {
         val scope = scopeFor(person) ?: return null
         val id = journal.takeId() ?: return null
         val at = wall()

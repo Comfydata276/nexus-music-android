@@ -73,19 +73,33 @@ class SearchModel(
      *  keystroke replaces the search before it. */
     private val instant: () -> Boolean = { false },
     private val snapshot: () -> LibrarySnapshot? = { null },
-    /** A submitted search's observation, given its count when the request finishes. */
-    private val observe: (String) -> ((Int) -> Unit)? = { null },
+    /** A submitted search's observation, given its count when the request finishes. Asked with
+     *  `ordinary` when the submission was begun where nothing goes in the recap form. */
+    private val observe: (query: String, ordinary: Boolean) -> Observation? = { _, _ -> null },
 ) {
+    /** What a submission's observation does with its count, and whether it was begun where
+     *  nothing goes in the recap form (PHONE-SEARCH-OFF: what counts is when it happened). */
+    class Observation(val ordinary: Boolean, val finish: (Int) -> Unit)
+
+    /** The submission whose observation began last, and whether it is ordinary for good. */
+    internal data class Begun(val key: String, val ordinary: Boolean)
+
     /** Automatic replacements keep the scroll positions and single observation of a submission. */
-    private class Submission(restoredKey: String? = null) {
+    private class Submission(restoredKey: String? = null, restoredOrdinary: Boolean = false) {
         val key: String by lazy { restoredKey ?: java.util.UUID.randomUUID().toString() }
         private var began = false
         private var observation: ((Int) -> Unit)? = null
+        /** Begun where nothing goes in the recap form, here or before the page was made again:
+         *  the saved words carry it, so asking again for them later stays ordinary. */
+        @Volatile var ordinary = false
+            private set
 
-        fun begin(query: String, observe: (String) -> ((Int) -> Unit)?) {
-            if (began) return
+        fun begin(query: String, observe: (String, Boolean) -> Observation?): Boolean {
+            if (began) return false
             began = true
-            observation = observe(query)
+            val observed = observe(query, ordinary)
+            observation = observed?.finish
+            return true
         }
 
         fun finish(count: Int) {
@@ -108,6 +122,9 @@ class SearchModel(
     @Volatile private var done = -1L
     private val now = MutableStateFlow(SearchState())
     val state: StateFlow<SearchState> = now.asStateFlow()
+    private val begunNow = MutableStateFlow<Begun?>(null)
+    /** For the page to save with the words: the submission last begun, and whether it is ordinary. */
+    internal val begun: StateFlow<Begun?> = begunNow.asStateFlow()
 
     init {
         // Given a scope, it runs in it for as long as the scope lasts (the tests).
@@ -133,12 +150,16 @@ class SearchModel(
 
     internal val submissionKey: String? get() = typed.value.takeIf { it.query.isNotBlank() }?.submission?.key
 
-    /** Recreating a page may ask again using the identity saved with these words. */
-    internal fun type(text: String, restoredKey: String?) {
+    /** Whether the words in the box were begun where nothing goes in the recap form. */
+    internal val submissionOrdinary: Boolean get() = typed.value.takeIf { it.query.isNotBlank() }?.submission?.ordinary == true
+
+    /** Recreating a page may ask again using the identity saved with these words, and in the
+     *  ordinary form when they were begun so. */
+    internal fun type(text: String, restoredKey: String?, restoredOrdinary: Boolean = false) {
         val query = text.trim()
         if (query == typed.value.query) return
         typedAt = System.nanoTime()
-        typed.value = Ask(query, ++serials, submission = Submission(restoredKey))
+        typed.value = Ask(query, ++serials, submission = Submission(restoredKey, restoredOrdinary))
         // A reply stops taking actions as soon as another query is submitted. A later
         // request for the old words gets its own reply; only the page controls retention.
         now.value = SearchState(query, searching = query.isNotBlank())
@@ -166,7 +187,7 @@ class SearchModel(
             return
         }
         now.update { if (it.query == query) it.copy(searching = true, failed = null) else it }
-        ask.submission.begin(query, observe)
+        if (ask.submission.begin(query, observe)) begunNow.value = Begun(ask.submission.key, ask.submission.ordinary)
         // Never project optional matches onto a fallback answer or across a copy change.
         val copy = snapshot()
         val found = try {

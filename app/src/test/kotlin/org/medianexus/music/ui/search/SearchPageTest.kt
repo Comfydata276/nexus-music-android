@@ -253,6 +253,28 @@ class SearchPageTest {
         }
     }
 
+    // PHONE-SEARCH-OFF: words begun while Off, the page left before any answer (the search
+    // stops unfinished), recording switched On, the page made again: it asks again for the
+    // saved words in the ordinary form. The control: begun while On, asked again as before.
+    @Test
+    fun wordsBegunWhileOffAreAskedForAgainInTheOrdinaryFormAfterAnOn() = askedAgainAfterLeaving(offFirst = true)
+
+    @Test
+    fun wordsBegunWhileOnAreAskedForAgainAsBefore() = askedAgainAfterLeaving(offFirst = false)
+
+    private fun askedAgainAfterLeaving(offFirst: Boolean) = screen(firstAnswer = tracks("a")) { window ->
+        window.find("a track 2")
+        window.off = offFirst
+        window.edit("b")
+        window.until("B is waiting") { window.waitingForB.isCompleted }
+        val firstModel = window.model
+        window.showSearch(false)
+        window.off = false
+        window.showSearch(true)
+        window.until("a recreated Search asks again for b") { window.model !== firstModel && window.asked.count { it.first == "b" } == 2 }
+        assertEquals(listOf("b" to false, "b" to offFirst), window.asked.filter { it.first == "b" })
+    }
+
     @Test
     fun anOfflineEmptyAnswerStaysAnEmptyMessageDuringTheOnlineRefresh() {
         val entered = CompletableDeferred<Unit>()
@@ -1204,8 +1226,14 @@ class SearchPageTest {
                     firstMayAnswer.await()
                     firstAnswer ?: Found(songs = if (hasOutside) emptyList() else listOfNotNull(song))
                 }
-            }, waitMillis = 0, snapshot = { lyrics?.snapshot })
+            }, waitMillis = 0, snapshot = { lyrics?.snapshot }, observe = { query, ordinary ->
+                asked += query to ordinary
+                SearchModel.Observation(ordinary || off) {}
+            })
         }
+        /** Whether recording is Off as a search begins, and what each began with. */
+        @Volatile var off = false
+        val asked = CopyOnWriteArrayList<Pair<String, Boolean>>()
         private val downloads = mutableStateOf(DownloadsState(), neverEqualPolicy())
         private val reach = mutableStateOf(Reach(manual = startsOffline))
         private val downloadMarks = if (withDownloadMarks) DownloadMarks(downloads, reach) { true } else null

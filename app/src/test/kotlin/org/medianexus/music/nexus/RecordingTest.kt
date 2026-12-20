@@ -240,6 +240,22 @@ class RecordingTest {
         assertEquals(setOf("recap"), heldIn(recorder, folder.root, scope, search.id))
     }
 
+    // PHONE-SEARCH-OFF: the Search page asks again for words begun while Off, after an On (it
+    // was left, and made again); that search is ordinary though recording is On by then.
+    @Test fun aSearchAskedForAgainAsOrdinaryWhileOnIsOrdinaryOnly() = askedForAgainAsOrdinary(requests = false)
+
+    // The look beyond the library (requests) under the same words, asked for again so.
+    @Test fun aRequestsLookAskedForAgainAsOrdinaryWhileOnIsOrdinaryOnly() = askedForAgainAsOrdinary(requests = true)
+
+    private fun askedForAgainAsOrdinary(requests: Boolean) {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        val search = requireNotNull(recorder.search("words begun while off", scope.person, requests = requests, ordinary = true))
+        recorder.found(search, 3)
+        assertEquals(setOf("ordinary"), heldIn(recorder, folder.root, scope, search.id))
+    }
+
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
         val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)

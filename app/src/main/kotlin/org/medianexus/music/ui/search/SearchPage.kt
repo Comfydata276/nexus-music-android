@@ -139,9 +139,9 @@ internal fun SearchPage(
             }
         }, instant = { graph.watch.offline || account?.library?.search?.instant == true }, snapshot = {
             if (graph.watch.offline) null else account?.copy?.ready
-        }, observe = { query ->
-            account?.let { graph.recording.search(query, it.account.nexusPerson) }?.let { observation ->
-                { count -> graph.recording.found(observation, count) }
+        }, observe = { query, ordinary ->
+            account?.let { graph.recording.search(query, it.account.nexusPerson, ordinary = ordinary) }?.let { observation ->
+                SearchModel.Observation(observation.ordinary) { count -> graph.recording.found(observation, count) }
             }
         })
     }
@@ -162,17 +162,26 @@ internal fun SearchPage(
     // The navigation entry saves these with the field, chip and scroll.
     var submittedWords by rememberSaveable { mutableStateOf("") }
     var submittedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // PHONE-SEARCH-OFF: words begun while recording was Off are asked for again in the ordinary
+    // form, though the page is made again after an On (leaving it stops the search unfinished).
+    var submittedOrdinary by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(model) {
+        model.begun.collect { begun -> if (begun != null && begun.ordinary && begun.key == submittedKey) submittedOrdinary = true }
+    }
     LaunchedEffect(model, box) {
         snapshotFlow { box.text.toString().trim() }.collect { words ->
-            model.type(words, restoredKey = submittedKey.takeIf { words == submittedWords })
+            val same = words == submittedWords
+            model.type(words, restoredKey = submittedKey.takeIf { same }, restoredOrdinary = false)
             submittedWords = words
             submittedKey = model.submissionKey
+            submittedOrdinary = model.submissionOrdinary
         }
     }
     val tryAgain: () -> Unit = remember(model) {
         {
             model.retry()
             submittedKey = model.submissionKey
+            submittedOrdinary = model.submissionOrdinary
         }
     }
     val state = model.state.collectAsStateWithLifecycle()

@@ -30,7 +30,7 @@ class SearchModelTest {
         val model = SearchModel(backgroundScope, search = {
             paused.await()
             found(it)
-        }, instant = { true }, snapshot = { copy }, observe = { { count -> counts += count } })
+        }, instant = { true }, snapshot = { copy }, observe = { _, _ -> SearchModel.Observation(false) { count -> counts += count } })
         model.type("saffron bells")
         runCurrent()
         copy = lyricCopy(listOf(Song(id = "two", title = "Saffron bell")))
@@ -68,6 +68,43 @@ class SearchModelTest {
         assertNull(model.state.value.error)
     }
 
+    // PHONE-SEARCH-OFF: a submission begun where nothing goes in the recap form says so, for the
+    // page to save with the words; words restored so are asked for in the ordinary form.
+    @Test
+    fun aSubmissionBegunOrdinarySaysSoForThePageToSave() = runTest {
+        val asked = mutableListOf<Pair<String, Boolean>>()
+        val model = SearchModel(backgroundScope, search = { Found() }, observe = { query, ordinary ->
+            asked += query to ordinary
+            SearchModel.Observation(ordinary = true) {}
+        })
+        runCurrent()
+        model.type("lantern")
+        advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
+        runCurrent()
+        assertEquals(listOf("lantern" to false), asked)
+        assertTrue("begun while Off: ordinary for good", model.submissionOrdinary)
+        assertEquals(SearchModel.Begun(checkNotNull(model.submissionKey), true), model.begun.value)
+    }
+
+    @Test
+    fun wordsRestoredAsOrdinaryAreAskedForInTheOrdinaryForm() = runTest {
+        val asked = mutableListOf<Pair<String, Boolean>>()
+        val model = SearchModel(backgroundScope, search = { Found() }, observe = { query, ordinary ->
+            asked += query to ordinary
+            SearchModel.Observation(ordinary) {}
+        })
+        runCurrent()
+        model.type("lantern", restoredKey = "saved", restoredOrdinary = true)
+        advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
+        runCurrent()
+        assertEquals(listOf("lantern" to true), asked)
+        assertTrue(model.submissionOrdinary)
+        model.type("ember", restoredKey = null)
+        advanceTimeBy(SearchModel.WAIT_MILLIS + 1)
+        runCurrent()
+        assertEquals("new words are decided when they begin", listOf("lantern" to true, "ember" to false), asked)
+    }
+
     @Test
     fun aLibraryRefreshUpdatesTheResultWithoutRecordingAnotherSubmission() = runTest {
         val observations = mutableListOf<Pair<String, Int>>()
@@ -75,7 +112,7 @@ class SearchModelTest {
         val model = SearchModel(
             backgroundScope,
             search = { query -> Found(songs = List(count) { Song(id = "$query-$it") }) },
-            observe = { query -> { resultCount -> observations += query to resultCount } },
+            observe = { query, _ -> SearchModel.Observation(false) { resultCount -> observations += query to resultCount } },
         )
         runCurrent()
         model.type("lantern")
@@ -108,11 +145,10 @@ class SearchModelTest {
                 if (ask < searches.size) searches[ask].await()
                 else Found(songs = listOf(Song(id = "a"), Song(id = "b")), albums = listOf(Album(id = "c")))
             },
-            observe = { query ->
+            observe = { query, _ ->
                 observed += query
                 val id = observed.size
-                val finish: (Int) -> Unit = { count -> finished += id to count }
-                finish
+                SearchModel.Observation(false) { count -> finished += id to count }
             },
         )
         runCurrent()
