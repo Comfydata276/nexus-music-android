@@ -651,12 +651,10 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Granting a write just before an actual sign-out retains the owner until both the old
-     * driver terminal AND the granted ask's `transport_ended` settle, then starts exactly one
-     * replacement summary upon re-entry after signing back in.
+     * Fresh re-entry after a real sign-out sends exactly one summary for the reopened period.
      */
     @Test
-    fun grantThenSignOutRetirementAndReentryJoinsWireEndOnce() {
+    fun freshReentryAfterSignOutSendsOneSummary() {
         val graph = makeGraph()
         val armed = AtomicBoolean(false)
         val heldFirst = AtomicBoolean(true)
@@ -730,9 +728,85 @@ class StatsReadQueueTest {
             assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
             Thread.sleep(200)
             assertEquals(
-                "re-entry after sign-out must issue exactly one replacement summary",
+                "fresh re-entry after sign-out must issue exactly one summary",
                 1,
                 summaryCount.get() - summariesBeforeReentry,
+            )
+        } finally {
+            releaseFirstStats.countDown()
+        }
+    }
+
+    /**
+     * R-PS5F S3: leaving while a granted summary is still on the wire and immediately re-entering
+     * (`leave() -> open(1) -> release`) retains the slot until the old wire end joins, then issues
+     * exactly one replacement summary for the re-entered period.
+     */
+    @Test
+    fun grantThenLeaveAndImmediateReentryJoinsWireEndOnce() {
+        val graph = makeGraph()
+        val armed = AtomicBoolean(false)
+        val heldFirst = AtomicBoolean(true)
+        val firstStatsArrived = CountDownLatch(1)
+        val releaseFirstStats = CountDownLatch(1)
+        val summaryCount = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    summaryCount.incrementAndGet()
+                    if (armed.get() && heldFirst.compareAndSet(true, false)) {
+                        firstStatsArrived.countDown()
+                        releaseFirstStats.await(10, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = false
+            standIn.account = 53
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            assertEquals("no startup prefetch summary before open", 0, summaryCount.get())
+
+            armed.set(true)
+            nexus.listening.open(2)
+            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(5, TimeUnit.SECONDS))
+            assertEquals("exactly one granted summary on wire", 1, summaryCount.get())
+
+            // Leave and immediately re-enter This week while the granted HTTP call is still held.
+            nexus.listening.leave()
+            nexus.listening.open(1)
+            Thread.sleep(150)
+            val summariesBeforeRelease = summaryCount.get()
+            assertEquals("slot stays held by old wire call until release", 1, summariesBeforeRelease)
+
+            // Release old wire call so driver_done + transport_ended join and start the replacement.
+            releaseFirstStats.countDown()
+            val ready = awaitValue(seconds = 5) {
+                nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("re-entered This week settled cleanly after old wire end joined", ready)
+            assertNull("no stale error", ready!!.words)
+            assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
+            Thread.sleep(200)
+            assertEquals(
+                "immediate leave -> open(1) -> release must issue exactly one replacement summary",
+                1,
+                summaryCount.get() - summariesBeforeRelease,
             )
         } finally {
             releaseFirstStats.countDown()
