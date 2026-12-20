@@ -140,8 +140,8 @@ class RecapChoiceDriverTest {
     private val chosen = CopyOnWriteArrayList<String>()
     @Volatile private var reachable = true
 
-    /** When set, an upload of plays waits at the server until [sendRelease] (its arrival said by
-     *  [sendArrived]), then every play of it is taken. */
+    /** When set, an upload of plays (either form) waits at the server until [sendRelease] (its
+     *  arrival said by [sendArrived]), then every play of it is taken. */
     @Volatile private var holdSend = false
     private val sendArrived = CountDownLatch(1)
     private val sendRelease = CountDownLatch(1)
@@ -151,6 +151,12 @@ class RecapChoiceDriverTest {
     @Volatile private var holdRead = false
     private val readArrived = CountDownLatch(1)
     private val readRelease = CountDownLatch(1)
+
+    /** When set, a Switch on ("on") waits at the server until [onRelease], its arrival said by
+     *  [onArrived]. */
+    @Volatile private var holdOn = false
+    private val onArrived = CountDownLatch(1)
+    private val onRelease = CountDownLatch(1)
 
     private fun hello(): MockResponse {
         val plain = standIn.feature("hello_recap")
@@ -171,6 +177,10 @@ class RecapChoiceDriverTest {
                         readArrived.countDown()
                         readRelease.await(30, TimeUnit.SECONDS)
                     }
+                    if (word == "on" && holdOn) {
+                        onArrived.countDown()
+                        onRelease.await(30, TimeUnit.SECONDS)
+                    }
                     chosen += word.ifEmpty { "read" }
                     when (word) {
                         "shown", "on" -> if (recording != "accepted") recording = "on"
@@ -185,6 +195,14 @@ class RecapChoiceDriverTest {
                         sendRelease.await(30, TimeUnit.SECONDS)
                     }
                     standIn.feature("events_taken", ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                "$SEND/recap" -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    if (holdSend) {
+                        sendArrived.countDown()
+                        sendRelease.await(30, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("recap_events_taken", ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
                 }
                 else -> standIn.there(request)
             }
@@ -340,5 +358,148 @@ class RecapChoiceDriverTest {
         found("the old life's view gone") { true.takeIf { nexus.recapChoice.value?.scope != view.scope } }
         settleWorker(nexus)
         assertEquals(0, chosen.count { it == "shown" })
+    }
+
+    // ---- R-A2P round 2, item 1: nothing more in the recap form once core has said Off ------------
+
+    /** The writer held as by a slow disk: [release] lets it go; returns once it is held. */
+    private fun holdWriter(graph: Graph, release: CountDownLatch) {
+        val holding = CountDownLatch(1)
+        graph.recording.recapEffect(buildJsonObject { put("hold", buildJsonObject {}) }, {}) {
+            holding.countDown()
+            release.await(30, TimeUnit.SECONDS)
+        }
+        assertTrue("the writer held", holding.await(10, TimeUnit.SECONDS))
+    }
+
+    private fun waitingOnTheWriter(nexus: Nexus): Boolean {
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val awaiting = Nexus::class.java.getDeclaredField("awaiting").apply { isAccessible = true }
+        return worker.submit<Boolean> { awaiting.get(nexus) != null }.get(10, TimeUnit.SECONDS)
+    }
+
+    private fun callsIdle(nexus: Nexus): Boolean {
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        return calls.activeCount == 0 && calls.queue.isEmpty()
+    }
+
+    private fun workerPast(nexus: Nexus) {
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        worker.submit {}.get(10, TimeUnit.SECONDS)
+    }
+
+    /** On, a play written in the recap form, and its upload's Taken waiting on a held writer. */
+    private fun onWithTakenWaiting(release: CountDownLatch): Triple<Graph, Nexus, JournalScope> {
+        recording = "on"
+        val (graph, nexus) = signedIn()
+        val view = found("the switch on") { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        found("the journal in the recap form") { true.takeIf { graph.recording.recaps(view.scope) } }
+        settleWorker(nexus)
+        holdSend = true
+        graph.recording.capture(play("while-on"))
+        found("the play's upload at the server") { true.takeIf { sendArrived.count == 0L } }
+        assertEquals("the play while On is in the recap form", 1, recapFiles(1))
+        return Triple(graph, nexus, view.scope)
+    }
+
+    /** Captured while core's Off waits behind the writer: a play and an action. After the writer
+     *  goes on: no recap segment grew, and the play is in the ordinary journal. */
+    private fun capturedUnderTheOff(graph: Graph, nexus: Nexus, scope: JournalScope, release: CountDownLatch) {
+        val folder = recapDirectory(1)
+        val kept = segments(folder)
+        graph.recording.capture(play("under-the-off"))
+        graph.recording.record(graph.recording.press(scope.person), listOf(RecapAction.Download(true, "s1")))
+        release.countDown()
+        found("the off marker") { File(folder, "off.json").takeIf(File::isFile) }
+        settleWorker(nexus)
+        assertEquals("no recap segment grew after core said Off (no play, no action)", kept, segments(folder))
+        val ordinary = runBlocking { withTimeout(15_000) { graph.recording.continuation(scope, "under-the-off") } }
+        assertTrue("the play under the Off is in the ordinary journal", ordinary != null)
+    }
+
+    /** Off from another device: a read already out comes back Off while an upload's Taken waits
+     *  on the writer; a play and an action are captured before the writer goes on. */
+    @Test
+    fun anOffReadWhileTheWriterIsHeldKeepsTheNextPlayAndActionOutOfTheRecapForm() {
+        val release = CountDownLatch(1)
+        val (graph, nexus, scope) = onWithTakenWaiting(release)
+        holdRead = true
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+        nexus.recapWanted()
+        found("a read at the server") { true.takeIf { readArrived.count == 0L } }
+        try {
+            holdWriter(graph, release)
+            sendRelease.countDown()
+            found("the upload's Taken waiting on the writer") { true.takeIf { waitingOnTheWriter(nexus) } }
+            recording = "off"
+            val reads = chosen.count { it == "read" }
+            readRelease.countDown()
+            found("the read answered Off") { chosen.takeIf { list -> list.count { it == "read" } > reads } }
+            found("the read's answer taken by core") { true.takeIf { callsIdle(nexus) } }
+            workerPast(nexus)
+            assertTrue("core's Off still waits behind the writer", waitingOnTheWriter(nexus))
+            capturedUnderTheOff(graph, nexus, scope, release)
+        } finally {
+            sendRelease.countDown()
+            readRelease.countDown()
+            release.countDown()
+        }
+    }
+
+    /** The same with Switch off pressed here, while an earlier batch waits on the writer. */
+    @Test
+    fun aSwitchOffPressedWhileTheWriterIsHeldKeepsTheNextPlayAndActionOutOfTheRecapForm() {
+        val release = CountDownLatch(1)
+        val (graph, nexus, scope) = onWithTakenWaiting(release)
+        try {
+            holdWriter(graph, release)
+            sendRelease.countDown()
+            found("the upload's Taken waiting on the writer") { true.takeIf { waitingOnTheWriter(nexus) } }
+            val told = nexus.recapChoicesTold.get()
+            nexus.recapChoose(scope, RecapPress.SWITCH_OFF)
+            workerPast(nexus)
+            assertEquals("Switch off told to core", told + 1, nexus.recapChoicesTold.get())
+            assertTrue("core's Off still waits behind the writer", waitingOnTheWriter(nexus))
+            capturedUnderTheOff(graph, nexus, scope, release)
+        } finally {
+            sendRelease.countDown()
+            release.countDown()
+        }
+        found("Switch off told to the server") { chosen.takeIf { "off" in it } }
+    }
+
+    // ---- R-A2P round 2, item 2 (the lead's ruling: an authorised path, pinned) ---------------------
+
+    /** Closed with Back, then Settings On before any OK: nothing is recorded in the recap form
+     *  until the server has confirmed the On; then the journal switches. */
+    @Test
+    fun closedThenSettingsOnRecordsInTheRecapFormOnlyAfterTheServerConfirmsIt() {
+        val (graph, nexus) = signedIn()
+        val view = found("the notice, wanted") { nexus.recapChoice.value?.takeIf { it.noticeWanted && it.recording == "not_told" } }
+        val folder = recapDirectory(1)
+        found("the off marker") { File(folder, "off.json").takeIf(File::isFile) }
+        nexus.recapChoose(view.scope, RecapPress.CLOSED)
+        settleWorker(nexus)
+        holdOn = true
+        try {
+            found("Settings shows the switch, off") { nexus.recapChoice.value?.takeIf { it.switchOn == false && !it.working } }
+            nexus.recapChoose(view.scope, RecapPress.SWITCH_ON)
+            found("the On at the server, not answered yet") { true.takeIf { onArrived.count == 0L } }
+            played(graph, view.scope, "while-on-is-out")
+            assertEquals("nothing in the recap form before the server confirms On", 0, recapFiles(1))
+            assertFalse("no switch before the server confirms On", File(folder, "switch.json").exists())
+            assertFalse(graph.recording.recaps(view.scope))
+        } finally {
+            onRelease.countDown()
+        }
+        found("the journal in the recap form") { true.takeIf { graph.recording.recaps(view.scope) } }
+        assertTrue(File(folder, "switch.json").isFile)
+        assertFalse(File(folder, "off.json").exists())
+        assertEquals("no OK was sent", 0, chosen.count { it == "shown" })
+        played(graph, view.scope, "after-on")
+        assertEquals("a play after the confirmed On is in the recap form", 1, recapFiles(1))
     }
 }

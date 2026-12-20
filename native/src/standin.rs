@@ -158,6 +158,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 let taken = given.ids.iter().map(|id| Some(events::Answered { id: events::EventId::from_hex(id)?, outcome: events::Outcome::Taken }));
                 Some(Reply::Done { result: events::BatchAnswer::new(taken.collect::<Option<_>>()?).ok()?, receipt: receipt(&given, count)? })
             })()),
+            // A2: every event of a recap-form upload taken.
+            "recap_events_taken" => reply!((|| {
+                let taken = given.ids.iter().map(|id| Some(events::Answered { id: events::EventId::from_hex(id)?, outcome: events::Outcome::Taken }));
+                Some(Reply::Done {
+                    result: events::recap::ResultOfUpload::Events { result: events::BatchAnswer::new(taken.collect::<Option<_>>()?).ok()? },
+                    receipt: receipt(&given, count)?,
+                })
+            })()),
             "signed_in" => reply!((|| {
                 let signed = SignedIn {
                     session: Session::from_hex(&given.session)?,
