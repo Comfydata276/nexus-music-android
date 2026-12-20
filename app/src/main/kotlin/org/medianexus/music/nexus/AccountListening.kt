@@ -647,7 +647,7 @@ internal class AccountListening(
                     put("source", source)
                     put("token", token)
                     put("now_ms", elapsedNow())
-                    live?.let { put("live", it) } ?: put("live", JsonNull)
+                    put("live", live ?: JsonNull)
                 }
             } ?: return@launch
             dispatchEffects(out, isPrefetch = isPrefetch)
@@ -682,7 +682,7 @@ internal class AccountListening(
                         put("call", att.call)
                         put("attempt", att.attempt)
                         put("now_ms", elapsedNow())
-                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                        put("live", live ?: JsonNull)
                     }
                 }
                 if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
@@ -705,7 +705,7 @@ internal class AccountListening(
                         put("now_ms", elapsedNow())
                         put("check_published", true)
                         published?.let { put("published_scope", it.wire) }
-                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                        put("live", live ?: JsonNull)
                     })
                 })
                 dispatchEffects(out, isPrefetch = isPrefetch)
@@ -726,7 +726,7 @@ internal class AccountListening(
                         put("call", att.call)
                         put("attempt", att.attempt)
                         put("now_ms", elapsedNow())
-                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                        put("live", live ?: JsonNull)
                     }
                 }
                 if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
@@ -757,7 +757,7 @@ internal class AccountListening(
                         put("call", callId)
                         put("attempt", attemptNum)
                         put("now_ms", elapsedNow())
-                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                        put("live", live ?: JsonNull)
                     }
                 }
                 if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
@@ -789,7 +789,7 @@ internal class AccountListening(
                     FeatureResult.Unreachable -> put("transport", "unreachable")
                     else -> put("transport", "stopped")
                 }
-                live?.let { put("live", it) } ?: put("live", JsonNull)
+                put("live", live ?: JsonNull)
             }
         }
         if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
