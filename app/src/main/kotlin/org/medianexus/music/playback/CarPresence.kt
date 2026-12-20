@@ -32,23 +32,28 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      *  between two of the link's turns is not lost. */
     data class Seen(val connected: Boolean, val atMs: Long, val changes: Long)
 
+    /** Coherent snapshot for swipe-away car protection (updated atomically under [lock]). */
+    data class Protection(
+        val connected: Boolean,
+        val unreadableWithController: Boolean,
+        val awaitingConnectRead: Boolean,
+    ) {
+        val confirmed: Boolean get() = connected || unreadableWithController
+        val inCharge: Boolean get() = confirmed || awaitingConnectRead
+    }
+
     private val lock = Any()
     private var answer: Int? = null
+    private var connectEdge = 0L
+    private var resolvedEdge = 0L
     private val controllers = HashSet<Any>()
     private val seen = MutableStateFlow(Seen(false, 0, 0))
     val state: StateFlow<Seen> = seen.asStateFlow()
+    private val protect = MutableStateFlow(Protection(false, false, false))
+    val protection: StateFlow<Protection> = protect.asStateFlow()
     private val firstRead = MutableStateFlow(false)
     /** True once the initial read of Android Auto's provider has finished (whatever its outcome). */
     val settled: StateFlow<Boolean> = firstRead.asStateFlow()
-    private val readCounter = MutableStateFlow(0)
-    /** Completed provider reads (succeeded or failed), for callers awaiting a fresh answer. */
-    val readCount: StateFlow<Int> = readCounter.asStateFlow()
-
-    /** True when the latest provider read failed while an Android Auto controller is bound. */
-    fun unreadableWithController(): Boolean = synchronized(lock) { failures > 0 && controllers.isNotEmpty() }
-
-    /** Whether [listen] has started and controller edges will trigger a fresh provider read. */
-    fun isListening(): Boolean = ask != null
 
     /** Recap distinguishes absence of evidence from an answer of no connection. */
     fun recordedConnection(): Boolean? = synchronized(lock) {
@@ -65,7 +70,12 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      *  is asked again: a controller coming or going is a sign its state may have changed. */
     fun controller(key: Any, connected: Boolean) {
         synchronized(lock) {
-            if (connected) controllers += key else controllers -= key
+            if (connected) {
+                controllers += key
+                if (ask != null) connectEdge++
+            } else {
+                controllers -= key
+            }
             settle()
         }
         ask?.invoke()
@@ -74,6 +84,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
     /** The media session is gone, and every controller with it. */
     fun controllersGone() = synchronized(lock) {
         controllers.clear()
+        resolvedEdge = connectEdge
         settle()
     }
 
@@ -89,16 +100,17 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
      *  cached app, so "in the car" must not go stale), every thirty while an Android Auto
      *  controller is bound out of the car, a few seconds after a failed read (twice), and
      *  otherwise none. */
-    private fun asked(value: Int?, later: (Long, Runnable) -> java.util.concurrent.Future<*>, again: Runnable) = synchronized(lock) {
+    private fun asked(value: Int?, startedAt: Long, later: (Long, Runnable) -> java.util.concurrent.Future<*>, again: Runnable) = synchronized(lock) {
         retry?.cancel(false)
         retry = null
+        if (startedAt > resolvedEdge) resolvedEdge = startedAt
         if (value != null) {
             failures = 0
             answer = value
-            settle()
         } else {
             failures++
         }
+        settle()
         val next = when {
             seen.value.connected -> IN_CAR_BEAT_MILLIS
             controllers.isNotEmpty() -> CONTROLLER_BEAT_MILLIS
@@ -107,7 +119,6 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         }
         retry = next?.let { later(it, again) }
         reads++
-        readCounter.value = reads
         firstRead.value = true
     }
 
@@ -119,6 +130,11 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         val connected = answer?.let { it == PROJECTION } ?: controllers.isNotEmpty()
         val before = seen.value
         if (connected != before.connected) seen.value = Seen(connected, clock(), before.changes + 1)
+        protect.value = Protection(
+            connected = connected,
+            unreadableWithController = failures > 0 && controllers.isNotEmpty(),
+            awaitingConnectRead = ask != null && resolvedEdge < connectEdge,
+        )
     }
 
     /**
@@ -139,7 +155,10 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         val asking: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { Thread(it, "car-connection").apply { isDaemon = true } }
         val later: (Long, Runnable) -> java.util.concurrent.Future<*> = plan ?: { delay, task -> asking.schedule(task, delay, TimeUnit.MILLISECONDS) }
         lateinit var once: Runnable
-        once = Runnable { asked(read(app), later, once) }
+        once = Runnable {
+            val startedAt = synchronized(lock) { connectEdge }
+            asked(read(app), startedAt, later, once)
+        }
         ask = { asking.execute(once) }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) = asking.execute(once)

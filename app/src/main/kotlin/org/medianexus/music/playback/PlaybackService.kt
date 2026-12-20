@@ -658,24 +658,19 @@ class PlaybackService : MediaLibraryService() {
     private var pendingSwipeStop: Runnable? = null
     private var swipeStopGeneration = 0L
     private var swipeStopReady = false
-    private var swipeStopCarReads: Int? = null
     private var swipeStopCarWatch: kotlinx.coroutines.Job? = null
 
     private fun automotiveConnected(): Boolean =
         session.connectedControllers.any { it.packageName == "com.android.car.media" }
 
-    private fun carInCharge(): Boolean =
-        automotiveConnected() || graph.car.state.value.connected || graph.car.unreadableWithController()
-
-    private fun awaitingCarRead(): Boolean =
-        swipeStopCarReads?.let { graph.car.readCount.value <= it } == true
+    private fun confirmedCarInCharge(): Boolean =
+        automotiveConnected() || graph.car.protection.value.confirmed
 
     private fun cancelPendingSwipeStop() {
         swipeStopGeneration++
         pendingSwipeStop?.let(main::removeCallbacks)
         pendingSwipeStop = null
         swipeStopReady = false
-        swipeStopCarReads = null
         swipeStopCarWatch?.cancel()
         swipeStopCarWatch = null
     }
@@ -686,15 +681,14 @@ class PlaybackService : MediaLibraryService() {
             cancelPendingSwipeStop()
             return
         }
-        if (Recovery.carriesOnWhenSwipedAway(carInCharge()) || awaitingCarRead()) {
+        val car = graph.car.protection.value
+        if (Recovery.carriesOnWhenSwipedAway(car.inCharge)) {
             swipeStopReady = true
             pendingSwipeStop?.let(main::removeCallbacks)
             pendingSwipeStop = null
             if (swipeStopCarWatch == null) {
                 swipeStopCarWatch = scope.launch {
-                    kotlinx.coroutines.flow.merge(graph.car.state, graph.car.readCount).collect {
-                        finishSwipeStop(generation)
-                    }
+                    graph.car.protection.collect { finishSwipeStop(generation) }
                 }
             }
             return
@@ -704,7 +698,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (Recovery.carriesOnWhenSwipedAway(carInCharge())) return
+        if (Recovery.carriesOnWhenSwipedAway(confirmedCarInCharge())) return
         Choices.take()
         if (!BuildConfig.NEXUS_ONE_HOST) {
             graph.phoneLink?.detachLocal()
@@ -3075,9 +3069,6 @@ class PlaybackService : MediaLibraryService() {
             // after connecting: Media3 tells nothing after a car's browser has connected.
             if (controller.packageName == "com.android.car.media") cancelPendingSwipeStop()
             if (CarPresence.isAndroidAuto(controller.packageName)) {
-                if ((pendingSwipeStop != null || swipeStopReady) && graph.car.isListening()) {
-                    swipeStopCarReads = graph.car.reads
-                }
                 org.medianexus.music.update.CarControllers.connected(controller)
                 graph.car.controller(controller, true)
             }
