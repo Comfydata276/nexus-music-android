@@ -49,12 +49,22 @@ internal class NexusQueue(
     private val playable: (Song) -> Boolean,
     private val sharingGeneration: () -> Long,
     private val enabled: () -> Boolean,
+    private val mayPublish: () -> Boolean = { true },
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive)
     /** `fence`: one-host mode's writer fence as it stood at the choice ([HostFence]). */
     private class LocalChoice(val press: Press?, val fence: Long = HostFence.mark())
+    private class LeavingAttempt(
+        val id: Long,
+        val choice: LocalChoice,
+        val scope: AppScope,
+        val generation: Long,
+        val player: QueueHere?,
+        val deadlineElapsed: Long,
+        val wasPlaying: Boolean,
+    )
     @Volatile private var localChoice = LocalChoice(null)
     private val read = Mutex()
     private val sending = Mutex()
@@ -84,6 +94,8 @@ internal class NexusQueue(
     @Volatile private var leaving = false
     @Volatile private var unacknowledgedClaim = false
     private val leaveLock = Any()
+    private var leavingId = 0L
+    @Volatile private var activeLeave: LeavingAttempt? = null
     private var leavingJob: Job? = null
     private var wake: Job? = null
     private val phone get() = profile.record
@@ -110,6 +122,8 @@ internal class NexusQueue(
         if (choice != null) {
             synchronized(leaveLock) {
                 leaving = false
+                leavingId++
+                activeLeave = null
                 leavingJob = null
             }
             movedAt = null
@@ -123,28 +137,82 @@ internal class NexusQueue(
 
     fun songMovedOn() {
         val choiceOfQueue = localChoice
-        if (leaving || choiceOfQueue.press == null || !HostFence.allows(choiceOfQueue.fence)) return
+        if (leaving || !mayPublish() || choiceOfQueue.press == null || !HostFence.allows(choiceOfQueue.fence)) return
         movedAt = elapsed()
         changed()
     }
 
-    fun saveAtLeaving(wasPlaying: Boolean): Job? {
+    /** Suppresses ordinary settle timers and trailing pulses at leaving without asking for
+     *  or waiting on a final save (used when swiping away a following/steering phone). */
+    fun disarmLeaving() {
+        synchronized(leaveLock) {
+            leaving = true
+            leavingId++
+            activeLeave = null
+            leavingJob = null
+            wake?.cancel()
+            wake = null
+        }
+        movedAt = null
+    }
+
+    fun saveAtLeaving(wasPlaying: Boolean, deadlineMs: Long = 2_500L): Job? {
         synchronized(leaveLock) {
             if (leaving) return leavingJob
             leaving = true
             wake?.cancel()
             wake = null
-            if (!profile.cutOver || !enabled()) return null
+            if (!profile.cutOver || !enabled() || !mayPublish()) {
+                activeLeave = null
+                leavingJob = null
+                return null
+            }
             val choiceOfQueue = localChoice
-            if (!HostFence.allows(choiceOfQueue.fence)) return null
-            val turn = nexus.sharingSession.value?.let { record.turn(it.scope) } ?: return null
-            if (nexus.sharingClockReport(turn.scope) == null) return null
-            if (!isOwed(wasPlaying, choiceOfQueue.press)) return null
+            if (!HostFence.allows(choiceOfQueue.fence)) {
+                activeLeave = null
+                leavingJob = null
+                return null
+            }
+            val turn = nexus.sharingSession.value?.let { record.turn(it.scope) } ?: run {
+                activeLeave = null
+                leavingJob = null
+                return null
+            }
+            if (nexus.sharingClockReport(turn.scope) == null) {
+                activeLeave = null
+                leavingJob = null
+                return null
+            }
+            if (!isOwed(wasPlaying, choiceOfQueue.press)) {
+                activeLeave = null
+                leavingJob = null
+                return null
+            }
+            val attempt = LeavingAttempt(
+                id = ++leavingId,
+                choice = choiceOfQueue,
+                scope = turn.scope,
+                generation = sharingGeneration(),
+                player = step.here,
+                deadlineElapsed = elapsed() + deadlineMs,
+                wasPlaying = wasPlaying,
+            )
+            activeLeave = attempt
             return scope.launch(Dispatchers.IO) {
-                record.working { sending.withLock { save(leavingSave = true, wasPlaying = wasPlaying) } }
+                record.working { sending.withLock { save(leavingAttempt = attempt) } }
             }.also { leavingJob = it }
         }
     }
+
+    private fun stillValid(attempt: LeavingAttempt): Boolean =
+        leaving &&
+            activeLeave === attempt &&
+            elapsed() < attempt.deadlineElapsed &&
+            localChoice === attempt.choice &&
+            sharingGeneration() == attempt.generation &&
+            nexus.sharingSession.value?.scope == attempt.scope &&
+            step.here === attempt.player &&
+            mayPublish()
 
     private fun isOwed(wasPlaying: Boolean, latest: Press?): Boolean =
         if (latest != null) {
@@ -165,6 +233,8 @@ internal class NexusQueue(
         }
         synchronized(leaveLock) {
             leaving = false
+            leavingId++
+            activeLeave = null
             leavingJob = null
         }
         movedAt = null
@@ -301,23 +371,32 @@ internal class NexusQueue(
             revision
         }
 
-    private suspend fun save(leavingSave: Boolean = false, wasPlaying: Boolean = false) {
-        if (!leavingSave && leaving) return
+    private suspend fun save(leavingAttempt: LeavingAttempt? = null) {
+        val leavingSave = leavingAttempt != null
+        if (leavingAttempt != null) {
+            if (!stillValid(leavingAttempt)) return
+        } else if (leaving) {
+            return
+        }
         dismissOvertakenOffer()
         if (!profile.cutOver || !enabled()) {
             pending.value = false
             unacknowledgedClaim = false
             return
         }
-        val generation = sharingGeneration()
+        val generation = leavingAttempt?.generation ?: sharingGeneration()
         val localAllowed = { profile.cutOver && enabled() && sharingGeneration() == generation }
         val owner = phone.keptOwner(localAllowed) ?: return
-        val choiceOfQueue = localChoice
+        val choiceOfQueue = leavingAttempt?.choice ?: localChoice
         val latest = choiceOfQueue.press
         val state = step.observeSharing()
         val saved = saver.snapshot(files)
         val session = nexus.sharingSession.value
-        val turn = session?.let { record.turn(it.scope) }
+        val turn = if (leavingAttempt != null) {
+            session?.takeIf { it.scope == leavingAttempt.scope }?.let { record.turn(it.scope) }
+        } else {
+            session?.let { record.turn(it.scope) }
+        }
         if (saved == null) {
             pending.value = false
             unacknowledgedClaim = false
@@ -328,11 +407,15 @@ internal class NexusQueue(
             return
         }
         val claim = if (latest != null && savedPress !== latest) {
+            if (leavingAttempt != null && !stillValid(leavingAttempt)) return
             if (state == null || localChoice !== choiceOfQueue) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending, generation)
-            if (!step.keepSharing(state.here, state.state.revision, next) { localAllowed() && localChoice === choiceOfQueue }) {
+            if (!step.keepSharing(state.here, state.state.revision, next) {
+                    localAllowed() && localChoice === choiceOfQueue && (leavingAttempt == null || stillValid(leavingAttempt))
+                }
+            ) {
                 if (!leavingSave && localChoice === choiceOfQueue && step.here === state.here) later(100)
                 return
             }
@@ -372,8 +455,8 @@ internal class NexusQueue(
         val moved = movedAt?.takeIf { thisRun }
         if (!thisRun) movedAt = null
         var refresh = 0L
-        if (leavingSave) {
-            if (!isOwed(wasPlaying, latest)) return
+        if (leavingAttempt != null) {
+            if (!stillValid(leavingAttempt) || !isOwed(leavingAttempt.wasPlaying, latest)) return
         } else {
             val cadence = work("cadence") ?: return
             val time = elapsed()
@@ -397,12 +480,15 @@ internal class NexusQueue(
         val snapshot = saver.snapshot(files)?.takeIf { it.sharingClaim == claim } ?: return
         val local = localWire(snapshot, current?.state) ?: return
         // One-host mode: a save whose choice came before the word retired this phone's
-        // activation is not sent, at the reservation or at the checked send (design D2 5.6).
-        if (!HostFence.allows(choiceOfQueue.fence)) return
+        // activation, or while this phone is steering/following another host, is not sent.
+        if (!HostFence.allows(choiceOfQueue.fence) || !mayPublish()) return
+        if (leavingAttempt != null && !stillValid(leavingAttempt)) return
         val permit = {
-            localAllowed() && allowed() && localChoice === choiceOfQueue && step.here === current?.here &&
+            localAllowed() && allowed() && mayPublish() && localChoice === choiceOfQueue &&
+                step.here === current?.here &&
                 (current == null || current.here.sharingStill(current.state.revision, current.state.cursor)) &&
-                HostFence.allows(choiceOfQueue.fence)
+                HostFence.allows(choiceOfQueue.fence) &&
+                (leavingAttempt == null || stillValid(leavingAttempt))
         }
         val capture = work("capture") {
             put("pending", claim.pending)

@@ -187,8 +187,12 @@ class PlaybackService : MediaLibraryService() {
             found = { seed, songs, resume ->
                 if (era === this) {
                     val before = player.queue.lastUid()
+                    val beforeCursor = player.queue.cursor
                     player.carriedOn(seed, songs, resume)
                     if (before != player.queue.lastUid()) journalAutoplayFrom = before
+                    if (resume && player.queue.cursor != beforeCursor && exo.playWhenReady && linkRouting?.steering != true) {
+                        account.sharingQueue?.songMovedOn()
+                    }
                 }
             },
             intent = { player.intent },
@@ -651,6 +655,15 @@ class PlaybackService : MediaLibraryService() {
         return updated
     }
 
+    private var pendingSwipeStop: Runnable? = null
+    private var swipeStopGeneration = 0L
+
+    private fun cancelPendingSwipeStop() {
+        swipeStopGeneration++
+        pendingSwipeStop?.let(main::removeCallbacks)
+        pendingSwipeStop = null
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
         Choices.take()
@@ -665,17 +678,34 @@ class PlaybackService : MediaLibraryService() {
         val wasPlaying = exo.isPlaying ||
             (exo.playWhenReady && exo.playbackState != Player.STATE_IDLE && exo.playbackState != Player.STATE_ENDED) ||
             sessions.any { it.player.isPlaying }
-        val shared = if (linkRouting?.steering == true) null else era?.account?.sharingQueue
+        val steering = linkRouting?.steering == true
+        val shared = era?.account?.sharingQueue
         exo.playWhenReady = false
         for (each in sessions) each.player.playWhenReady = false
         save()
-        val saved = shared?.saveAtLeaving(wasPlaying)
+        val saved = if (steering) {
+            shared?.disarmLeaving()
+            null
+        } else {
+            shared?.saveAtLeaving(wasPlaying)
+        }
+        cancelPendingSwipeStop()
+        val generation = swipeStopGeneration
+        var stopped = false
         val stop = object : Runnable {
             override fun run() {
+                if (stopped || generation != swipeStopGeneration) return
+                if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) {
+                    cancelPendingSwipeStop()
+                    return
+                }
+                stopped = true
+                if (pendingSwipeStop === this) pendingSwipeStop = null
                 main.removeCallbacks(this)
                 stopSelf()
             }
         }
+        pendingSwipeStop = stop
         main.postDelayed(stop, 2_500)
         if (saved == null) {
             nexus.leaveNow(closing = true) { main.post(stop) }
@@ -1062,6 +1092,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        cancelPendingSwipeStop()
         if (::graph.isInitialized) graph.nexus?.forgetSteeredPause(serviceEnding = true)
         linkVolumeReceiver?.let(::unregisterReceiver)
         linkSide?.let { graph.phoneLink?.detach(it) }
@@ -1112,10 +1143,13 @@ class PlaybackService : MediaLibraryService() {
     private fun passTo(place: Int) {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
             journalFault ?: DiagnosticFault(DiagnosticPlace.MUSIC_SERVER, DiagnosticShape.UNAVAILABLE))
+        val beforeCursor = player.queue.cursor
         player.passTo(place)
         if (graph.sleep.songEnded()) {
             player.pause()
             graph.toasts.show(getString(R.string.sleep_paused))
+        } else if (player.queue.cursor != beforeCursor && exo.playWhenReady && linkRouting?.steering != true) {
+            era?.account?.sharingQueue?.songMovedOn()
         }
     }
 
@@ -1902,6 +1936,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
+        cancelPendingSwipeStop()
         journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
         linkSide?.localPress(action)
@@ -2399,6 +2434,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) cancelPendingSwipeStop()
             if (!playWhenReady) journalPeerEntry = null
             linkSide?.soundIntent()
             linkSide?.publishSteered()
@@ -3006,7 +3042,9 @@ class PlaybackService : MediaLibraryService() {
             // One-host mode: until Android Auto has answered whether the phone is in the car,
             // its controller connected here counts as the car (design D2 4.9). Here and not
             // after connecting: Media3 tells nothing after a car's browser has connected.
+            if (carController(controller)) cancelPendingSwipeStop()
             if (CarPresence.isAndroidAuto(controller.packageName)) {
+                cancelPendingSwipeStop()
                 org.medianexus.music.update.CarControllers.connected(controller)
                 graph.car.controller(controller, true)
             }

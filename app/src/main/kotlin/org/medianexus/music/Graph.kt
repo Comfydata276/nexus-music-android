@@ -343,9 +343,16 @@ class Graph(
                 playingPlaylist = { player.from.value.source.takeIf { it.startsWith("playlist:") } },
             ).also { wiring ->
                 nexus?.let { driver ->
-                    wiring.sharing = SharingWiring(driver, recording, queueSaver) {
-                        (session.state.value as? SessionState.SignedIn)?.api === signedIn.api
-                    }
+                    wiring.sharing = SharingWiring(
+                        driver,
+                        recording,
+                        queueSaver,
+                        current = { (session.state.value as? SessionState.SignedIn)?.api === signedIn.api },
+                        mayPublish = {
+                            phoneLink?.takeIf { (BuildConfig.NEXUS_ONE_HOST || settings.value.linkMyDevices) && !it.inCar }
+                                ?.state?.value?.route?.steering != true
+                        },
+                    )
                 }
             },
         )

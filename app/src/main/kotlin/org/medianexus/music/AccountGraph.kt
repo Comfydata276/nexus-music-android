@@ -43,6 +43,7 @@ internal data class SharingWiring(
     val recording: org.medianexus.music.nexus.NexusRecording,
     val saver: org.medianexus.music.playback.QueueSaver,
     val current: () -> Boolean,
+    val mayPublish: () -> Boolean = { true },
 )
 
 /**
@@ -537,6 +538,7 @@ class AccountGraph(
             playable = { song -> !reach.value.offline || availability.plays(song) },
             sharingGeneration = { settings.value.syncOffs },
             enabled = { !closed && side.current() && settings.value.sync && !sharingProfile.blocked.value },
+            mayPublish = side.mayPublish,
         )
     }
 
