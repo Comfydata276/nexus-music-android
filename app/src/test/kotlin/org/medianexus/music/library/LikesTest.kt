@@ -576,6 +576,7 @@ class LikesTest {
         server = Found(songs = listOf(a, b))
         pages.fresh(likedSpec)
         likes.waitFor(setOf("a", "b"))
+        Unit
     }
 
     @Test
