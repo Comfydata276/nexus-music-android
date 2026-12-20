@@ -1,17 +1,20 @@
 package org.medianexus.music.nexus
 
+import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -82,7 +85,46 @@ class StatsReadQueueTest {
         }
         graphs.clear()
         standIn.stop()
+        File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
         BackendStandIn.untrust()
+    }
+
+    private fun closeDirectSource(
+        machine: Long,
+        owner: Long,
+        source: Long,
+        prepares: List<JsonObject>,
+    ) {
+        if (owner > 0L && source > 0L) {
+            runCatching {
+                Core.nexusStats(buildJsonObject {
+                    put("step", "close")
+                    put("owner", owner)
+                    put("source", source)
+                })
+            }
+        }
+        for (prep in prepares) {
+            val gen = prep["generation"]?.jsonPrimitive?.longOrNull ?: continue
+            val call = prep["call"]?.jsonPrimitive?.longOrNull ?: continue
+            val attempt = prep["attempt"]?.jsonPrimitive?.longOrNull ?: continue
+            runCatching {
+                Core.nexusStats(buildJsonObject {
+                    put("step", "driver_done")
+                    put("machine", machine)
+                    put("owner", owner)
+                    put("source", source)
+                    put("generation", gen)
+                    put("call", call)
+                    put("attempt", attempt)
+                    put("now_ms", 9_999L)
+                    put("offline_here", false)
+                    put("check_published", false)
+                    put("transport", "stopped")
+                    put("live", JsonNull)
+                })
+            }
+        }
     }
 
     private fun <T : Any> awaitValue(seconds: Long = 3, look: () -> T?): T? = runBlocking {
@@ -274,7 +316,8 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
-        graph.resumed.value = true
+        // Direct-JNI test: disable startup prefetch so AccountListening does not occupy flight.
+        graph.resumed.value = false
         standIn.account = 33
         standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = graph.nexus!!
@@ -283,85 +326,94 @@ class StatsReadQueueTest {
         // Drive native no_room directly against the real owner/machine to verify room wait + chip cancellation.
         val machine = nexus.statsMachine()
         val scope = nexus.appSession.value!!.scope
-        val attached = Core.nexusStats(buildJsonObject {
-            put("step", "attach")
-            put("machine", machine)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-        }).jsonObject
-        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
-        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
-        assertTrue("attached real owner", owner > 0L && source > 0L)
+        var owner = 0L
+        var source = 0L
+        val outstandingPrepares = mutableListOf<JsonObject>()
+        try {
+            val attached = Core.nexusStats(buildJsonObject {
+                put("step", "attach")
+                put("machine", machine)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+            }).jsonObject
+            owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+            source = attached.getValue("source").jsonPrimitive.longOrNull!!
+            assertTrue("attached real owner", owner > 0L && source > 0L)
 
-        val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
-        val opened = Core.nexusStats(buildJsonObject {
-            put("step", "restore")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live0)
-        }).jsonObject
-        val prepare = opened.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
-        assertNotNull("restore emits prepare effect", prepare)
-        val gen = prepare!!.getValue("generation").jsonPrimitive.longOrNull!!
-        val call = prepare.getValue("call").jsonPrimitive.longOrNull!!
-        val attempt = prepare.getValue("attempt").jsonPrimitive.longOrNull!!
+            val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
+            val opened = Core.nexusStats(buildJsonObject {
+                put("step", "restore")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live0)
+            }).jsonObject
+            val prepare = opened.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+            assertNotNull("restore emits prepare effect", prepare)
+            outstandingPrepares += prepare!!
+            val gen = prepare.getValue("generation").jsonPrimitive.longOrNull!!
+            val call = prepare.getValue("call").jsonPrimitive.longOrNull!!
+            val attempt = prepare.getValue("attempt").jsonPrimitive.longOrNull!!
 
-        val admitted = Core.nexusStats(buildJsonObject {
-            put("step", "admit")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("generation", gen)
-            put("call", call)
-            put("attempt", attempt)
-            put("now_ms", 1_000L)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live0)
-        }).jsonObject
-        assertEquals(true, admitted["allowed"]?.jsonPrimitive?.booleanOrNull)
+            val admitted = Core.nexusStats(buildJsonObject {
+                put("step", "admit")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("generation", gen)
+                put("call", call)
+                put("attempt", attempt)
+                put("now_ms", 1_000L)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live0)
+            }).jsonObject
+            assertEquals(true, admitted["allowed"]?.jsonPrimitive?.booleanOrNull)
 
-        val roomed = Core.nexusStats(buildJsonObject {
-            put("step", "no_room")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("generation", gen)
-            put("call", call)
-            put("attempt", attempt)
-            put("now_ms", 1_010L)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live0)
-        }).jsonObject
-        val waitEffect = roomed.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
-        assertNotNull("no_room schedules a room retry wait", waitEffect)
-        val waitToken = waitEffect!!.getValue("token").jsonPrimitive.longOrNull!!
+            val roomed = Core.nexusStats(buildJsonObject {
+                put("step", "no_room")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("generation", gen)
+                put("call", call)
+                put("attempt", attempt)
+                put("now_ms", 1_010L)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live0)
+            }).jsonObject
+            val waitEffect = roomed.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+            assertNotNull("no_room schedules a room retry wait", waitEffect)
+            val waitToken = waitEffect!!.getValue("token").jsonPrimitive.longOrNull!!
 
-        // Tapping another chip cancels the room wait immediately and prepares the new chip's summary (never legacy overview).
-        val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
-        val switched = Core.nexusStats(buildJsonObject {
-            put("step", "want")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live1)
-        }).jsonObject
-        val switchedEffects = switched.getValue("effects").jsonArray.map { it.jsonObject }
-        assertTrue(
-            "chip switch cancels previous room wait token",
-            switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "cancel_timer" && it["token"]?.jsonPrimitive?.longOrNull == waitToken },
-        )
-        assertTrue(
-            "chip switch prepares new summary",
-            switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "prepare" && it["path"]?.jsonPrimitive?.content == "/nexus/api/events/stats" },
-        )
-        assertFalse("never fell back to legacy overview", askedPaths.contains("/nexus/api/events/overview"))
+            // Tapping another chip cancels the room wait immediately and prepares the new chip's summary (never legacy overview).
+            val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
+            val switched = Core.nexusStats(buildJsonObject {
+                put("step", "want")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live1)
+            }).jsonObject
+            val switchedEffects = switched.getValue("effects").jsonArray.map { it.jsonObject }
+            switchedEffects.filter { it["kind"]?.jsonPrimitive?.content == "prepare" }.forEach { outstandingPrepares += it }
+            assertTrue(
+                "chip switch cancels previous room wait token",
+                switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "cancel_timer" && it["token"]?.jsonPrimitive?.longOrNull == waitToken },
+            )
+            assertTrue(
+                "chip switch prepares new summary",
+                switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "prepare" && it["path"]?.jsonPrimitive?.content == "/nexus/api/events/stats" },
+            )
+            assertFalse("never fell back to legacy overview", askedPaths.contains("/nexus/api/events/overview"))
+        } finally {
+            closeDirectSource(machine, owner, source, outstandingPrepares)
+        }
     }
 
     /**
@@ -380,7 +432,8 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
-        graph.resumed.value = true
+        // Direct-JNI test: disable startup prefetch so AccountListening does not occupy flight.
+        graph.resumed.value = false
         standIn.account = 34
         standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = graph.nexus!!
@@ -388,65 +441,78 @@ class StatsReadQueueTest {
 
         val machine = nexus.statsMachine()
         val scope = nexus.appSession.value!!.scope
-        val attached = Core.nexusStats(buildJsonObject {
-            put("step", "attach")
-            put("machine", machine)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-        }).jsonObject
-        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
-        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
+        var owner = 0L
+        var source = 0L
+        val outstandingPrepares = mutableListOf<JsonObject>()
+        try {
+            val attached = Core.nexusStats(buildJsonObject {
+                put("step", "attach")
+                put("machine", machine)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+            }).jsonObject
+            owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+            source = attached.getValue("source").jsonPrimitive.longOrNull!!
 
-        val day1 = StatsCalendar(Instant.parse("2026-12-20T13:59:59Z"), ZoneId.of("Australia/Brisbane")).live(0)
-        val day2 = StatsCalendar(Instant.parse("2026-12-20T14:00:01Z"), ZoneId.of("Australia/Brisbane")).live(0) // +10:00 -> 2026-12-21 00:00:01
+            val day1 = StatsCalendar(Instant.parse("2026-12-20T13:59:59Z"), ZoneId.of("Australia/Brisbane")).live(0)
+            val day2 = StatsCalendar(Instant.parse("2026-12-20T14:00:01Z"), ZoneId.of("Australia/Brisbane")).live(0) // +10:00 -> 2026-12-21 00:00:01
 
-        val opened = Core.nexusStats(buildJsonObject {
-            put("step", "restore")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", day1)
-        }).jsonObject
-        val gen1 = opened.getValue("generation").jsonPrimitive.longOrNull!!
+            val opened = Core.nexusStats(buildJsonObject {
+                put("step", "restore")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", day1)
+            }).jsonObject
+            opened.getValue("effects").jsonArray.map { it.jsonObject }.filter { it["kind"]?.jsonPrimitive?.content == "prepare" }
+                .forEach { outstandingPrepares += it }
+            val gen1 = opened.getValue("generation").jsonPrimitive.longOrNull!!
 
-        // Visible midnight rollover via boundary advances generation and emits Cleared/Loading.
-        val rolled = Core.nexusStats(buildJsonObject {
-            put("step", "boundary")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("generation", gen1)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", day2)
-        }).jsonObject
-        val gen2 = rolled.getValue("generation").jsonPrimitive.longOrNull!!
-        assertTrue("visible midnight boundary advances generation", gen2 > gen1)
+            // Visible midnight rollover via boundary advances generation and emits Cleared/Loading.
+            val rolled = Core.nexusStats(buildJsonObject {
+                put("step", "boundary")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("generation", gen1)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", day2)
+            }).jsonObject
+            rolled.getValue("effects").jsonArray.map { it.jsonObject }.filter { it["kind"]?.jsonPrimitive?.content == "prepare" }
+                .forEach { outstandingPrepares += it }
+            val gen2 = rolled.getValue("generation").jsonPrimitive.longOrNull!!
+            assertTrue("visible midnight boundary advances generation", gen2 > gen1)
 
-        // Hide then restore after midnight clears first and restores on day2.
-        val hidden = Core.nexusStats(buildJsonObject {
-            put("step", "hide")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-        }).jsonObject
-        assertTrue(
-            "hide clears displayed state",
-            hidden.getValue("effects").jsonArray.any { it.jsonObject["status"]?.jsonPrimitive?.content == "cleared" },
-        )
-        val restored = Core.nexusStats(buildJsonObject {
-            put("step", "restore")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", day2)
-        }).jsonObject
-        assertTrue("restore advances generation after hide", restored.getValue("generation").jsonPrimitive.longOrNull!! > hidden.getValue("generation").jsonPrimitive.longOrNull!!)
+            // Hide then restore after midnight clears first and restores on day2.
+            val hidden = Core.nexusStats(buildJsonObject {
+                put("step", "hide")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+            }).jsonObject
+            assertTrue(
+                "hide clears displayed state",
+                hidden.getValue("effects").jsonArray.any { it.jsonObject["status"]?.jsonPrimitive?.content == "cleared" },
+            )
+            val restored = Core.nexusStats(buildJsonObject {
+                put("step", "restore")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", day2)
+            }).jsonObject
+            restored.getValue("effects").jsonArray.map { it.jsonObject }.filter { it["kind"]?.jsonPrimitive?.content == "prepare" }
+                .forEach { outstandingPrepares += it }
+            assertTrue("restore advances generation after hide", restored.getValue("generation").jsonPrimitive.longOrNull!! > hidden.getValue("generation").jsonPrimitive.longOrNull!!)
+        } finally {
+            closeDirectSource(machine, owner, source, outstandingPrepares)
+        }
     }
 
     /**
@@ -462,7 +528,8 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
-        graph.resumed.value = true
+        // Direct-JNI test: disable startup prefetch so AccountListening does not occupy flight.
+        graph.resumed.value = false
         standIn.account = 35
         standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = graph.nexus!!
@@ -470,86 +537,95 @@ class StatsReadQueueTest {
 
         val machine = nexus.statsMachine()
         val scope = nexus.appSession.value!!.scope
-        val attached = Core.nexusStats(buildJsonObject {
-            put("step", "attach")
-            put("machine", machine)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-        }).jsonObject
-        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
-        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
+        var owner = 0L
+        var source = 0L
+        val outstandingPrepares = mutableListOf<JsonObject>()
+        try {
+            val attached = Core.nexusStats(buildJsonObject {
+                put("step", "attach")
+                put("machine", machine)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+            }).jsonObject
+            owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+            source = attached.getValue("source").jsonPrimitive.longOrNull!!
 
-        val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
-        val first = Core.nexusStats(buildJsonObject {
-            put("step", "restore")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live0)
-        }).jsonObject
-        val p1 = first.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
-        assertNotNull("first restore must emit prepare effect", p1)
-        val r1 = Core.nexusStats(buildJsonObject {
-            put("step", "no_room")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("generation", p1!!.getValue("generation"))
-            put("call", p1.getValue("call"))
-            put("attempt", p1.getValue("attempt"))
-            put("now_ms", 100L)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live0)
-        }).jsonObject
-        val w1 = r1.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
-        assertNotNull("first no_room must emit wait effect", w1)
+            val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
+            val first = Core.nexusStats(buildJsonObject {
+                put("step", "restore")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live0)
+            }).jsonObject
+            val p1 = first.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+            assertNotNull("first restore must emit prepare effect", p1)
+            outstandingPrepares += p1!!
+            val r1 = Core.nexusStats(buildJsonObject {
+                put("step", "no_room")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("generation", p1.getValue("generation"))
+                put("call", p1.getValue("call"))
+                put("attempt", p1.getValue("attempt"))
+                put("now_ms", 100L)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live0)
+            }).jsonObject
+            val w1 = r1.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+            assertNotNull("first no_room must emit wait effect", w1)
 
-        // Switch chip and get a newer wait token w2; then check installable(w1) MUST be false while installable(w2) is true!
-        val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
-        val second = Core.nexusStats(buildJsonObject {
-            put("step", "want")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live1)
-        }).jsonObject
-        val p2 = second.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
-        assertNotNull("second want must emit prepare effect", p2)
-        val r2 = Core.nexusStats(buildJsonObject {
-            put("step", "no_room")
-            put("machine", machine)
-            put("owner", owner)
-            put("source", source)
-            put("generation", p2!!.getValue("generation"))
-            put("call", p2.getValue("call"))
-            put("attempt", p2.getValue("attempt"))
-            put("now_ms", 200L)
-            put("offline_here", false)
-            put("published_scope", scope.wire)
-            put("live", live1)
-        }).jsonObject
-        val w2 = r2.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
-        assertNotNull("second no_room must emit wait effect", w2)
+            // Switch chip and get a newer wait token w2; then check installable(w1) MUST be false while installable(w2) is true!
+            val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
+            val second = Core.nexusStats(buildJsonObject {
+                put("step", "want")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live1)
+            }).jsonObject
+            val p2 = second.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+            assertNotNull("second want must emit prepare effect", p2)
+            outstandingPrepares += p2!!
+            val r2 = Core.nexusStats(buildJsonObject {
+                put("step", "no_room")
+                put("machine", machine)
+                put("owner", owner)
+                put("source", source)
+                put("generation", p2.getValue("generation"))
+                put("call", p2.getValue("call"))
+                put("attempt", p2.getValue("attempt"))
+                put("now_ms", 200L)
+                put("offline_here", false)
+                put("published_scope", scope.wire)
+                put("live", live1)
+            }).jsonObject
+            val w2 = r2.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+            assertNotNull("second no_room must emit wait effect", w2)
 
-        val checkW2 = Core.nexusStats(buildJsonObject {
-            put("step", "installable")
-            put("owner", owner)
-            put("token", w2!!.getValue("token"))
-            put("due_ms", w2.getValue("due_ms"))
-        }).jsonObject
-        val checkW1 = Core.nexusStats(buildJsonObject {
-            put("step", "installable")
-            put("owner", owner)
-            put("token", w1!!.getValue("token"))
-            put("due_ms", w1.getValue("due_ms"))
-        }).jsonObject
-        assertEquals(true, checkW2["allowed"]?.jsonPrimitive?.booleanOrNull)
-        assertEquals(false, checkW1["allowed"]?.jsonPrimitive?.booleanOrNull)
+            val checkW2 = Core.nexusStats(buildJsonObject {
+                put("step", "installable")
+                put("owner", owner)
+                put("token", w2!!.getValue("token"))
+                put("due_ms", w2.getValue("due_ms"))
+            }).jsonObject
+            val checkW1 = Core.nexusStats(buildJsonObject {
+                put("step", "installable")
+                put("owner", owner)
+                put("token", w1!!.getValue("token"))
+                put("due_ms", w1.getValue("due_ms"))
+            }).jsonObject
+            assertEquals(true, checkW2["allowed"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, checkW1["allowed"]?.jsonPrimitive?.booleanOrNull)
+        } finally {
+            closeDirectSource(machine, owner, source, outstandingPrepares)
+        }
     }
 
     /**
@@ -851,115 +927,238 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Second-read risk #1 (prefetch handoff): when a visible "This week" open revokes an in-flight
-     * Today prefetch, BOTH completion orders (driver_done before transport_ended when the socket
-     * is held, and transport_ended before driver_done when the socket closes first) must hand off
-     * to the visible This week route without suppressing `show` or reselecting Today.
+     * Second-read risk #1 (prefetch handoff, Order A): `driver_done` commits in native BEFORE
+     * `transport_ended` runs (explicitly gated via a single-threaded worker barrier and latch,
+     * no sleep). The visible This week open must publish cleanly without suppressing `show` or
+     * reselecting Today.
      */
     @Test
-    fun prefetchHandoffToVisibleWeekSucceedsInBothCompletionOrders() {
-        // Order A: driver_done finishes first (via revoke -> giveUp) while the granted prefetch
-        // socket is still held at MockWebServer; transport_ended runs second and emits the visible
-        // This-week prepare.
-        run {
-            val graph = makeGraph()
-            val prefetchArrived = CountDownLatch(1)
-            val releasePrefetch = CountDownLatch(1)
-            val heldFirst = AtomicBoolean(true)
-            standIn.answer = { request ->
-                when (request.url.encodedPath) {
-                    "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
-                    "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                    "/nexus/api/events/stats" -> {
-                        if (heldFirst.compareAndSet(true, false)) {
-                            prefetchArrived.countDown()
-                            releasePrefetch.await(10, TimeUnit.SECONDS)
-                            standIn.feature("stats")
-                        } else {
-                            standIn.feature("stats")
-                        }
+    fun prefetchHandoffToVisibleWeekDriverDoneBeforeTransportEnded() {
+        val graph = makeGraph()
+        val prefetchArrived = CountDownLatch(1)
+        val releasePrefetch = CountDownLatch(1)
+        val driverExited = CountDownLatch(1)
+        val transportEndedEntered = CountDownLatch(1)
+        val allowTransportEnd = CountDownLatch(1)
+        val terminalOrder = CopyOnWriteArrayList<String>()
+        val heldFirst = AtomicBoolean(true)
+        val firstPost = AtomicBoolean(true)
+        val workerExec = Executors.newSingleThreadExecutor()
+        var adapter: AccountListening? = null
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (heldFirst.compareAndSet(true, false)) {
+                        prefetchArrived.countDown()
+                        releasePrefetch.await(10, TimeUnit.SECONDS)
+                        standIn.feature("stats")
+                    } else {
+                        standIn.feature("stats")
                     }
-                    "/nexus/api/events/lookback" -> {
-                        val body = request.body?.utf8().orEmpty()
-                        val day = requestedDay(body)
-                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
-                        else standIn.feature("lookback", day = day)
-                    }
-                    else -> standIn.there(request)
                 }
-            }
-            try {
-                graph.resumed.value = true
-                standIn.account = 39
-                standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
-                val nexus = graph.nexus!!
-                found("verified session (order A)") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
-                assertTrue("prefetch arrived on wire (order A)", prefetchArrived.await(5, TimeUnit.SECONDS))
-                // Open This week (period 1) while prefetch is granted on wire: revoke completes
-                // driver_done FIRST; releasing the socket triggers transport_ended SECOND.
-                nexus.listening.open(1)
-                Thread.sleep(150)
-                releasePrefetch.countDown()
-                val weekReady = awaitValue(seconds = 3) {
-                    nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
                 }
-                assertNotNull("order A (driver_done then transport_ended) published visible This week", weekReady)
-                assertEquals("order A kept This week period", 1, weekReady!!.period)
-                assertEquals("order A loaded 6 figures", 6, weekReady.view!!.figures.size)
-                assertNull("order A stamped no error", weekReady.words)
-            } finally {
-                releasePrefetch.countDown()
+                else -> standIn.there(request)
             }
         }
+        try {
+            graph.resumed.value = false
+            standIn.account = 39
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            val session = found("verified session (order A)") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
+            }
+            assertEquals("order A signed in as account 39", 39L, session.scope.wire["account"]?.jsonPrimitive?.longOrNull)
 
-        // Order B: transport_ended runs first (socket finishes with 503 right before driver_done
-        // delivers) while a visible This week route has already attached and superseded Today.
-        run {
-            val graph = makeGraph()
-            val prefetchArrived = CountDownLatch(1)
-            val releasePrefetch = CountDownLatch(1)
-            val heldFirst = AtomicBoolean(true)
-            standIn.answer = { request ->
-                when (request.url.encodedPath) {
-                    "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
-                    "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                    "/nexus/api/events/stats" -> {
-                        if (heldFirst.compareAndSet(true, false)) {
-                            prefetchArrived.countDown()
-                            releasePrefetch.await(10, TimeUnit.SECONDS)
-                            MockResponse.Builder().code(503).build()
-                        } else {
-                            standIn.feature("stats")
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt ->
+                    if (firstPost.compareAndSet(true, false)) {
+                        val wrapped = StatsAttempt(
+                            owner = attempt.owner,
+                            source = attempt.source,
+                            generation = attempt.generation,
+                            call = attempt.call,
+                            attempt = attempt.attempt,
+                            onAdmit = attempt.onAdmit,
+                            onWrite = attempt.onWrite,
+                            onTransportEnded = { ask, _ ->
+                                transportEndedEntered.countDown()
+                                allowTransportEnd.await(5, TimeUnit.SECONDS)
+                                terminalOrder += "transport_ended"
+                                attempt.onTransportEnded(ask, attempt)
+                            },
+                        )
+                        try {
+                            nexus.postFeature(scope, req, stats = wrapped)
+                        } finally {
+                            terminalOrder += "driver_done_next"
+                            driverExited.countDown()
                         }
+                    } else {
+                        nexus.postFeature(scope, req, stats = attempt)
                     }
-                    "/nexus/api/events/lookback" -> {
-                        val body = request.body?.utf8().orEmpty()
-                        val day = requestedDay(body)
-                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
-                        else standIn.feature("lookback", day = day)
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+                workerDispatcher = workerExec.asCoroutineDispatcher(),
+            )
+
+            adapter.prefetch(session.scope)
+            assertTrue("prefetch arrived on wire (order A)", prefetchArrived.await(5, TimeUnit.SECONDS))
+
+            // Open This week (period 1) while prefetch is granted on wire: revoke completes
+            // postStats -> sendDriverDoneOnce on the single worker thread FIRST.
+            adapter.open(1)
+            assertTrue("prefetch postStats exited after revoke (order A)", driverExited.await(5, TimeUnit.SECONDS))
+            val driverDoneCommitted = CountDownLatch(1)
+            workerExec.execute { driverDoneCommitted.countDown() }
+            assertTrue("driver_done committed on worker thread before transport_ended", driverDoneCommitted.await(5, TimeUnit.SECONDS))
+
+            // Now release the socket and allow transport_ended to run SECOND.
+            releasePrefetch.countDown()
+            assertTrue("transport_ended reached explicit gate (order A)", transportEndedEntered.await(5, TimeUnit.SECONDS))
+            allowTransportEnd.countDown()
+
+            val weekReady = awaitValue(seconds = 3) {
+                adapter.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("order A (driver_done then transport_ended) published visible This week", weekReady)
+            assertEquals("order A kept This week period", 1, weekReady!!.period)
+            assertEquals("order A loaded 6 figures", 6, weekReady.view!!.figures.size)
+            assertNull("order A stamped no error", weekReady.words)
+            assertEquals(listOf("driver_done_next", "transport_ended"), terminalOrder.toList())
+        } finally {
+            allowTransportEnd.countDown()
+            releasePrefetch.countDown()
+            adapter?.shutdown()
+            workerExec.shutdownNow()
+            graph.nexus?.listening?.shutdown()
+            graph.nexus?.stop()
+            File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
+        }
+    }
+
+    /**
+     * Second-read risk #1 (prefetch handoff, Order B): `transport_ended` finishes in native BEFORE
+     * `driver_done` starts (explicitly gated by holding `postStats` return on `transportEndedDone`,
+     * no sleep). The visible This week open must publish cleanly without suppressing `show` or
+     * reselecting Today.
+     */
+    @Test
+    fun prefetchHandoffToVisibleWeekTransportEndedBeforeDriverDone() {
+        val graph = makeGraph()
+        val prefetchArrived = CountDownLatch(1)
+        val releasePrefetch = CountDownLatch(1)
+        val transportEndedDone = CountDownLatch(1)
+        val terminalOrder = CopyOnWriteArrayList<String>()
+        val heldFirst = AtomicBoolean(true)
+        val firstPost = AtomicBoolean(true)
+        var adapter: AccountListening? = null
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (heldFirst.compareAndSet(true, false)) {
+                        prefetchArrived.countDown()
+                        releasePrefetch.await(10, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(503).build()
+                    } else {
+                        standIn.feature("stats")
                     }
-                    else -> standIn.there(request)
                 }
-            }
-            try {
-                graph.resumed.value = true
-                standIn.account = 40
-                standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
-                val nexus = graph.nexus!!
-                found("verified session (order B)") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
-                assertTrue("prefetch arrived on wire (order B)", prefetchArrived.await(5, TimeUnit.SECONDS))
-                releasePrefetch.countDown()
-                nexus.listening.open(1)
-                val weekReady = awaitValue(seconds = 3) {
-                    nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
                 }
-                assertNotNull("order B (transport_ended then driver_done) published visible This week", weekReady)
-                assertEquals("order B kept This week period", 1, weekReady!!.period)
-                assertEquals("order B loaded 6 figures", 6, weekReady.view!!.figures.size)
-                assertNull("order B stamped no error", weekReady.words)
-            } finally {
-                releasePrefetch.countDown()
+                else -> standIn.there(request)
             }
+        }
+        try {
+            graph.resumed.value = false
+            standIn.account = 40
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            val session = found("verified session (order B)") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
+            }
+            assertEquals("order B signed in as account 40", 40L, session.scope.wire["account"]?.jsonPrimitive?.longOrNull)
+
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt ->
+                    if (firstPost.compareAndSet(true, false)) {
+                        val wrapped = StatsAttempt(
+                            owner = attempt.owner,
+                            source = attempt.source,
+                            generation = attempt.generation,
+                            call = attempt.call,
+                            attempt = attempt.attempt,
+                            onAdmit = attempt.onAdmit,
+                            onWrite = attempt.onWrite,
+                            onTransportEnded = { ask, _ ->
+                                attempt.onTransportEnded(ask, attempt)
+                                terminalOrder += "transport_ended"
+                                transportEndedDone.countDown()
+                            },
+                        )
+                        val res = nexus.postFeature(scope, req, stats = wrapped)
+                        // Hold return until transport_ended has committed in native so driver_done
+                        // is guaranteed to run strictly SECOND.
+                        assertTrue("transport_ended committed before driver_done (order B)", transportEndedDone.await(5, TimeUnit.SECONDS))
+                        terminalOrder += "driver_done_next"
+                        res
+                    } else {
+                        nexus.postFeature(scope, req, stats = attempt)
+                    }
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+
+            adapter.prefetch(session.scope)
+            assertTrue("prefetch arrived on wire (order B)", prefetchArrived.await(5, TimeUnit.SECONDS))
+
+            // Open This week while prefetch is still granted on wire, then release the 503 socket:
+            // transport_ended runs FIRST, then postStats returns and submits driver_done SECOND.
+            adapter.open(1)
+            releasePrefetch.countDown()
+
+            val weekReady = awaitValue(seconds = 3) {
+                adapter.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("order B (transport_ended then driver_done) published visible This week", weekReady)
+            assertEquals("order B kept This week period", 1, weekReady!!.period)
+            assertEquals("order B loaded 6 figures", 6, weekReady.view!!.figures.size)
+            assertNull("order B stamped no error", weekReady.words)
+            assertEquals(listOf("transport_ended", "driver_done_next"), terminalOrder.toList())
+        } finally {
+            releasePrefetch.countDown()
+            transportEndedDone.countDown()
+            adapter?.shutdown()
+            graph.nexus?.listening?.shutdown()
+            graph.nexus?.stop()
+            File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
         }
     }
 

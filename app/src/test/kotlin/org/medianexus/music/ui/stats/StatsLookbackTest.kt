@@ -952,11 +952,23 @@ class StatsLookbackTest {
                 }
             }
         }
+        // Prove the layout diagnosis directly: wait for the ready view to publish to state BEFORE
+        // the first measureAndLayoutForTest(), assert status/period/starts/figure count, then
+        // run settle() (measureAndLayoutForTest) on the same root and verify semantics.
+        val published = found("ready legacy overview state published before measure") {
+            frames(100)
+            ui.graph.nexus!!.listening.state.value.takeIf { it.status == "ready" && it.view != null }
+        }
+        assertEquals("ready", published.status)
+        assertEquals(0, published.period)
+        assertEquals(12L, published.view!!.starts)
+        assertEquals(4, published.view!!.figures.size)
+
         val all = found(
             "legacy overview page with 'minutes listened' and 'About'",
             diag = { seenWords(controller.get()) },
         ) {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "minutes listened" in words(n) } && it.any { n -> words(n) == "About" } }
@@ -1046,7 +1058,7 @@ class StatsLookbackTest {
                 "shot ${shot.name} containing '${shot.expectText}'",
                 diag = { seenWords(controller.get()) },
             ) {
-                frames(150)
+                settle(controller.get(), 150)
                 val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
                 nodes(root).takeIf { list -> list.any { shot.expectText in words(it) || shot.expectText in descriptions(it) } }
             }

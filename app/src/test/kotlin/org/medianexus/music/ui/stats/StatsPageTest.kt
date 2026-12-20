@@ -160,6 +160,14 @@ class StatsPageTest {
 
     private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
+    /** Robolectric does not drive Android's ViewRootImpl traversal on post-mount Compose
+     *  requestLayout() calls, so Compose tests run measureAndLayoutForTest() after frames()
+     *  (matching StatsLookbackTest, ShellRotationTest, RequestsLargeTextTest, etc.). */
+    private fun settle(activity: ComponentActivity, millis: Long = 100) {
+        frames(millis)
+        composeRoot(activity.window.decorView)?.measureAndLayoutForTest()
+    }
+
     private fun <T : Any> found(what: String, seconds: Long = 15, diag: () -> String = { "" }, look: () -> T?): T = runBlocking {
         withTimeoutOrNull(seconds * 1_000) {
             var got = look()
@@ -363,8 +371,20 @@ class StatsPageTest {
                 }
             }
         }
-        val all = found("stats page with matched library") {
+        // Prove the layout diagnosis directly: capture the published ready state BEFORE the first
+        // measureAndLayoutForTest(), assert status/period/starts/figure count, then settle() and
+        // assert semantics on that same root.
+        val published = found("ready legacy overview state published before measure") {
             frames(100)
+            ui.graph.nexus!!.listening.state.value.takeIf { it.status == "ready" && it.view != null }
+        }
+        assertEquals("ready", published.status)
+        assertEquals(0, published.period)
+        assertEquals(12L, published.view!!.starts)
+        assertEquals(4, published.view!!.figures.size)
+
+        val all = found("stats page with matched library") {
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "3:41" in words(n) } && it.any { n -> words(n) == "About" } }
@@ -442,7 +462,7 @@ class StatsPageTest {
             }
         }
         found("initial figures and partial cap notice loaded") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
@@ -451,7 +471,7 @@ class StatsPageTest {
         fixture.failNext.set(true)
         fixture.ui.graph.nexus!!.listening.refresh(force = true)
         val all = found("refresh error replaces partial cap notice above figures") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
@@ -479,7 +499,7 @@ class StatsPageTest {
             }
         }
         val all = found("stats page at large type") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "Recorded Foghorn" in words(n) } && it.any { n -> StatsWords["about"] in words(n) } }
@@ -514,7 +534,7 @@ class StatsPageTest {
             }
         }
         val all = found("landscape figures loaded") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf {
@@ -585,7 +605,7 @@ class StatsPageTest {
             }
         }
         val all = found("genre tiles composed") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "Chamber Pop" in words(n) } && it.any { n -> "Removed Genre" in words(n) } }
@@ -614,7 +634,7 @@ class StatsPageTest {
             }
         }
         found("removed genre empty state") {
-            frames(100)
+            settle(genreController.get(), 100)
             val genreRoot = composeRoot(genreController.get().window.decorView)?.semanticsOwner?.rootSemanticsNode
                 ?: return@found null
             val texts = nodes(genreRoot).map(::words)
@@ -698,9 +718,9 @@ class StatsPageTest {
             }
             var lastDiag = ""
             found("initial matched song with heart, duration, playing highlight, and album", diag = { lastDiag }) {
-                frames(100)
+                settle(controller.get(), 100)
                 drainMatches()
-                frames(100)
+                settle(controller.get(), 100)
                 val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
                 val list = nodes(root)
                 val song = list.firstOrNull { "Recorded Foghorn" in words(it) && "3:41" in words(it) }
@@ -711,7 +731,7 @@ class StatsPageTest {
                 lastDiag = "song=${song != null} liked=$liked playing=$playing album=${album != null} albumReady=$albumReady covers=$coverRequests queued=${queued.size} words=${list.map(::words).filter(String::isNotBlank)}"
                 Unit.takeIf { song != null && liked && playing && albumReady }
             }
-            frames(100)
+            settle(controller.get(), 100)
             val requestsBeforePlay = coverRequests.toList()
 
             // A new play arrives while Your stats stays open: overview updates from 7 starts to 8 starts
@@ -729,7 +749,7 @@ class StatsPageTest {
             // Wait until the real LBQ projection delivers the updated 8-starts view to Compose
             // while the background library rematch is still queued on `controlled`.
             found("updated 8 starts view arrived with rematch still pending") {
-                frames(100)
+                settle(controller.get(), 100)
                 val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
                 val list = nodes(root)
                 Unit.takeIf { queued.isNotEmpty() && list.any { "Recorded Foghorn" in words(it) && "8 starts" in words(it) } }
@@ -758,7 +778,7 @@ class StatsPageTest {
             assertEquals("covers must not restart while rematching", requestsBeforePlay, coverRequests.toList())
 
             drainMatches()
-            frames(100)
+            settle(controller.get(), 100)
             val rootAfter = checkNotNull(composeRoot(controller.get().window.decorView)).semanticsOwner.rootSemanticsNode
             val allAfter = nodes(rootAfter)
             val songAfter = allAfter.firstOrNull { "Recorded Foghorn" in words(it) }
@@ -853,7 +873,7 @@ class StatsPageTest {
             }
         }
         val allTimeNodes = found("all-time matched songs") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "3:15" in words(n) } && it.any { n -> "3:41" in words(n) } }
@@ -869,7 +889,7 @@ class StatsPageTest {
         // Switch to Today (period 0) and tap rank #1 ("Recorded Foghorn").
         allTimeNodes.first { words(it) == StatsWords.periods[0] }.config[SemanticsActions.OnClick].action!!.invoke()
         val todayNodes = found("today matched songs") {
-            frames(100)
+            settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
             list.takeIf { it.any { n -> "3:41" in words(n) } }
