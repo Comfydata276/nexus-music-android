@@ -2594,6 +2594,16 @@ mod tests {
                 })).unwrap();
                 assert_ne!(restored["generation"], open["generation"]);
                 assert_eq!(effect(&restored, "show")["browse"], 0);
+
+                // After A → B → A the old tap carries a live sample matching A again.
+                // Core already rejects the old generation. Take out the calendar so
+                // an otherwise invisible rewrite by the bridge can be detected.
+                let slot = registry().lock().unwrap().lookup(owner).unwrap();
+                let calendar = slot.state.lock().unwrap().calendar.take().unwrap();
+                let stale = stats_step_json(boundary.clone()).unwrap();
+                assert_eq!(stale, envelope_allowed(owner, source, restored["generation"].as_u64().unwrap(), false, vec![]));
+                let overwritten = slot.state.lock().unwrap().calendar.replace(calendar);
+                assert!(overwritten.is_none(), "a stale month tap must not install a calendar");
             }
             match index {
                 0 => boundary["live"] = live_day(period, now + 86_400_000, 600),

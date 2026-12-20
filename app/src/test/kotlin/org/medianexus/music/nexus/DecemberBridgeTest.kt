@@ -42,6 +42,7 @@ import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.DatabasesClosed
 import org.medianexus.music.Graph
+import org.medianexus.music.core.Core
 import org.medianexus.music.graph
 import org.medianexus.music.store.SecretBox
 import org.robolectric.RobolectricTestRunner
@@ -540,6 +541,44 @@ class DecemberBridgeTest {
         assertTrue("entry shown before shutdown", listening.decemberEntry.value.shown)
         listening.shutdown()
         assertFalse("shutdown() must clear decemberEntry", listening.decemberEntry.value.shown)
+    }
+
+    @Test
+    fun openingDecemberAfterAMonthTurnStartsWithBrowseZero() {
+        val (_, listening) = signedInDecember()
+        listening.open(4) // Three months, ending in January 2027.
+        val stats = waitFor("three-month chart") {
+            listening.state.value.takeIf { it.status == "ready" && it.view != null }
+        }
+        val previous = checkNotNull(stats.view!!.habits.first().previous)
+        listening.chooseMonth(stats, previous.token)
+        val turned = waitFor("previous month displayed") {
+            listening.state.value.takeIf { it.browse == 1L }
+        }
+        assertEquals(stats.generation, turned.generation)
+
+        listening.openDecember()
+        val december = waitFor("December after the month turn") {
+            listening.decemberState.value.takeIf { it.status == "ready" && !it.withdrawn }
+        }
+        assertEquals(turned.owner, december.owner)
+        assertEquals(turned.source, december.source)
+        assertTrue(december.generation > turned.generation)
+        assertEquals(JsonPrimitive("ready"), december.viewJson?.get("status"))
+
+        // DecemberScreenState has no browse field. Re-emit the same native show at
+        // the same candidate revision to inspect the stamp without changing pages.
+        val out = Core.nexusStats(buildJsonObject {
+            put("step", "candidates")
+            put("owner", december.owner)
+            put("source", december.source)
+            put("revision", december.revision)
+        }).jsonObject
+        val show = out.getValue("effects").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("show"), show["kind"])
+        assertEquals(JsonPrimitive(december.generation), show["generation"])
+        assertEquals(JsonPrimitive(december.sequence), show["sequence"])
+        assertEquals(JsonPrimitive(0L), show["browse"])
     }
 
     @Test
