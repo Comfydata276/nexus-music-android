@@ -15,12 +15,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -58,6 +60,7 @@ import org.medianexus.music.nexus.BackendStandIn
 import org.medianexus.music.nexus.HostFence
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.sync.QueueHere
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -242,7 +245,7 @@ class LeftPlaceServiceTest {
         }
     }
 
-    private fun signedInServiceWithSharingReady(): PlaybackService {
+    private fun signedInServiceWithSharingReady(held: CompletableDeferred<Unit>? = null): PlaybackService {
         val graph = app.graph
         graph.resumed.value = true
         graph.settings.update { it.copy(sync = true, linkMyDevices = true) }
@@ -277,7 +280,9 @@ class LeftPlaceServiceTest {
                 Thread.sleep(25)
             }
         }
-        val created = Robolectric.buildService(PlaybackService::class.java).create().get().also { service = it }
+        val controller = Robolectric.buildService(PlaybackService::class.java)
+        controller.get().holdingRestore = held
+        val created = controller.create().get().also { service = it }
         syncClockAndIdle()
         val account = checkNotNull(graph.accounts.state.value)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -600,6 +605,208 @@ class LeftPlaceServiceTest {
             "onMediaItemTransition must notify sharingQueue.songMovedOn() on MEDIA_ITEM_TRANSITION_REASON_AUTO",
             transition.contains("MEDIA_ITEM_TRANSITION_REASON_AUTO") && transition.contains("songMovedOn()"),
         )
+    }
+
+    private val headset = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+        "com.example.headset", 4_321, 10_124, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
+    )
+    private val account get() = checkNotNull(app.graph.accounts.state.value)
+    private val data get() = account.account.dirs.data
+
+    private fun until(what: String, done: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!done()) {
+            syncClockAndIdle()
+            check(System.nanoTime() < end) { what }
+            Thread.sleep(10)
+        }
+    }
+
+    private fun heldService(held: CompletableDeferred<Unit>, saved: Boolean = true): PlaybackService {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        shadowOf(app.packageManager).setPackagesForUid(10_124, headset.packageName)
+        val svc = signedInServiceWithSharingReady(held)
+        assertTrue(svc.inside().player.queue.isEmpty)
+        if (saved) {
+            val files = account.queueFiles
+            app.graph.queueSaver.save(files, SavedQueue(listOf(songA, songB), listOf(0, 1), 1, 12.5), token = 71)
+            runBlocking { checkNotNull(app.graph.queueSaver.markLink(files, 71, "move", "pc") { true }) }
+        }
+        return svc
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestPlay(inside: PlaybackService.Inside) = with(inside) {
+        assertEquals(0, callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE))
+        callback.onPlaybackResumption(session, headset, true)
+    }
+
+    private fun checkpoint(svc: PlaybackService): SavedQueue {
+        ReflectionHelpers.callInstanceMethod<Unit>(svc, "save")
+        runBlocking { app.graph.queueSaver.flush() }
+        return olderRead(data)
+    }
+
+    @Test
+    fun coldPlayClaimsWhenCarriedAndPublishesTheOriginalPressTime() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val before = System.currentTimeMillis() / 1000
+        val request = requestPlay(inside)
+        val after = System.currentTimeMillis() / 1000
+        until("press and restore must be in different seconds") { System.currentTimeMillis() / 1000 > after }
+        assertFalse(request.isDone)
+        held.complete(Unit)
+        until("resumption reply") { request.isDone }
+        val answer = request.get()
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(saveStarted.poll())
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        inside.player.prepare()
+        inside.player.play()
+        assertTrue(inside.exo.playWhenReady)
+        assertNull(checkpoint(svc).taken)
+        val payload = checkNotNull(awaitWhileSyncingMain(saves, 7_000))
+        assertTrue((payload.getValue("claimed_at") as JsonPrimitive).long in before..after)
+        assertEquals(JsonPrimitive(songB.id), payload.getValue("queue").jsonObject["current"])
+        assertNotNull(olderRead(data).sharingClaim)
+    }
+
+    @Test
+    fun probingAndOvertakenPlayLeaveTheRestoredQueueWithThePc() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val probe = inside.callback.onPlaybackResumption(inside.session, headset, false)
+        val request = requestPlay(inside)
+        Choices.take()
+        held.complete(Unit)
+        until("both answers") { probe.isDone && request.isDone }
+        assertTrue(probe.get().mediaItems.isNotEmpty())
+        assertTrue(runCatching { request.get() }.exceptionOrNull()?.cause is UnsupportedOperationException)
+        val later = inside.callback.onPlaybackResumption(inside.session, headset, true)
+        until("second answer") { later.isDone }
+        val answer = later.get()
+        Choices.take() // even after staging, before Media3 hands the items back
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 250))
+    }
+
+    @Test
+    fun failedColdPlayMakesNoChoice() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held, saved = false)
+        val request = requestPlay(svc.inside())
+        held.complete(Unit)
+        until("empty queue reply") { request.isDone }
+        assertTrue(runCatching { request.get() }.exceptionOrNull()?.cause is UnsupportedOperationException)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 250))
+    }
+
+    @Test
+    fun aWorkerHeldUntilAfterHandOnCannotRestoreTheRetiredClaim() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val shared = checkNotNull(account.sharingQueue)
+        val step = checkNotNull(account.queueStep)
+        val here = checkNotNull(step.here)
+        val sending = ReflectionHelpers.getField<Mutex>(shared, "sending")
+        until("take the writer's turn") { sending.tryLock() }
+        val ids = AtomicLong()
+        ReflectionHelpers.setField(shared, "random", object : java.security.SecureRandom() {
+            override fun nextLong() = ids.incrementAndGet()
+        })
+        var observations = 0
+        try {
+            svc.inside().player.play(listOf(songA, songB), 0, "Harbour", playNow = false)
+            assertNull(checkpoint(svc).sharingClaim)
+            HostFence.retire(71)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                svc, "handOnLinkQueue", ReflectionHelpers.ClassParameter.from(String::class.java, "pc"),
+            )
+            until("hand-on completed") { ReflectionHelpers.getField<Any?>(svc, "linkMark") == null }
+            assertEquals("pc", olderRead(data).taken)
+            step.here = object : QueueHere by here {
+                override fun sharingState() = here.sharingState().also { observations++ }
+            }
+        } finally {
+            sending.unlock()
+        }
+        until("queued worker observed marked player") { observations > 0 }
+        shared.changed()
+        until("next turn after queued save") { observations > 1 }
+        val kept = checkpoint(svc)
+        assertFalse("sharing_claim" in rawPlace(data))
+        assertEquals("pc", kept.taken)
+        assertNull(kept.sharingClaim)
+        assertEquals("no new identity for a retired choice", 0L, ids.get())
+        assertNull(saveStarted.poll())
+        val stale = SavedSharingClaim(JsonObject(emptyMap()), 33uL, JsonObject(emptyMap()))
+        assertFalse(here.keepSharing(checkNotNull(here.sharingState()).revision, stale))
+        step.here = here
+        val inside = svc.inside()
+        assertEquals(0, inside.callback.onPlayerCommandRequest(inside.session, headset, Player.COMMAND_PLAY_PAUSE))
+        inside.player.play()
+        assertNotNull(awaitWhileSyncingMain(saves, 7_000))
+        val fresh = olderRead(data)
+        assertNull(fresh.taken)
+        assertNotNull(fresh.sharingClaim)
+    }
+
+    @Test
+    fun retirementWhileCreatingTheClaimStillStopsTheMainThreadWrite() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val shared = checkNotNull(account.sharingQueue)
+        val step = checkNotNull(account.queueStep)
+        val here = checkNotNull(step.here)
+        val minted = AtomicLong()
+        ReflectionHelpers.setField(shared, "random", object : java.security.SecureRandom() {
+            override fun nextLong(): Long {
+                HostFence.retire(72)
+                return minted.incrementAndGet()
+            }
+        })
+        var observedAfter = false
+        step.here = object : QueueHere by here {
+            override fun sharingState() = here.sharingState().also { observedAfter = minted.get() > 0 }
+        }
+        svc.inside().player.play(listOf(songA, songB), 0, "Harbour", playNow = false)
+        until("choice made before retirement") { minted.get() > 0 }
+        shared.changed()
+        until("worker passed the main-thread check") { observedAfter }
+        assertNull(checkpoint(svc).sharingClaim)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+    }
+
+    @Test
+    fun aRestartWithTheOldCheckpointDoesNotSendItBeforeThePcReconnects() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held, saved = false)
+        val owner = checkNotNull(app.graph.nexus?.sharingSession?.value).owner
+        val pending = Core.nexusSharing(buildJsonObject {
+            put("step", "saved_queue")
+            put("work", buildJsonObject {
+                put("kind", "chose")
+                put("at", System.currentTimeMillis() / 1000 - 30)
+                put("revision", 0)
+            })
+        }).jsonObject
+        val claim = SavedSharingClaim(owner, 44uL, pending, app.graph.settings.value.syncOffs)
+        val old = SavedQueue(listOf(songA, songB), listOf(0, 1), 1, 12.5, taken = "pc", sharingClaim = claim)
+        app.graph.queueSaver.save(account.queueFiles, old)
+        runBlocking { app.graph.queueSaver.flush() }
+        assertEquals(claim, olderRead(data).sharingClaim)
+        held.complete(Unit)
+        until("restored taken queue") { !svc.inside().player.queue.isEmpty }
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 1_000))
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(olderRead(data).sharingClaim)
     }
 
     private companion object {
