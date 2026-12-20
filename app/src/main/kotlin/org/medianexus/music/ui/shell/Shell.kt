@@ -132,6 +132,11 @@ fun Shell(graph: Graph) {
             graph.toasts.show(org.medianexus.music.requests.RequestsWords["revoked"])
         }
     }
+    val decemberRevoked by (graph.nexus?.listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsStateWithLifecycle()
+    var seenDecemberRevoked by remember { mutableStateOf(decemberRevoked) }
+    LaunchedEffect(decemberRevoked) {
+        if (decemberRevoked != seenDecemberRevoked) { seenDecemberRevoked = decemberRevoked; navigator.removeDecember() }
+    }
 
     val upgrades by graph.requestsUpgrade.notices.collectAsStateWithLifecycle()
     val owner = account?.account?.key
@@ -231,7 +236,7 @@ private fun Pages(graph: Graph, navigator: Navigator) {
     val decorator = rememberSaveableStateHolderNavEntryDecorator<Place>()
     val provider = remember(graph, navigator) {
         { place: Place ->
-            NavEntry(place, contentKey = place.id) { Page(graph, navigator, it.route) }
+            NavEntry(place, contentKey = place.id) { Page(graph, navigator, it.route, it.id) }
         }
     }
     // Every tab's entries are kept, not only the one showing, so a tab's pages keep their
@@ -260,7 +265,7 @@ private fun slide(forward: Boolean): ContentTransform {
 }
 
 @Composable
-private fun Page(graph: Graph, navigator: Navigator, route: Route) {
+private fun Page(graph: Graph, navigator: Navigator, route: Route, placeId: Long = -1L) {
     when (route) {
         Route.Home -> HomePage()
         Route.Search -> SearchPage()
@@ -284,7 +289,7 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         Route.Radio -> org.medianexus.music.ui.lists.RadioPage()
         is Route.Mix -> org.medianexus.music.ui.mixes.MixPage(route)
         is Route.Stats -> org.medianexus.music.ui.stats.StatsPage(route)
-        Route.December -> org.medianexus.music.ui.stats.DecemberRoute(Route.December)
+        Route.December -> org.medianexus.music.ui.stats.DecemberRoute(Route.December, placeId = placeId)
         is Route.Downloaded -> org.medianexus.music.ui.downloads.DownloadedListPage(route)
         Route.Licences -> org.medianexus.music.ui.settings.LicencesPage(onBack = navigator::backPressed)
         // (The same for requests: requests/RequestsBuild.)

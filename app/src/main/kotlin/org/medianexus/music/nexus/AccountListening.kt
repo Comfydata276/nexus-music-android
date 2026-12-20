@@ -233,6 +233,12 @@ internal class AccountListening(
     private val decemberScreen = MutableStateFlow(DecemberScreenState())
     val decemberState: StateFlow<DecemberScreenState> = decemberScreen.asStateFlow()
 
+    private val decemberRevocations = MutableStateFlow(0L)
+    val decemberInvalidated: StateFlow<Long> = decemberRevocations.asStateFlow()
+    private val nextVisitId = java.util.concurrent.atomic.AtomicLong(1L)
+    fun newVisit(): Long = nextVisitId.getAndIncrement()
+    private fun invalidateDecemberRoute() { decemberRevocations.update { it + 1L } }
+
     private val sent = MutableStateFlow(0L)
     val uploads = sent.asStateFlow()
 
@@ -251,6 +257,8 @@ internal class AccountListening(
     private var activePeriod: Int? = null
     private var activeVisible: Boolean = false
     private var activeScope: AppScope? = null
+    private var activeVisit: Long = 0L
+    private var lastEligibleScope: AppScope? = null
     private var activeOwnerPerson: String? = null
     private var prefetchOwner: Long = 0L
     private var prefetchSource: Long = 0L
@@ -339,7 +347,7 @@ internal class AccountListening(
     private fun resetDecemberLocked(withdrawn: Boolean, sendReset: Boolean = false, keepScope: AppScope? = null): JsonObject? {
         val owner = activeOwner
         val source = activeSource
-        if (withdrawn) { activePage = null; activeScope = null; activeVisible = false }
+        if (withdrawn) { activePage = null; activeScope = null; activeVisible = false; activeVisit = 0L; invalidateDecemberRoute() }
         activeSequence = 0L
         decemberScreen.value = DecemberScreenState(
             owner = owner, source = source, generation = activeGeneration,
@@ -381,6 +389,7 @@ internal class AccountListening(
                 if (!stopped && decemberEntryToken == token && currentScope() == expectedScope) {
                     decemberEntryScope = if (next.shown) expectedScope else null
                     decemberEntryFlow.value = next
+                    if (!next.shown) invalidateDecemberRoute()
                 }
             }
         }
@@ -466,18 +475,18 @@ internal class AccountListening(
     }
 
     /** First visible open, resume, or period selection from `StatsPage`. Synchronous on caller. */
-    fun open(period: Int, candidates: StatsCandidates = latestCandidates) =
-        selectVisibleRoute("stats", period, false, candidates)
+    fun open(period: Int, candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("stats", period, false, candidates, visit)
 
     /** Opens a fresh December 2026 visit on the shared `ReadQueue` (unreachable until unit 2). */
-    fun openDecember(candidates: StatsCandidates = latestCandidates) =
-        selectVisibleRoute("december", null, true, candidates)
+    fun openDecember(candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("december", null, true, candidates, visit)
 
     /** Restores an already-open December 2026 visit after `hide()` without reviving an invalidated visit. */
-    fun restoreDecember(candidates: StatsCandidates = latestCandidates) =
-        selectVisibleRoute("december", null, false, candidates)
+    fun restoreDecember(candidates: StatsCandidates = latestCandidates, visit: Long = 0L) =
+        selectVisibleRoute("december", null, false, candidates, visit)
 
-    private fun selectVisibleRoute(page: String, period: Int?, openingVisit: Boolean, candidates: StatsCandidates) {
+    private fun selectVisibleRoute(page: String, period: Int?, openingVisit: Boolean, candidates: StatsCandidates, visit: Long = 0L) {
         if (stopped) return
         val machine = machineId()
         val scope = currentScope()
@@ -495,9 +504,12 @@ internal class AccountListening(
             }
             if (page == "stats" && !needAttach && activeVisible && activePage == "stats" &&
                 activeScope == scope && activePeriod == period && activeGeneration > 0L
-            ) return@synchronized null
+            ) {
+                if (visit != 0L) activeVisit = visit
+                return@synchronized null
+            }
             val shouldRestore = needAttach || !activeVisible || activeScope != scope || activePage != page
-            activeVisible = true; activePage = page; activePeriod = period; activeScope = scope
+            activeVisible = true; activePage = page; activePeriod = period; activeScope = scope; activeVisit = visit
             prefetchOwner = 0L; prefetchSource = 0L; prefetchScope = null
             if (page == "stats") {
                 decemberScreen.value = DecemberScreenState()
@@ -555,9 +567,11 @@ internal class AccountListening(
 
     /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
      *  any outstanding drivers for terminal completion. Also retires a prefetch-only owner. */
-    fun hide() {
-        disarmMidnight()
+    fun hide(visit: Long = 0L) {
+        var hid = false
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
+            hid = true
             if (activeOwner == 0L && prefetchOwner != 0L && prefetchSource != 0L) {
                 return@synchronized retirePrefetchLocked()
             }
@@ -574,6 +588,7 @@ internal class AccountListening(
                 }
             }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
         }
+        if (hid) disarmMidnight()
         out?.let { dispatchEffects(it) }
     }
 
@@ -588,11 +603,12 @@ internal class AccountListening(
     }
 
     /** Route disposed: detaches the subscriber synchronously while retaining driver terminals.
-     *  When [expectedPage] is set, ignores disposal of an outgoing route that has already been
-     *  replaced by another page during a navigation transition. */
-    fun leave(expectedPage: String? = null) {
+     *  When [visit] or [expectedPage] is set, ignores disposal of an outgoing route that no
+     *  longer owns the shared slot (e.g. predictive Back cancel or rapid Back/reopen). */
+    fun leave(expectedPage: String? = null, visit: Long = 0L) {
         var detached = false
         val out = synchronized(routeLock) {
+            if (visit != 0L && activeVisit != visit) return@synchronized null
             if (expectedPage != null && activePage != null && activePage != expectedPage) {
                 return@synchronized null
             }
@@ -606,6 +622,7 @@ internal class AccountListening(
             activePeriod = null
             activeVisible = false
             activeScope = null
+            activeVisit = 0L
             activeOwnerPerson = null
             rememberedFirstMs = null
             clearDisplayed()
@@ -700,6 +717,9 @@ internal class AccountListening(
         val scope = session?.scope
         val ineligibleEntry = session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback
         val out = synchronized(routeLock) {
+            val scopeChanged = lastEligibleScope != null && lastEligibleScope != scope
+            if (ineligibleEntry || scopeChanged) invalidateDecemberRoute()
+            lastEligibleScope = if (ineligibleEntry) null else scope
             if (ineligibleEntry || decemberEntryScope != scope) clearDecemberEntryLocked()
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             if (activeOwner == 0L || activeSource == 0L) {
@@ -1268,6 +1288,7 @@ internal class AccountListening(
     private fun resetAfterDelete(atLife: AppScope) {
         val resetOut = synchronized(routeLock) {
             rememberedFirstMs = null
+            invalidateDecemberRoute()
             if (activePage == "december") {
                 resetDecemberLocked(withdrawn = true, sendReset = true)
             } else {

@@ -13,9 +13,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.medianexus.music.R
 import org.medianexus.music.library.LibrarySnapshot
 import org.medianexus.music.net.*
@@ -71,14 +75,17 @@ internal fun DecemberRoute(
     viewOverride: DecemberView? = null,
     playlistsOverride: Map<String, Playlist>? = null,
     onPlay: ((songs: List<Song>, start: Int, context: String, source: String) -> Unit)? = null,
+    placeId: Long = -1L,
 ) {
     val ui = LocalUi.current
     val nexus = ui.graph.nexus
+    val visit = remember(nexus, placeId) { nexus?.listening?.newVisit() ?: 0L }
     val sessionFlow = remember(nexus) { nexus?.let { n -> n.appSession.map { it?.copy(checking = false) }.distinctUntilChanged() } }
     val session = sessionFlow?.collectAsStateWithLifecycle(initialValue = nexus?.appSession?.value?.copy(checking = false))?.value
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val resumeCount by ui.graph.resumeCount.collectAsStateWithLifecycle()
-    val visible = front && ui.navigator.visible.lastOrNull()?.route == route && !ui.nowPlaying
+    val isTop = ui.navigator.visible.lastOrNull()?.let { if (placeId >= 0L) it.id == placeId else it.route == route } == true
+    val visible = front && isTop && !ui.nowPlaying
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && session?.verified == true && !session.offline
     val screen = if (viewOverride == null) nexus?.listening?.decemberState?.collectAsStateWithLifecycle()?.value else null
 
@@ -102,18 +109,24 @@ internal fun DecemberRoute(
             if (nexus != null && visible) { nexus.recapWanted(Nexus.RecapDemand.DECEMBER); onDispose { nexus.recapUnwanted(Nexus.RecapDemand.DECEMBER) } }
             else onDispose {}
         }
-        DisposableEffect(nexus, route) { onDispose { nexus?.listening?.leave("december") } }
+        DisposableEffect(nexus, route) { onDispose { nexus?.listening?.leave("december", visit) } }
         LaunchedEffect(nexus, visible, session, held) {
             if (nexus == null) return@LaunchedEffect
-            if (!visible) { if (openedOnce) nexus.listening.hide(); return@LaunchedEffect }
+            if (!visible) { if (openedOnce) nexus.listening.hide(visit); return@LaunchedEffect }
             if (session == null || held) { nexus.listening.boundary(); return@LaunchedEffect }
-            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates) }
-            else nexus.listening.restoreDecember(candidates)
+            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates, visit) }
+            else nexus.listening.restoreDecember(candidates, visit)
+            val timer = flow { while (true) { delay(20_000); emit(Unit) } }
+            var first = true
+            merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
+                if (first) { first = false; return@collect }
+                if (ui.graph.interactive()) nexus.listening.refresh(force = false)
+            }
         }
         LaunchedEffect(resumeCount, visible) {
             if (nexus == null || resumeCount == 0L) return@LaunchedEffect
-            if (!visible) { if (openedOnce) nexus.listening.hide() }
-            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates)
+            if (!visible) { if (openedOnce) nexus.listening.hide(visit) }
+            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates, visit)
         }
         LaunchedEffect(openedOnce, screen?.withdrawn) { if (openedOnce && screen?.withdrawn == true) ui.navigator.removeDecember() }
     }
@@ -129,17 +142,28 @@ internal fun DecemberRoute(
             rows.filter { it.kind == DecemberView.TargetKind.ALBUM }.mapTo(HashSet()) { it.id },
         )
     }
+    val matchDispatcher = LocalStatsMatchDispatcher.current
+    val matchedSnap = remember { arrayOfNulls<LibrarySnapshot>(1) }
+    val matchedLib by produceState(DecemberLibrary(playlists = playlists), librarySnap, playlists, targetIds, matchDispatcher) {
+        val lib = if (librarySnap == null) DecemberLibrary(playlists = playlists)
+        else withContext(matchDispatcher) { matchStatsLibrary(librarySnap, playlists, targetIds.first, targetIds.second, targetIds.third) }
+        matchedSnap[0] = librarySnap
+        value = lib
+    }
     val liveLibrary: () -> DecemberLibrary = {
-        ui.account?.copy?.state?.value?.let { matchStatsLibrary(it, latestPlaylists, targetIds.first, targetIds.second, targetIds.third) }
-            ?: DecemberLibrary(playlists = latestPlaylists)
+        val snap = ui.account?.copy?.state?.value
+        when {
+            snap == null -> DecemberLibrary(playlists = latestPlaylists)
+            snap === matchedSnap[0] && latestPlaylists === matchedLib.playlists -> matchedLib
+            else -> matchStatsLibrary(snap, latestPlaylists, targetIds.first, targetIds.second, targetIds.third)
+        }
     }
     val likedSet = likedSongs()
     val marks = rememberDownloadMarks()
     val playback = paintedListPlayback()
-    val playableSongs = remember(view, librarySnap, playlists) {
-        val lib = liveLibrary()
+    val playableSongs = remember(view, matchedLib) {
         view.blocks.filterIsInstance<DecemberView.Block.Ranked>().filter { it.section == DecemberView.Section.SONGS }
-            .flatMap { it.rows }.mapNotNull { row -> row.target?.takeIf { it.kind == DecemberView.TargetKind.SONG }?.let { lib.songs[it.id] } }
+            .flatMap { it.rows }.mapNotNull { row -> row.target?.takeIf { it.kind == DecemberView.TargetKind.SONG }?.let { matchedLib.songs[it.id] } }
     }
     val rowFrom = remember(playback.from, playableSongs) {
         playback.from.placedOnPage(DECEMBER_SOURCE_KEY, playableSongs.size) { playableSongs[it].id }

@@ -257,6 +257,7 @@ internal fun StatsPage(
 
     val decemberEntry = if (viewOverride == null) nexus?.listening?.decemberEntry?.collectAsStateWithLifecycle()?.value else null
 
+    val visit = remember(nexus, route) { nexus?.listening?.newVisit() ?: 0L }
     if (viewOverride == null) {
         LaunchedEffect(candidates) { nexus?.listening?.updateCandidates(candidates) }
         DisposableEffect(nexus, visible) {
@@ -266,15 +267,15 @@ internal fun StatsPage(
         LaunchedEffect(nexus, scope, visible, held) {
             if (nexus != null && visible && scope != null && !held) nexus.listening.refreshDecemberEntry()
         }
-        DisposableEffect(nexus, route) { onDispose { nexus?.listening?.leave("stats") } }
+        DisposableEffect(nexus, route) { onDispose { nexus?.listening?.leave("stats", visit) } }
         // Restores a visible stats page after pause -> resume even if Compose missed the paused
         // edge (e.g. quick lock/unlock); when covered by Now Playing, hide() is a no-op (R-PS5F S1).
         LaunchedEffect(resumeCount, visible) {
             if (nexus == null || resumeCount == 0L) return@LaunchedEffect
             if (!visible) {
-                nexus.listening.hide()
+                nexus.listening.hide(visit)
             } else if (scope != null && capable && online && !held) {
-                nexus.listening.open(period, candidates)
+                nexus.listening.open(period, candidates, visit)
             }
         }
         // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
@@ -282,14 +283,14 @@ internal fun StatsPage(
         LaunchedEffect(session?.copy(checking = false), visible, period, held) {
             if (nexus == null) return@LaunchedEffect
             if (!visible) {
-                nexus.listening.hide()
+                nexus.listening.hide(visit)
                 return@LaunchedEffect
             }
             if (scope == null || !capable || !online || held) {
                 nexus.listening.boundary()
                 return@LaunchedEffect
             }
-            nexus.listening.open(period, candidates)
+            nexus.listening.open(period, candidates, visit)
             val timer = flow {
                 while (true) {
                     delay(20_000)
