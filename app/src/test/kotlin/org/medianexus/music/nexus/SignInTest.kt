@@ -148,7 +148,7 @@ class SignInTest {
                 else -> standIn.there(request)
             }
         }
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(20)) })
         val driver = nexus(graph)
         shown(driver) { it.notice != null }
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
@@ -157,7 +157,7 @@ class SignInTest {
             val found = kotlinx.coroutines.withTimeoutOrNull(8_000) {
                 var value = driver.recapStatus.value?.takeIf(matches)
                 while (value == null) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(20))
                     kotlinx.coroutines.delay(20)
                     value = driver.recapStatus.value?.takeIf(matches)
                 }
@@ -250,7 +250,7 @@ class SignInTest {
 
     private fun acceptedElsewhereIsSeen(graph: Graph, acceptedElsewhere: java.util.concurrent.atomic.AtomicBoolean,
         asks: java.util.concurrent.atomic.AtomicInteger, log: java.util.Queue<String>, paced: Boolean) {
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(20)) })
         val driver = nexus(graph)
         shown(driver) { it.notice != null }
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
@@ -259,7 +259,7 @@ class SignInTest {
             kotlinx.coroutines.withTimeoutOrNull(seconds * 1_000) {
                 var value = driver.recapStatus.value?.takeIf(matches)
                 while (value == null) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(20))
                     kotlinx.coroutines.delay(20)
                     value = driver.recapStatus.value?.takeIf(matches)
                 }
@@ -566,7 +566,7 @@ class SignInTest {
         until {
             val retired = graph.nexusKept.load()?.notes?.isEmpty() == true
             if (!retired && System.nanoTime() >= nextAccountTurn) {
-                nextAccountTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200)
+                nextAccountTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_000)
                 accountNetworkTurn(driver)
             }
             Unit.takeIf { retired }
@@ -1059,7 +1059,7 @@ class SignInTest {
         } else {
             // Not done: start the 10x clock only after the first post-delete reconciliation stats
             // look arrives, so post-cut hello + stats never race the 10 s reconciliation deadline.
-            clockRunning(after = rig.reconcileStatsArrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+            clockRunning(after = rig.reconcileStatsArrived, stepMs = 250L, sleepMs = 25L) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
         }
         val tookMs = (System.nanoTime() - began) / 1_000_000
         if (doesIt) println("SignInTest.spoiledDelete($how, done): ${tookMs} ms -> $result")
@@ -1244,7 +1244,7 @@ class SignInTest {
                 else -> standIn.there(request)
             }
         }
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(20)) })
         val driver = nexus(graph)
         shown(driver) { it.notice != null }
         driver.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
@@ -1253,7 +1253,7 @@ class SignInTest {
             withTimeout(8_000) {
                 var value = driver.recapStatus.value?.takeIf(matches)
                 while (value == null) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(20))
                     kotlinx.coroutines.delay(20)
                     value = driver.recapStatus.value?.takeIf(matches)
                 }
@@ -1285,14 +1285,16 @@ class SignInTest {
         assertFalse(graph.recording.recaps(offered.scope))
     }
 
-    /** P80: the line's clock runs (ten times real time) while `work` does, as it does on a phone,
-     *  so core's own checks and its reconciliation of a delete come due. When `after` is given,
-     *  the 10x clock waits for that latch (e.g. the delete arriving at the server) so pre-flight
-     *  handshakes keep core's real 22 s send budget instead of 2.2 s of wall time. */
+    /** P80: the line's clock runs at 1x real time while `work` does, as on a phone, so core's own
+     *  checks and reconciliation come due without compressing core's 10 s reconcile, 17 s hello,
+     *  18 s parked-reply, or 22 s app-call flight windows. When `after` is given, ticking waits
+     *  for that latch first. Pass a faster `stepMs`/`sleepMs` only after the in-flight handshake
+     *  has reached the server and a test deliberately expires a fixed window (e.g. not-done
+     *  reconciliation in `spoiledDelete`). */
     private fun <T> clockRunning(
         after: CountDownLatch? = null,
         stepMs: Long = 250L,
-        sleepMs: Long = 25L,
+        sleepMs: Long = 250L,
         work: suspend () -> T,
     ): T {
         val running = java.util.concurrent.atomic.AtomicBoolean(true)
@@ -1649,7 +1651,7 @@ class SignInTest {
         until {
             val retired = bgGraph.nexusKept.load()?.notes?.isEmpty() == true
             if (!retired && System.nanoTime() >= nextNoteTurn) {
-                nextNoteTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200)
+                nextNoteTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_000)
                 accountNetworkTurn(bgDriver)
             }
             Unit.takeIf { retired }
