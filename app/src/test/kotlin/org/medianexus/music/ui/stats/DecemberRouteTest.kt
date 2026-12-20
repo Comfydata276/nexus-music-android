@@ -144,6 +144,10 @@ class DecemberRouteTest {
     private val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
     private val controllers = mutableListOf<ActivityController<ComponentActivity>>()
     private val lookbackBodies = CopyOnWriteArrayList<JsonObject>()
+    private val standInErrors = AtomicInteger()
+    private val standInErrorLog = CopyOnWriteArrayList<String>()
+    @Volatile private var refreshPressedNs = 0L
+    @Volatile private var statsAtRefresh = 0
     @Volatile private var recording = "on"
     @Volatile private var life = 1L
     @Volatile private var change = 5L
@@ -244,7 +248,16 @@ class DecemberRouteTest {
             Thread.sleep(25)
         }
         val labels = nodes(activity).map(::nodeText).filter(String::isNotBlank).take(40)
-        throw AssertionError("timed out waiting for $what; labels=$labels")
+        val dec = app.graph.nexus?.listening?.decemberState?.value
+        val st = app.graph.nexus?.listening?.state?.value
+        val sinceRefreshMs = if (refreshPressedNs == 0L) -1L else (System.nanoTime() - refreshPressedNs) / 1_000_000L
+        val statsAfter = standIn.asked.count { it == "POST $STATS" } - statsAtRefresh
+        val fail = Nexus.lastFailure?.let { "${it.javaClass.simpleName}:${it.message}" }
+        throw AssertionError(
+            "timed out waiting for $what; labels=$labels; dec=${dec?.status}/g${dec?.generation}/s${dec?.sequence}/w=${dec?.withdrawn}; " +
+                "stats=${st?.status}/p${st?.period}/g${st?.generation}; sinceRefreshMs=$sinceRefreshMs; statsAfterRefresh=$statsAfter; " +
+                "standInErrors=${standInErrors.get()}(${standInErrorLog.toList()}); lastFailure=$fail; asked=${standIn.asked.toList()}",
+        )
     }
 
     private fun settleWorker(nexus: Nexus) {
@@ -283,47 +296,58 @@ class DecemberRouteTest {
         graph.front.value = true
         graph.resumed.value = true
         standIn.answer = { request ->
-            when (request.url.encodedPath) {
-                "/nexus/api/hello" -> helloWithDecember()
-                "/nexus/api/events/held" -> standIn.feature("history_open", life = life)
-                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice", life = life)
-                CHOICE -> {
-                    val word = CHOSEN.find(request.body!!.utf8())?.groupValues?.get(2).orEmpty()
-                    when (word) {
-                        "off" -> recording = "off"
-                        "on" -> recording = "on"
+            val resp = try {
+                when (request.url.encodedPath) {
+                    "/nexus/api/hello" -> helloWithDecember()
+                    "/nexus/api/events/held" -> standIn.feature("history_open", life = life)
+                    "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice", life = life)
+                    CHOICE -> {
+                        val word = CHOSEN.find(request.body!!.utf8())?.groupValues?.get(2).orEmpty()
+                        when (word) {
+                            "off" -> recording = "off"
+                            "on" -> recording = "on"
+                        }
+                        standIn.recapState(recording, life, recording == "on")
                     }
-                    standIn.recapState(recording, life, recording == "on")
-                }
-                STATS -> standIn.feature("stats", life = life, change = change)
-                LOOKBACK -> {
-                    val query = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("query").jsonObject
-                    lookbackBodies += query
-                    val rule = query["rule"]?.jsonPrimitive?.content
-                    val kind = when {
-                        rule == "heard_30s" -> "lookback_first_heard"
-                        statsEmptyToday -> "lookback_empty"
-                        else -> "lookback"
+                    STATS -> standIn.feature("stats", life = life, change = change)
+                    LOOKBACK -> {
+                        val query = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("query").jsonObject
+                        lookbackBodies += query
+                        val rule = query["rule"]?.jsonPrimitive?.content
+                        val kind = when {
+                            rule == "heard_30s" -> "lookback_first_heard"
+                            statsEmptyToday -> "lookback_empty"
+                            else -> "lookback"
+                        }
+                        val from = query["from_date"]?.jsonPrimitive?.content
+                        val day = if (from == "2026-12-01") "2026-12-08" else from ?: "2027-01-02"
+                        standIn.feature(kind, life = life, change = change, day = day)
                     }
-                    val from = query["from_date"]?.jsonPrimitive?.content
-                    val day = if (from == "2026-12-01") "2026-12-08" else from ?: "2027-01-02"
-                    standIn.feature(kind, life = life, change = change, day = day)
+                    SEND -> {
+                        val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                        standIn.feature("events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                    }
+                    "$SEND/recap" -> {
+                        val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                        standIn.feature("recap_events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                    }
+                    "/nexus/api/grant" -> standIn.feature("granted", life = life)
+                    "/nexus/api/delete-listening-data" -> {
+                        life += 1
+                        standIn.feature("signed_out", life = life)
+                    }
+                    else -> standIn.there(request)
                 }
-                SEND -> {
-                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
-                    standIn.feature("events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
-                }
-                "$SEND/recap" -> {
-                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
-                    standIn.feature("recap_events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
-                }
-                "/nexus/api/grant" -> standIn.feature("granted", life = life)
-                "/nexus/api/delete-listening-data" -> {
-                    life += 1
-                    standIn.feature("signed_out", life = life)
-                }
-                else -> standIn.there(request)
+            } catch (t: Throwable) {
+                standInErrors.incrementAndGet()
+                standInErrorLog += "${request.url.encodedPath}:${t.javaClass.simpleName}"
+                throw t
             }
+            if (resp.code != 200) {
+                standInErrors.incrementAndGet()
+                standInErrorLog += "${request.url.encodedPath}:${resp.code}"
+            }
+            resp
         }
         standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = checkNotNull(graph.nexus)
@@ -688,6 +712,8 @@ class DecemberRouteTest {
         val genBefore = listening.decemberState.value.generation
         val postsBefore = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
         change += 1
+        statsAtRefresh = standIn.asked.count { it == "POST $STATS" }
+        refreshPressedNs = System.nanoTime()
         val refreshBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
         refreshBtn.config[SemanticsActions.OnClick].action!!.invoke()
         waitUi(activity, 360, 640, "forced refresh heard_30s lookback") {
