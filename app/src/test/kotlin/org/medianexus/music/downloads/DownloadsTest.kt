@@ -3597,7 +3597,7 @@ class DownloadsTest {
     fun aSmallPlaylistRemovalSweepsTheTerminalFailedSongsParts() {
         val saved = savedForRemoval("s1")
         val failed = song("s2")
-        catalogue.failed(Failed(failed, "Network went away.", network = true))
+        catalogue.failed(Failed(failed, "The server refused it (HTTP 404).", network = false))
         val group = list("playlist:p1", listOf(saved, failed))
         catalogue.keep(group)
         val index = DefaultDownloadIndex(database, "acct")
