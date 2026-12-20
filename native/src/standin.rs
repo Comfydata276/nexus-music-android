@@ -282,10 +282,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                     .unwrap_or_else(|| LocalDate::from_ymd(2026, 12, 20).unwrap());
                 let starts = if empty { 0 } else { 4 };
                 let mut by_hour = [0u64; 24];
+                let mut by_hour_heard_ms = [0u64; 24];
                 let mut by_weekday = [0u64; 7];
+                let mut by_weekday_heard_ms = [0u64; 7];
                 if !empty {
                     by_hour[7] = starts;
+                    by_hour_heard_ms[7] = starts * 180_000;
                     by_weekday[6] = starts;
+                    by_weekday_heard_ms[6] = starts * 180_000;
                 }
                 let result = Lookback {
                     first_ms: (!empty).then_some(1_796_074_920_000),
@@ -333,16 +337,16 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                             album: String::new(), plays: 4, heard_ms: 720_000,
                         }]
                     },
-                    first_play: (!empty && rule == CountRule::Heard30s).then(|| FirstPlay {
+                    first_play: (!empty).then(|| FirstPlay {
                         song_id: "song-1".into(), title: "Harbour Fog".into(), artist: "Lantern Crew".into(),
                         album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
                         local_date: date, local_hour: 7, local_minute: 42, local_estimated: false,
                     }),
                     days: if empty { Vec::new() } else { vec![DayTotal { date, plays: 4, heard_ms: 720_000 }] },
                     by_hour_plays: by_hour,
-                    by_hour_heard_ms: [0; 24],
+                    by_hour_heard_ms,
                     by_weekday_plays: by_weekday,
-                    by_weekday_heard_ms: [0; 7],
+                    by_weekday_heard_ms,
                 };
                 Some(Reply::Done { result, receipt: receipt(&given, count)? })
             })()),

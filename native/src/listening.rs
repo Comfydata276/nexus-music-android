@@ -1877,9 +1877,15 @@ mod tests {
         use nexus_core::nexus::events::lookback;
         let date = lookback::LocalDate::parse(day).unwrap();
         let mut by_hour = [0u64; 24];
-        by_hour[7] = starts;
+        let mut by_hour_heard_ms = [0u64; 24];
         let mut by_weekday = [0u64; 7];
-        by_weekday[6] = starts;
+        let mut by_weekday_heard_ms = [0u64; 7];
+        if starts > 0 {
+            by_hour[7] = starts;
+            by_hour_heard_ms[7] = starts * 180_000;
+            by_weekday[6] = starts;
+            by_weekday_heard_ms[6] = starts * 180_000;
+        }
         lookback::Lookback {
             first_ms: Some(1_796_074_920_000),
             rule,
@@ -1889,7 +1895,7 @@ mod tests {
             short_heard: 0,
             unknown_heard: 0,
             unreadable_rows_scanned: 0,
-            fallback_local_plays: if starts == 0 { 1 } else { 0 },
+            fallback_local_plays: 0,
             estimated_offset_min: None,
             unique_songs: if starts > 0 { 1 } else { 0 },
             unique_artists: if starts > 0 { 1 } else { 0 },
@@ -1921,16 +1927,16 @@ mod tests {
                     album: String::new(), plays: starts, heard_ms: starts * 180_000,
                 }]
             } else { Vec::new() },
-            first_play: (starts > 0 && rule == lookback::CountRule::Heard30s).then(|| lookback::FirstPlay {
+            first_play: (starts > 0).then(|| lookback::FirstPlay {
                 song_id: "song-1".into(), title: "Harbour Fog".into(), artist: "Lantern Crew".into(),
                 album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
                 local_date: date, local_hour: 7, local_minute: 42, local_estimated: false,
             }),
             days: if starts > 0 { vec![lookback::DayTotal { date, plays: starts, heard_ms: starts * 180_000 }] } else { Vec::new() },
             by_hour_plays: by_hour,
-            by_hour_heard_ms: [0; 24],
+            by_hour_heard_ms,
             by_weekday_plays: by_weekday,
-            by_weekday_heard_ms: [0; 7],
+            by_weekday_heard_ms,
         }
     }
 
