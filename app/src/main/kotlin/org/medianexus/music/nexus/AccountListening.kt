@@ -221,6 +221,7 @@ internal class AccountListening(
     private var activeOwner: Long = 0L
     private var activeSource: Long = 0L
     private var activeGeneration: Long = 0L
+    private var activeSequence: Long = 0L
     private var activePeriod: Int? = null
     private var activeVisible: Boolean = false
     private var activeScope: AppScope? = null
@@ -279,6 +280,7 @@ internal class AccountListening(
         }).jsonObject
 
     private fun clearDisplayed(keepFirstForScope: AppScope? = null) {
+        activeSequence = 0L
         val keptFirst = rememberedFirstMs?.takeIf { it.first == keepFirstForScope }?.second
         screenState.value = StatsScreenState(
             owner = activeOwner,
@@ -885,23 +887,35 @@ internal class AccountListening(
         if (out != null) dispatchEffects(out)
     }
 
+    private data class ShowSnapshot(
+        val scope: AppScope?,
+        val period: Int,
+        val rev: Long,
+        val cands: StatsCandidates,
+    )
+
     private fun handleShow(owner: Long, source: Long, generation: Long, sequence: Long, status: String) {
-        val matchesRoute = synchronized(routeLock) {
-            activeVisible && activeOwner == owner && activeSource == source && activeGeneration == generation
-        }
-        if (!matchesRoute) return
-        if (status == "cleared") {
-            synchronized(routeLock) {
-                if (activeOwner == owner && activeSource == source && activeGeneration == generation) {
-                    clearDisplayed(keepFirstForScope = currentScope())
-                }
+        val snap = synchronized(routeLock) {
+            if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation || sequence < activeSequence) {
+                return@synchronized null
             }
-            return
-        }
-        val rev = synchronized(routeLock) { activeCandidatesRev }
-        val cands = latestCandidates
-        val period = synchronized(routeLock) { activePeriod } ?: return
-        val scope = currentScope()
+            if (status == "cleared") {
+                clearDisplayed(keepFirstForScope = currentScope())
+                activeSequence = sequence
+                return@synchronized null
+            }
+            val period = activePeriod ?: return@synchronized null
+            ShowSnapshot(
+                scope = activeScope ?: currentScope(),
+                period = period,
+                rev = activeCandidatesRev,
+                cands = latestCandidates,
+            )
+        } ?: return
+        val scope = snap.scope
+        val period = snap.period
+        val rev = snap.rev
+        val cands = snap.cands
 
         workers.launch(Dispatchers.Default) {
             val cal = calendar()
@@ -993,7 +1007,18 @@ internal class AccountListening(
 
             val publish = {
                 synchronized(routeLock) {
-                    if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation) return@synchronized
+                    if (
+                        !activeVisible ||
+                        activeOwner != owner ||
+                        activeSource != source ||
+                        activeGeneration != generation ||
+                        activeScope != scope ||
+                        currentScope() != scope ||
+                        activePeriod != projPeriod ||
+                        activeCandidatesRev != rev ||
+                        sequence < activeSequence
+                    ) return@synchronized
+                    activeSequence = sequence
                     if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
                     screenState.value = StatsScreenState(
                         owner = owner,
