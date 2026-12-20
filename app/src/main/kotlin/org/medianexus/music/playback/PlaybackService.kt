@@ -699,6 +699,20 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (Recovery.carriesOnWhenSwipedAway(confirmedCarInCharge())) return
+        if (Recovery.carriesOnWhenSwipedAway(graph.car.protection.value.awaitingConnectRead)) {
+            cancelPendingSwipeStop()
+            val generation = swipeStopGeneration
+            swipeStopCarWatch = scope.launch {
+                graph.car.protection.collect { car ->
+                    if (generation != swipeStopGeneration || car.awaitingConnectRead) return@collect
+                    cancelPendingSwipeStop()
+                    if (!Recovery.carriesOnWhenSwipedAway(confirmedCarInCharge())) {
+                        onTaskRemoved(rootIntent)
+                    }
+                }
+            }
+            return
+        }
         Choices.take()
         if (!BuildConfig.NEXUS_ONE_HOST) {
             graph.phoneLink?.detachLocal()
