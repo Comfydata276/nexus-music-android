@@ -8,6 +8,7 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
@@ -77,12 +78,15 @@ class DecemberViewTest {
             artists = mapOf("ar1" to Artist(id = "ar1", name = "Juniper Static", coverArt = "a1")))
         val played = mutableListOf<Triple<List<Song>, Int, String>>()
         val opened = mutableListOf<Route>()
-        val targets = decemberTargets(DecemberFixtures.several(), { library }, { songs, start, context -> played += Triple(songs, start, context) }, { opened += it })
+        val targets = decemberTargets(DecemberFixtures.several(), { library }, { songs, start, context -> played += Triple(songs, start, context) }, { opened += it },
+            songState = { song, start -> DecemberSongState(current = song.id == "s3" && start == 1) })
 
         val found = targets.resolve(Target(TargetKind.SONG, "s3"))
         assertNotNull("Hour Two is in the library", found)
         val hourTwo = found!!
         assertEquals("c3", hourTwo.cover)
+        assertEquals("the song itself, for the shared TrackRow", three, hourTwo.song)
+        assertTrue("its state asked at its place in its list (1)", hourTwo.state.current)
         hourTwo.run()
         assertEquals(listOf(Triple(listOf(one, three), 1, "Songs")), played)
         targets.resolve(Target(TargetKind.ARTIST, "ar1"))!!.run()

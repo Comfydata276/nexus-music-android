@@ -37,7 +37,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.graph
+import org.medianexus.music.net.Song
 import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.downloads.RowMark
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Navigator
 import org.medianexus.music.ui.shell.Ui
@@ -65,10 +67,21 @@ class DecemberPageTest {
     private val app = RuntimeEnvironment.getApplication()
     private val controllers = mutableListOf<ActivityController<ComponentActivity>>()
     private val runs = mutableListOf<String>()
-    /** Glass Lantern (s1) and Ambient are in the library; Hour Two and the artist are not. */
+    private val menus = mutableListOf<String>()
+    /** Glass Lantern (s1) and Ambient are in the library; Hour Two (s3) is too, but offline and
+     *  not on the phone, with no menu given; the artist and Night Drive are not in it. */
     private val targets = DecemberTargets { target ->
-        if (target.id == "s1" || target.id == "Ambient") DecemberRowAction("") { runs += target.id } else null
+        when (target.id) {
+            "s1" -> DecemberRowAction("", menu = { menus += "s1" }, song = Song(id = "s1", title = "Glass Lantern")) { runs += "s1" }
+            "s3" -> DecemberRowAction("", song = Song(id = "s3", title = "Hour Two"), state = DecemberSongState(mark = RowMark(unavailable = true))) { runs += "s3" }
+            "Ambient" -> DecemberRowAction("") { runs += "Ambient" }
+            else -> null
+        }
     }
+    /** The shared TrackRow's row node for a song: heard as its title, detail and count. */
+    private fun songRow(nodes: List<SemanticsNode>, title: String) =
+        nodes.firstOrNull { words(it).startsWith(title) && it.config.getOrNull(SemanticsProperties.ContentDescription) == null }
+    private fun actions(node: SemanticsNode) = node.config.getOrNull(SemanticsActions.CustomActions).orEmpty().map { it.label }
 
     @After fun stop() {
         for (controller in controllers) runCatching { controller.pause().stop().destroy() }
@@ -166,18 +179,25 @@ class DecemberPageTest {
             val (live, inert, genre) = listOf(name("Glass Lantern"), name("Night Drive"), name("Ambient"))
             assertEquals("$tag: rows with and without a cover line up", live.boundsInRoot.left, inert.boundsInRoot.left, 0.5f)
             assertTrue("$tag: Genres keep no cover slot", genre.boundsInRoot.left < live.boundsInRoot.left - 30f)
-            val count = texts.single { words(it) == "3 plays" }
+            val count = texts.single { words(it) == "6 plays" }
             whole(tag, count)
-            if (case.scale == 1.0f) assertTrue("$tag: count beside the name", count.boundsInRoot.left >= live.boundsInRoot.right && count.boundsInRoot.top < live.boundsInRoot.bottom)
-            if (case.scale == 2.0f) assertTrue("$tag: count below the name", count.boundsInRoot.top >= live.boundsInRoot.bottom - 0.5f)
+            if (case.scale == 1.0f) assertTrue("$tag: count beside the name", count.boundsInRoot.left >= genre.boundsInRoot.right && count.boundsInRoot.top < genre.boundsInRoot.bottom)
+            if (case.scale == 2.0f) assertTrue("$tag: count below the name", count.boundsInRoot.top >= genre.boundsInRoot.bottom - 0.5f)
+            val note = texts.single { words(it) == "3 plays" }
+            whole(tag, note)
+            assertTrue("$tag: a song's count is TrackRow's note, under its title", note.boundsInRoot.top >= live.boundsInRoot.bottom - 0.5f)
 
             val songs = view.blocks[1] as DecemberView.Block.Ranked
             val rows = merged(activity)
-            val playable = rows.single { said(it) == songs.rows[0].spoken }
+            val playable = songRow(rows, "Glass Lantern")
+            assertNotNull("$tag: a song in the library is the shared TrackRow", playable)
+            assertEquals("$tag: heard as on Your stats, no number", "Glass Lantern Juniper Static 3 plays", words(playable!!))
             val plain = rows.single { said(it) == songs.rows[1].spoken }
             // A song row is heard and chosen as a Your stats song row (TrackRow.kt:130-134): "Play", no role.
             assertEquals("$tag: a song in the library says Play", "Play", playable.config.getOrNull(SemanticsActions.OnClick)?.label)
             assertNull("$tag: as on Your stats, no button role", playable.config.getOrNull(SemanticsProperties.Role))
+            assertNotNull("$tag: its menu on a long press", playable.config.getOrNull(SemanticsActions.OnLongClick))
+            assertTrue("$tag: Add to queue, as everywhere", "Add to queue" in actions(playable))
             val genre = rows.single { said(it) == (view.blocks[3] as DecemberView.Block.Ranked).rows[0].spoken }
             assertEquals("$tag: another row in the library is a button", Role.Button, genre.config.getOrNull(SemanticsProperties.Role))
             assertNotNull("$tag: and can be chosen", genre.config.getOrNull(SemanticsActions.OnClick))
@@ -218,9 +238,12 @@ class DecemberPageTest {
         assertEquals(ready.title, said(heading))
         assertTrue("the summary is no stop", all.none { said(it).contains(ready.accessibleSummary) })
         val overview = ready.blocks[0] as DecemberView.Block.Overview
+        // Songs in the library speak as TrackRow does on Your stats (title, detail, count, status);
+        // every other row speaks core's line.
         val lines = listOf(overview.firstSong.spoken, DecemberFixtures.UNREADABLE, DecemberFixtures.days.spoken) +
             overview.figures.map { it.spoken } + overview.notes +
             ready.blocks.filterIsInstance<DecemberView.Block.Ranked>().flatMap { block -> block.rows.map { it.spoken } }
+                .filterNot { it.startsWith("Glass Lantern,") || it.startsWith("Hour Two,") }
         for (line in lines) assertEquals("heard once: $line", 1, all.count { said(it) == line })
         assertTrue("the first song's time only inside its card", all.none { said(it) == WHEN })
         val about = all.filter { node -> said(node).let { text -> DecemberFixtures.ABOUT.lines.all(text::contains) } }
@@ -228,9 +251,19 @@ class DecemberPageTest {
         assertNotNull("About can take the keyboard", about.single().config.getOrNull(SemanticsActions.RequestFocus))
 
         val songs = ready.blocks[1] as DecemberView.Block.Ranked
-        all.single { said(it) == songs.rows[0].spoken }.config[SemanticsActions.OnClick].action?.invoke()
+        val song = songRow(all, "Glass Lantern")
+        assertNotNull("the song row is the shared TrackRow", song)
+        assertEquals("heard once", 1, all.count { words(it) == words(song!!) })
+        song!!.config[SemanticsActions.OnClick].action?.invoke()
         assertEquals(listOf("s1"), runs)
-        val plain = all.single { said(it) == songs.rows[2].spoken }
+        song.config[SemanticsActions.OnLongClick].action?.invoke()
+        assertEquals("the song's menu on a long press", listOf("s1"), menus)
+        val offline = checkNotNull(songRow(all, "Hour Two")) { "the offline song is drawn" }
+        assertEquals("offline, not on the phone: said to be unavailable", "Unavailable", offline.config.getOrNull(SemanticsProperties.StateDescription))
+        assertNull("and cannot be played", offline.config.getOrNull(SemanticsActions.OnClick))
+        assertFalse("nor queued", "Add to queue" in actions(offline))
+        assertNull("nor a keyboard stop", offline.config.getOrNull(SemanticsActions.RequestFocus))
+        val plain = all.single { said(it) == songs.rows[1].spoken }
         assertNull("not in the library: no action", plain.config.getOrNull(SemanticsActions.OnClick))
         assertNull("not in the library: no keyboard stop", plain.config.getOrNull(SemanticsActions.RequestFocus))
     }
@@ -253,7 +286,7 @@ class DecemberPageTest {
             visited += focused?.let(::said).orEmpty()
             if (focused != null && DecemberFixtures.ABOUT.lines.all(said(focused)::contains)) closing = focused
         }
-        assertEquals(listOf("Back", "Refresh", songs.rows[0].spoken, genres.rows[0].spoken), visited.take(4))
+        assertEquals(listOf("Back", "Refresh", "Glass Lantern Juniper Static 3 plays", "More options for Glass Lantern", genres.rows[0].spoken), visited.take(5))
         val reached = checkNotNull(closing) { "the closing text was never reached: $visited" }
         assertTrue("the closing text in view: ${reached.boundsInRoot}", reached.boundsInRoot.top >= 0f &&
             reached.boundsInRoot.top < 640 * activity.resources.displayMetrics.density)

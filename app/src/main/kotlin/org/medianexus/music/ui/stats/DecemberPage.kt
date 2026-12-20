@@ -51,6 +51,7 @@ import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.downloads.RowMark
 import org.medianexus.music.ui.lists.LARGE_TYPE
 import org.medianexus.music.ui.parts.Cover
 import org.medianexus.music.ui.parts.CoverShape
@@ -64,9 +65,25 @@ import org.medianexus.music.ui.stats.DecemberView.Status
 import org.medianexus.music.ui.stats.DecemberView.TargetKind
 import org.medianexus.music.ui.theme.Theme
 
-/** What a December row does when chosen, the cover it shows and, for a song, its menu (long
- *  press, as on Your stats): found again at the tap. */
-internal class DecemberRowAction(val cover: String, val menu: (() -> Unit)? = null, val run: () -> Unit)
+/** What a December row does when chosen and the cover it shows; for a song in the library, the
+ *  song, its menu and the phone's own state of it, drawn by the shared TrackRow as on Your stats. */
+internal class DecemberRowAction(
+    val cover: String,
+    val menu: (() -> Unit)? = null,
+    val song: Song? = null,
+    val state: DecemberSongState = DecemberSongState(),
+    val run: () -> Unit,
+)
+
+/** What Your stats gives TrackRow beside the song (StatsPage.kt:524): filled by the caller. */
+internal class DecemberSongState(
+    val liked: Boolean = false,
+    /** This very row is what's playing (its list and place, as Your stats' `rowFrom.isRow`). */
+    val current: Boolean = false,
+    val paused: Boolean = false,
+    val mark: RowMark = RowMark.NONE,
+    val canQueue: (() -> Boolean)? = null,
+)
 
 /** Finds a row's live action by its core target, or null: the row is then plain text. */
 internal fun interface DecemberTargets {
@@ -90,6 +107,8 @@ internal fun decemberTargets(
     play: (songs: List<Song>, start: Int, context: String) -> Unit,
     open: (Route) -> Unit,
     menu: (Song) -> Unit = {},
+    /** The phone's own state of a song at its place (`start`, as given to [play]) in its list. */
+    songState: (song: Song, start: Int) -> DecemberSongState = { _, _ -> DecemberSongState() },
 ): DecemberTargets {
     val songLists = view.blocks.filterIsInstance<Block.Ranked>().filter { it.section == Section.SONGS }
     return DecemberTargets { target ->
