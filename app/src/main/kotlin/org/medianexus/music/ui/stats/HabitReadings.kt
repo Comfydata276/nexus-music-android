@@ -54,7 +54,7 @@ internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
         val inset = if (bars.size == 1) 0.dp else minOf(24.dp, ((maxWidth - minSize) / 2).coerceAtLeast(0.dp))
         val density = LocalDensity.current
         val width = constraints.maxWidth
-        // Pager measures only nearby pages. Reserve the tallest wrapped text up front,
+        // Reserve the tallest wrapped text up front,
         // rounding each side separately just as contentPadding and padding do.
         val height = remember(bars, style, measurer, width, density, inset) {
             with(density) {
@@ -67,6 +67,7 @@ internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
         }
         HorizontalPager(
             state = state,
+            beyondViewportPageCount = bars.lastIndex,
             modifier = Modifier.fillMaxWidth().height(height).semantics {
                 collectionInfo = CollectionInfo(rowCount = 1, columnCount = bars.size)
             },

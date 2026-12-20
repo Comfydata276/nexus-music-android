@@ -35,7 +35,6 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.isTraversalGroup
@@ -119,12 +118,13 @@ private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (Str
     }
     LaunchedEffect(previous != null, next != null) { transfer?.requestFocus() }
 
+    // The first missing label is pinned to a real core answer by disabledMonthLabelsMatchBothDirectionsFromCore.
     val prevMemo = remember { LabelMemo("Previous month") }.apply { if (previous != null) text = previous.label }
     val nextMemo = remember { LabelMemo("Next month") }.apply { if (next != null) text = next.label }
     Layout(
         content = {
-            if (previous != null) MonthLinkButton(previous, onMonth, target(back)) else MonthLinkMeasureSlot(prevMemo.text)
-            if (next != null) MonthLinkButton(next, onMonth, target(forward)) else MonthLinkMeasureSlot(nextMemo.text)
+            MonthLinkButton(previous, prevMemo.text, onMonth, target(back))
+            MonthLinkButton(next, nextMemo.text, onMonth, target(forward))
         },
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
     ) { measurables, constraints ->
@@ -138,7 +138,6 @@ private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (Str
         val placed = layoutMonthButtons(
             width.toFloat(), prevP.width.toFloat(), prevP.height.toFloat(),
             nextP.width.toFloat(), nextP.height.toFloat(), gapPx.toFloat(), minPx.toFloat(),
-            showPrevious = previous != null, showNext = next != null,
         )
         layout(width, placed.totalHeight.roundToInt()) {
             placed.previous?.let { r -> prevP.placeRelative(r.left.roundToInt(), (r.top + (r.height - prevP.height) / 2f).roundToInt()) }
@@ -148,25 +147,16 @@ private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (Str
 }
 
 @Composable
-private fun MonthLinkMeasureSlot(label: String) {
-    Box(
-        Modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
-            .clearAndSetSemantics {},
-        contentAlignment = Alignment.Center,
-    ) { BasicText(label, style = Theme.type.button) }
-}
-
-@Composable
-private fun MonthLinkButton(link: MonthLink, onMonth: (String) -> Unit, modifier: Modifier) {
+private fun MonthLinkButton(link: MonthLink?, label: String, onMonth: (String) -> Unit, modifier: Modifier) {
     val shape = RoundedCornerShape(Theme.dimens.radius)
     Box(
         modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
             .clip(shape).background(Theme.colors.raised).border(1.dp, Theme.colors.line, shape)
-            .clickable(role = Role.Button, onClick = { onMonth(link.token) }).padding(horizontal = 14.dp, vertical = 10.dp),
+            .clickable(enabled = link != null, role = Role.Button) { link?.let { onMonth(it.token) } }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        BasicText(link.label, style = Theme.type.button.copy(color = Theme.colors.text))
+        BasicText(label, style = Theme.type.button.copy(color = if (link == null) Theme.colors.muted else Theme.colors.text))
     }
 }
 
