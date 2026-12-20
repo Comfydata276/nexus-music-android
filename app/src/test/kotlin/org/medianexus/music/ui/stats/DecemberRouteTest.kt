@@ -29,6 +29,7 @@ import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -1034,5 +1035,119 @@ class DecemberRouteTest {
             "new December visit must not show Error from old visit's failed read",
             nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") },
         )
+    }
+
+    @Test
+    fun failedRefreshKeepsDecemberFiguresWithSingleNoticeWhileFirstLoadErrorStaysStandalone() {
+        val (nexus, listening) = signedInDecember()
+        val baseAnswer = checkNotNull(standIn.answer)
+        val failNextStats = AtomicBoolean(false)
+        standIn.answer = { request ->
+            if (request.url.encodedPath == STATS && failNextStats.compareAndSet(true, false)) {
+                MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+            } else {
+                baseAnswer(request)
+            }
+        }
+
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 640, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+
+        // (1) Failed FIRST load: standalone Error with no blocks and no About.
+        failNextStats.set(true)
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "first-load standalone Error") {
+            if (listening.decemberState.value.status != "error") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+        }
+        val firstErrNodes = nodes(activity)
+        assertNull(
+            "first-load Error must have no figures",
+            firstErrNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true },
+        )
+        assertFalse("first-load Error must have no About", firstErrNodes.any { nodeText(it).contains("About these figures") })
+
+        // (2) Successful upload refresh recovers from initial load Error to Ready with figures.
+        listening.eventsSent()
+        waitUi(activity, 360, 640, "December Ready after initial recovery") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        assertFalse("error absent when Ready", nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") })
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+
+        // (3) Failed background upload/tick refresh on Ready page: figures stay drawn, error words in notice slot once above them.
+        failNextStats.set(true)
+        listening.eventsSent()
+        waitUi(activity, 360, 640, "background refresh Error notice") {
+            if (listening.decemberState.value.status != "error") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+        }
+        val bgNodes = nodes(activity)
+        val bgFigures = bgNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        assertNotNull("failed background refresh must keep December figures drawn", bgFigures)
+        val bgErrors = bgNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+        assertEquals("error notice appears exactly once after failed background refresh", 1, bgErrors.size)
+        assertTrue("error notice sits above kept figures", bgErrors.single().boundsInRoot.bottom <= bgFigures!!.boundsInRoot.top + 1f)
+
+        // (4) Failed MANUAL Refresh on Ready page: figures still drawn, error notice still exactly once, spinner ends.
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        val seqBeforeManual = listening.decemberState.value.sequence
+        failNextStats.set(true)
+        val manualBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        manualBtn.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "manual refresh failed sequence advance") {
+            listening.decemberState.value.takeIf { it.status == "error" && it.sequence > seqBeforeManual }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        val manNodes = nodes(activity)
+        val manFigures = manNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        assertNotNull("failed manual refresh must keep December figures drawn", manFigures)
+        val manErrors = manNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+        assertEquals("error notice appears exactly once after failed manual refresh", 1, manErrors.size)
+        assertTrue("manual error notice sits above kept figures", manErrors.single().boundsInRoot.bottom <= manFigures!!.boundsInRoot.top + 1f)
+
+        // (5) Once the 300 ms Refresh spinner ends, a second manual Refresh succeeds, clears the error notice, and keeps figures.
+        change += 1
+        val statsBeforeRecover = standIn.asked.count { it == "POST $STATS" }
+        waitUi(activity, 360, 640, "Refresh spinner ends and manual refresh clears error notice") {
+            if (standIn.asked.count { it == "POST $STATS" } == statsBeforeRecover) {
+                nodes(activity).firstOrNull { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+                    ?.config?.get(SemanticsActions.OnClick)?.action?.invoke()
+            }
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            if (nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") }) return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        assertFalse("error notice cleared after successful refresh", nodes(activity).any { nodeText(it).contains("Couldn't get your December plays") })
+
+        // (6) Kept figures on error do NOT survive withdrawal/sign-out.
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        failNextStats.set(true)
+        listening.eventsSent()
+        waitUi(activity, 360, 640, "error with kept figures before sign-out") {
+            listening.decemberState.value.takeIf { it.status == "error" && it.viewJson != null }
+        }
+        listening.sessionChanged(null)
+        waitUi(activity, 360, 640, "withdrawn December popped after kept-figures error") {
+            ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Stats(0) }
+        }
+        assertEquals("cleared", listening.decemberState.value.status)
+        assertNull("kept figures cleared on sign-out withdrawal", listening.decemberState.value.viewJson)
     }
 }
