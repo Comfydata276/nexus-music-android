@@ -278,6 +278,8 @@ class RecapChoiceDriverTest {
         nexus.recapChoose(view.scope, RecapPress.SWITCH_OFF)
         found("Switch off told to the server") { chosen.takeIf { "off" in it } }
         found("the journal in the old form") { true.takeIf { !graph.recording.recaps(view.scope) } }
+        // The Off holds in memory at once (R-A2P round 2, item 1); its marker lands on the writer.
+        found("the off marker on disk") { true.takeIf { File(folder, "off.json").isFile && !File(folder, "switch.json").exists() } }
         assertTrue(File(folder, "off.json").isFile)
         assertFalse(File(folder, "switch.json").exists())
         val kept = segments(folder)
