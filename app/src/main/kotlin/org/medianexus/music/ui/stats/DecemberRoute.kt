@@ -89,7 +89,10 @@ internal fun DecemberRoute(
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && session?.verified == true && !session.offline
     val screen = if (viewOverride == null) nexus?.listening?.decemberState?.collectAsStateWithLifecycle()?.value else null
 
-    val playlists = playlistsOverride ?: if (visible) rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id } else emptyMap()
+    val playlistsFeed = if (playlistsOverride == null && visible) rememberPageFeed("playlists") { it.playlists() } else null
+    val playlists = remember(playlistsOverride, playlistsFeed?.value) {
+        playlistsOverride ?: playlistsFeed?.value.orEmpty().associateBy { it.id }
+    }
     val latestPlaylists by rememberUpdatedState(playlists)
     val librarySnap = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
     val candidates = remember(librarySnap, playlists) {
@@ -114,8 +117,8 @@ internal fun DecemberRoute(
             if (nexus == null) return@LaunchedEffect
             if (!visible) { if (openedOnce) nexus.listening.hide(visit); return@LaunchedEffect }
             if (session == null || held) { nexus.listening.boundary(); return@LaunchedEffect }
-            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates, visit) }
-            else nexus.listening.restoreDecember(candidates, visit)
+            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates, visit, placeId) }
+            else nexus.listening.restoreDecember(candidates, visit, placeId)
             val timer = flow { while (true) { delay(20_000); emit(Unit) } }
             var first = true
             merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
@@ -126,7 +129,7 @@ internal fun DecemberRoute(
         LaunchedEffect(resumeCount, visible) {
             if (nexus == null || resumeCount == 0L) return@LaunchedEffect
             if (!visible) { if (openedOnce) nexus.listening.hide(visit) }
-            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates, visit)
+            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates, visit, placeId)
         }
         LaunchedEffect(openedOnce, screen?.withdrawn) { if (openedOnce && screen?.withdrawn == true) ui.navigator.removeDecember() }
     }
@@ -152,10 +155,12 @@ internal fun DecemberRoute(
     }
     val liveLibrary: () -> DecemberLibrary = {
         val snap = ui.account?.copy?.state?.value
+        val livePlaylists = playlistsFeed?.value?.associateBy { it.id } ?: latestPlaylists
         when {
-            snap == null -> DecemberLibrary(playlists = latestPlaylists)
-            snap === matchedSnap[0] && latestPlaylists === matchedLib.playlists -> matchedLib
-            else -> matchStatsLibrary(snap, latestPlaylists, targetIds.first, targetIds.second, targetIds.third)
+            snap == null -> DecemberLibrary(playlists = livePlaylists)
+            snap === matchedSnap[0] && livePlaylists === matchedLib.playlists -> matchedLib
+            snap === matchedSnap[0] -> DecemberLibrary(matchedLib.songs, matchedLib.artists, matchedLib.albums, livePlaylists)
+            else -> matchStatsLibrary(snap, livePlaylists, targetIds.first, targetIds.second, targetIds.third)
         }
     }
     val likedSet = likedSongs()
@@ -169,7 +174,7 @@ internal fun DecemberRoute(
         playback.from.placedOnPage(DECEMBER_SOURCE_KEY, playableSongs.size) { playableSongs[it].id }
     }
     val targets = decemberTargets(
-        view = view, library = liveLibrary,
+        view = view, render = matchedLib, library = liveLibrary,
         play = { songs, start, ctx -> if (onPlay != null) onPlay(songs, start, ctx, DECEMBER_SOURCE_KEY) else ui.play(songs, start, ctx, DECEMBER_SOURCE_KEY) },
         open = { ui.open(it) }, menu = { ui.menu = SongMenu(it) },
         songState = { song, start ->

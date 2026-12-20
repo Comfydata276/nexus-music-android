@@ -189,10 +189,11 @@ class Navigator private constructor(saved: Saved?) {
     }
 
     /** Pop withdrawn December routes from every tab without calling [pressed]. */
-    fun removeDecember(): Boolean {
-        val moved = visible.lastOrNull()?.route == Route.December
+    fun removeDecember(keepId: Long = -1L): Boolean {
+        val top = visible.lastOrNull()
+        val moved = top?.route == Route.December && top.id != keepId
         if (moved) motion = Motion.POP
-        stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December } }
+        stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December && it.id != keepId } }
         return moved
     }
 

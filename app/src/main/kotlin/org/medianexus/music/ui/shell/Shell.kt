@@ -132,10 +132,10 @@ fun Shell(graph: Graph) {
             graph.toasts.show(org.medianexus.music.requests.RequestsWords["revoked"])
         }
     }
-    val decemberRevoked by (graph.nexus?.listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsStateWithLifecycle()
-    var seenDecemberRevoked by remember { mutableStateOf(decemberRevoked) }
+    val decemberRevoked by (graph.nexus?.listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L to -1L) }).collectAsStateWithLifecycle()
+    var seenDecemberRevoked by remember { mutableStateOf(decemberRevoked.first) }
     LaunchedEffect(decemberRevoked) {
-        if (decemberRevoked != seenDecemberRevoked) { seenDecemberRevoked = decemberRevoked; navigator.removeDecember() }
+        if (decemberRevoked.first != seenDecemberRevoked) { seenDecemberRevoked = decemberRevoked.first; navigator.removeDecember(decemberRevoked.second) }
     }
 
     val upgrades by graph.requestsUpgrade.notices.collectAsStateWithLifecycle()
