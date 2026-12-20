@@ -1,6 +1,10 @@
 package org.medianexus.music.ui.stats
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Core's `DecemberView` (`core/src/nexus/events/december.rs` at the phone's pin), every field
@@ -66,8 +70,60 @@ internal data class DecemberView(
     companion object {
         /** Null when [view] is not a December view at all. Block kinds this phone does not know
          *  are left out; so is a block or row target of a kind it does not know. */
-        fun fromCoreJson(view: JsonObject): DecemberView? = DecemberView(
-            "", "", "", "", "", Status.LOADING, null, emptyList(), null, emptyList(), emptyList(), emptyList(), null, "",
-        )
+        fun fromCoreJson(view: JsonObject): DecemberView? {
+            val status = Status.entries.firstOrNull { it.name.lowercase() == text(view["status"]) } ?: return null
+            return DecemberView(
+                title = text(view["title"]) ?: return null,
+                subtitle = text(view["subtitle"]).orEmpty(),
+                ruleNote = text(view["rule_note"]).orEmpty(),
+                backLabel = text(view["back_label"]).orEmpty(),
+                refreshLabel = text(view["refresh_label"]).orEmpty(),
+                status = status,
+                statusMessage = text(view["status_message"]),
+                notices = texts(view["notices"]),
+                emptyMessage = text(view["empty_message"]),
+                emptyNotes = texts(view["empty_notes"]),
+                blocks = objects(view["blocks"]).mapNotNull(::block),
+                pendingSections = texts(view["pending_sections"]),
+                about = (view["about"] as? JsonObject)?.let { About(text(it["heading"]).orEmpty(), texts(it["lines"])) },
+                accessibleSummary = text(view["accessible_summary"]).orEmpty(),
+            )
+        }
+
+        private fun text(element: JsonElement?): String? = (element as? JsonPrimitive)?.contentOrNull
+        private fun texts(element: JsonElement?): List<String> = (element as? JsonArray).orEmpty().mapNotNull(::text)
+        private fun objects(element: JsonElement?): List<JsonObject> = (element as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        private inline fun <reified T : Enum<T>> kind(element: JsonElement?): T? =
+            enumValues<T>().firstOrNull { it.name.lowercase() == text(element) }
+
+        private fun block(block: JsonObject): Block? = when (text(block["kind"])) {
+            "overview" -> {
+                val song = block["first_song"] as? JsonObject
+                song?.let {
+                    Block.Overview(
+                        FirstSong(
+                            text(song["heading"]).orEmpty(), text(song["title"]).orEmpty(), text(song["artist"]),
+                            text(song["album"]), text(song["playlist"]), text(song["when"]).orEmpty(), text(song["spoken"]).orEmpty(),
+                        ),
+                        objects(block["figures"]).map { Figure(text(it["value"]), text(it["label"]).orEmpty(), text(it["spoken"]).orEmpty()) },
+                        texts(block["notes"]),
+                    )
+                }
+            }
+            "list" -> kind<Section>(block["section"])?.let { section ->
+                Block.Ranked(
+                    section, text(block["heading"]).orEmpty(), text(block["summary"]), text(block["note"]).orEmpty(),
+                    objects(block["rows"]).map { row ->
+                        val target = (row["target"] as? JsonObject)?.let { target ->
+                            kind<TargetKind>(target["kind"])?.let { Target(it, text(target["id"]).orEmpty()) }
+                        }
+                        Row(text(row["name"]).orEmpty(), text(row["detail"]).orEmpty(), text(row["count"]).orEmpty(), target, text(row["spoken"]).orEmpty())
+                    },
+                    texts(block["footnotes"]),
+                )
+            }
+            "days" -> Block.Days(text(block["heading"]).orEmpty(), texts(block["lines"]), texts(block["notes"]), text(block["spoken"]).orEmpty())
+            else -> null
+        }
     }
 }
