@@ -1148,4 +1148,128 @@ class StatsPageTest {
             uploadHeld.countDown()
         }
     }
+
+    /**
+     * PHONE-S5-FOLLOW Item A (R-PS5 round 2): returning to the foreground while Now Playing covers
+     * Your stats must send NO stats request; uncovering Now Playing and returning while visible must
+     * restore the page normally.
+     */
+    @Test
+    fun foregroundReturnBehindNowPlayingSendsNoStatsRequestAndVisibleReturnRestores() {
+        val graph = app.graph
+        val statsPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview(partial = null)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsPosts.incrementAndGet()
+                    standIn.feature("stats", life = 1L, change = 1L)
+                }
+                "/nexus/api/events/overview" -> {
+                    statsPosts.incrementAndGet()
+                    standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                }
+                "/nexus/api/events/lookback" -> {
+                    statsPosts.incrementAndGet()
+                    MockResponse.Builder().code(404).build()
+                }
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 13
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            // Phase 1: Visible Your stats loads initially.
+            found("initial Today ready") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+
+            // Phase 2: Cover Your stats with Now Playing, background, and return while still covered.
+            ui.nowPlaying = true
+            found("hidden while covered by Now Playing") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.status == "cleared" }
+            }
+            Thread.sleep(150)
+            settle(controller.get(), 50)
+            val postsWhileCovered = statsPosts.get()
+
+            graph.resumed.value = false
+            settle(controller.get(), 50)
+            Thread.sleep(100)
+            graph.resumed.value = true
+            repeat(6) {
+                Thread.sleep(60)
+                settle(controller.get(), 50)
+            }
+            assertEquals(
+                "Returning to foreground while Now Playing covers Your stats must send NO stats request",
+                postsWhileCovered,
+                statsPosts.get(),
+            )
+            assertEquals("State must stay cleared behind Now Playing", "cleared", nexus.listening.state.value.status)
+
+            // Phase 3: Uncover Now Playing -> Your stats restores and shows current figures.
+            ui.nowPlaying = false
+            found("restored after uncovering Now Playing") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertTrue("Uncovering Now Playing must send stats restore requests", statsPosts.get() > postsWhileCovered)
+
+            // Phase 4: Background and return while Your stats IS visible -> restores as today.
+            val postsBeforeVisibleBg = statsPosts.get()
+            graph.resumed.value = false
+            found("cleared when visible page backgrounds") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.status == "cleared" }
+            }
+            graph.resumed.value = true
+            found("restored when visible page returns to foreground") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertTrue("Foreground return while visible must restore stats", statsPosts.get() > postsBeforeVisibleBg)
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
 }
