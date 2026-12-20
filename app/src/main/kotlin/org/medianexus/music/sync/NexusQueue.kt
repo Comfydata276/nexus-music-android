@@ -1,5 +1,6 @@
 package org.medianexus.music.sync
 
+import androidx.media3.common.Player
 import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,9 +106,11 @@ internal class NexusQueue(
     }
 
     /** At the press. Numeric scope and claim bytes are attached on the worker. */
-    fun atPress(action: PlaybackPress, resuming: Boolean = false, at: Long = now(), tick: Long = elapsed()): Press? {
+    fun atPress(action: PlaybackPress, at: Long = now(), tick: Long = elapsed()): Press? {
         // Opening the saved profile can finish after Play. Only a cut-over worker can use the press.
-        if (!action.origin.local || !(resuming && profile.opening || profile.cutOver) || !enabled()) return null
+        val start = action.kind == PlaybackPress.Kind.Start ||
+            (action.kind as? PlaybackPress.Kind.Transport)?.command == Player.COMMAND_PLAY_PAUSE
+        if (!action.origin.local || !(start && profile.opening || profile.cutOver) || !enabled()) return null
         val session = nexus.sharingSession.value?.scope
         val revision = seen?.takeIf { it.scope == session }?.revision ?: ZERO
         return Press(action, at, tick, revision, sharingGeneration())
