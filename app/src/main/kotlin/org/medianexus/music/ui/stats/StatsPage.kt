@@ -500,9 +500,9 @@ internal fun StatsPage(
                     if (view.figures.isNotEmpty()) {
                         item(key = "figures") { Figures(view.figures, legacy = view.legacyOverview) }
                     }
-                    if (view.firstSong != null) {
-                        item(key = "first-song") { FirstSongLine(view.firstSong) }
-                    }
+                    // First song can arrive after the rankings. Keep its index even while
+                    // empty so Back restores the same row in both passes.
+                    item(key = "first-song") { view.firstSong?.let { FirstSongLine(it) } }
                 }
                 charts.forEachIndexed { index, chart ->
                     item(key = "habit/$index", contentType = "habit") {
