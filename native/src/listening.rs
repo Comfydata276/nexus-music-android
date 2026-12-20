@@ -1710,13 +1710,15 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     }
                     (Some(c), _) if c.page == "december" => {
                         let view_json = if status == Status::Cleared { Value::Null } else {
-                            let (phase, answer) = match (status, data) {
-                                (Status::Loading, _) => (december::ViewPhase::Loading, None),
-                                (Status::Ready, Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref())),
-                                _ => (december::ViewPhase::Failed, None),
+                            let (phase, answer, refresh_err) = match (status, data) {
+                                (Status::Loading, _) => (december::ViewPhase::Loading, None, false),
+                                (Status::Ready, Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref()), false),
+                                (Status::Error(_), Some(Data::December(ans))) => (december::ViewPhase::Ready, Some(ans.as_ref()), true),
+                                _ => (december::ViewPhase::Failed, None, false),
                             };
-                            let view_state = december::ViewState { phase, recording: snap.recording, policy: december::Policy::default() };
-                            serde_json::to_value(december::view(answer, &candidates, view_state)).unwrap_or(Value::Null)
+                            let mut projected = december::view(answer, &candidates, december::ViewState { phase, recording: snap.recording, policy: december::Policy::default() });
+                            if refresh_err { projected.notices.insert(0, december::ERROR_MESSAGE.to_string()); }
+                            serde_json::to_value(projected).unwrap_or(Value::Null)
                         };
                         (Some("december"), None, Vec::new(), Vec::new(), view_json, false)
                     }
@@ -3088,6 +3090,137 @@ mod tests {
         })).unwrap();
         assert_eq!(proj["projection"]["status"], "ready");
         assert_eq!(proj["projection"]["view"]["status"], "ready");
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn december_failed_refresh_keeps_figures_with_notice_and_clears_on_hide_or_recovery() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _) = signed_in_december_machine(507, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // (1) First load fails: standalone Error with no blocks and no About.
+        let dec_open = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let dec_gen = dec_open["generation"].as_u64().unwrap();
+        let prep1 = dec_open["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err1 = deliver_granted_reply(machine, owner, src, &prep1, 910, 100, Err("unreachable"), &live_keep);
+        let show1 = err1["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj1 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show1["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj1["projection"]["status"], "error");
+        assert_eq!(proj1["projection"]["view"]["status"], "error");
+        assert_eq!(proj1["projection"]["view"]["status_message"], december::ERROR_MESSAGE);
+        assert!(proj1["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert!(proj1["projection"]["view"]["about"].is_null());
+
+        // (2) Subsequent refresh succeeds: Ready with figures and no error notice.
+        let ref2 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep2 = ref2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &prep2, 911, 120, Ok((st_sum, bd_sum)), &live_keep);
+        let lb_prep = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, sample_december_lookback(2, false, 0, 0, 0));
+        let lb_done = deliver_granted_reply(machine, owner, src, &lb_prep, 912, 130, Ok((st_lb, bd_lb)), &live_keep);
+        let show2 = lb_done["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "ready").unwrap();
+        let proj2 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show2["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj2["projection"]["view"]["status"], "ready");
+        assert!(!proj2["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        assert!(!proj2["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::ERROR_MESSAGE));
+
+        // (3) Failed background refresh keeps figures and prepends ERROR_MESSAGE once at notices[0].
+        let ref3 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep3 = ref3["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err3 = deliver_granted_reply(machine, owner, src, &prep3, 913, 150, Err("unreachable"), &live_keep);
+        let show3 = err3["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj3 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show3["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj3["projection"]["status"], "error");
+        assert_eq!(proj3["projection"]["view"]["status"], "ready");
+        assert!(!proj3["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        let notices3 = proj3["projection"]["view"]["notices"].as_array().unwrap();
+        assert_eq!(notices3[0], december::ERROR_MESSAGE);
+        assert_eq!(notices3.iter().filter(|n| *n == december::ERROR_MESSAGE).count(), 1);
+
+        // (4) Failed forced refresh still keeps figures and still emits ERROR_MESSAGE exactly once.
+        let ref4 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": true, "live": live_keep,
+        })).unwrap();
+        let prep4 = ref4["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let err4 = deliver_granted_reply(machine, owner, src, &prep4, 914, 170, Err("unreachable"), &live_keep);
+        let show4 = err4["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "error").unwrap();
+        let proj4 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show4["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj4["projection"]["view"]["status"], "ready");
+        assert!(!proj4["projection"]["view"]["blocks"].as_array().unwrap().is_empty());
+        let notices4 = proj4["projection"]["view"]["notices"].as_array().unwrap();
+        assert_eq!(notices4[0], december::ERROR_MESSAGE);
+        assert_eq!(notices4.iter().filter(|n| *n == december::ERROR_MESSAGE).count(), 1);
+
+        // (5) Recovery refresh clears ERROR_MESSAGE and keeps figures.
+        let ref5 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": true, "live": live_keep,
+        })).unwrap();
+        let prep5 = ref5["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_sum2, bd_sum2) = done_reply!(backend, account, 7, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let after_sum2 = deliver_granted_reply(machine, owner, src, &prep5, 915, 190, Ok((st_sum2, bd_sum2)), &live_keep);
+        let lb_prep2 = after_sum2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_lb2, bd_lb2) = done_reply!(backend, account, 7, sample_december_lookback(3, false, 0, 0, 0));
+        let lb_done2 = deliver_granted_reply(machine, owner, src, &lb_prep2, 916, 200, Ok((st_lb2, bd_lb2)), &live_keep);
+        let show5 = lb_done2["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "ready").unwrap();
+        let proj5 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": show5["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj5["projection"]["view"]["status"], "ready");
+        assert!(!proj5["projection"]["view"]["notices"].as_array().unwrap().iter().any(|n| n == december::ERROR_MESSAGE));
+
+        // (6) Failed refresh followed by hide clears view (kept figures never survive hide/withdrawal).
+        let ref6 = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "force": false, "live": live_keep,
+        })).unwrap();
+        let prep6 = ref6["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let _ = deliver_granted_reply(machine, owner, src, &prep6, 917, 220, Err("unreachable"), &live_keep);
+        let hid = stats_step_json(json!({"step": "hide", "owner": owner, "source": src})).unwrap();
+        let hid_show = hid["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show" && e["status"] == "cleared").unwrap();
+        let proj6 = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": hid["generation"], "sequence": hid_show["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert!(proj6["projection"]["view"].is_null());
 
         let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
         drop(guard);
