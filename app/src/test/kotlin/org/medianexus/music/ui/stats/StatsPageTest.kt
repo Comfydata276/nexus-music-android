@@ -1028,6 +1028,46 @@ class StatsPageTest {
                 }
             }
 
+            fun mountedFilterRowChips(): List<String> {
+                settle(controller.get(), 50)
+                val filterNames = setOf("Everything", "Last 3 months", "Last 6 months", "Last 12 months", "2026", "2025", "2024")
+                fun filterRow(): SemanticsNode =
+                    nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode)
+                        .first { node ->
+                            node.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange) != null &&
+                                nodes(node).any { words(it) in filterNames }
+                        }
+                // Rewind to start, walk across the full 360dp horizontal LazyRow to its end, then rewind.
+                filterRow().config[SemanticsActions.ScrollBy].action!!.invoke(-10_000f, 0f)
+                settle(controller.get(), 50)
+                val seen = LinkedHashSet<String>()
+                var reachedEnd = false
+                repeat(16) {
+                    val row = filterRow()
+                    for (child in nodes(row)) {
+                        val text = words(child)
+                        if (text.isNotEmpty()) seen += text
+                    }
+                    val range = row.config[SemanticsProperties.HorizontalScrollAxisRange]
+                    if (range.value() >= range.maxValue()) {
+                        reachedEnd = true
+                        return@repeat
+                    }
+                    row.config[SemanticsActions.ScrollBy].action!!.invoke(180f, 0f)
+                    settle(controller.get(), 50)
+                }
+                assertTrue("Filter ChipRow must scroll to its end; saw $seen", reachedEnd)
+                filterRow().config[SemanticsActions.ScrollBy].action!!.invoke(-10_000f, 0f)
+                settle(controller.get(), 50)
+                return seen.toList()
+            }
+
+            fun stateDiag(): String {
+                val st = nexus.listening.state.value
+                val sess = nexus.appSession.value
+                return "status=${st.status} period=${st.period} scopeEq=${st.scope == sess?.scope} firstMs=${st.firstMs} stateFilters=${st.filters}"
+            }
+
             // Phase A: Today loads with firstMs in 2024.
             found("today ready with 2024 firstMs") {
                 settle(controller.get(), 50)
@@ -1053,10 +1093,10 @@ class StatsPageTest {
                 settle(controller.get(), 50)
                 nexus.listening.state.value.takeIf { it.period == StatsWords.all && it.status == "loading" }
             }
-            settle(controller.get(), 50)
-            val loadingLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
-            assertTrue("Year 2024 must stay mounted while All time is loading; saw $loadingLabels", "2024" in loadingLabels)
-            assertTrue("Year 2025 must stay mounted while All time is loading; saw $loadingLabels", "2025" in loadingLabels)
+            val loadingChips = mountedFilterRowChips()
+            val loadingDiag = stateDiag()
+            assertTrue("Year 2024 must stay mounted while All time is loading ($loadingDiag); chips=$loadingChips", "2024" in loadingChips)
+            assertTrue("Year 2025 must stay mounted while All time is loading ($loadingDiag); chips=$loadingChips", "2025" in loadingChips)
 
             // Phase C: Fail the held All-time read; known years must still stay mounted.
             failNext.set(true)
@@ -1066,12 +1106,12 @@ class StatsPageTest {
                 settle(controller.get(), 50)
                 nexus.listening.state.value.takeIf { it.period == StatsWords.all && it.status == "error" && it.view == null }
             }
-            settle(controller.get(), 50)
-            val failedLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
-            assertTrue("Year 2024 must stay mounted after All time fails; saw $failedLabels", "2024" in failedLabels)
-            assertTrue("Year 2025 must stay mounted after All time fails; saw $failedLabels", "2025" in failedLabels)
+            val failedChips = mountedFilterRowChips()
+            val failedDiag = stateDiag()
+            assertTrue("Year 2024 must stay mounted after All time fails ($failedDiag); chips=$failedChips", "2024" in failedChips)
+            assertTrue("Year 2025 must stay mounted after All time fails ($failedDiag); chips=$failedChips", "2025" in failedChips)
 
-            // Phase D: Move history life to 2 (empty history) -> old years must disappear.
+            // Phase D: Move history life to 2 (empty history) -> scroll to end and verify old years are gone.
             failNext.set(false)
             currentOverview.set(ListeningOverview.empty)
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
@@ -1084,10 +1124,10 @@ class StatsPageTest {
                     it.scope?.life == JsonPrimitive(2) && it.period == StatsWords.all && it.status == "ready" && it.view?.starts == 0L
                 }
             }
-            settle(controller.get(), 50)
-            val afterLifeLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
-            assertFalse("Year 2024 must clear after life change; saw $afterLifeLabels", "2024" in afterLifeLabels)
-            assertFalse("Year 2025 must clear after life change; saw $afterLifeLabels", "2025" in afterLifeLabels)
+            val afterLifeChips = mountedFilterRowChips()
+            val afterLifeDiag = stateDiag()
+            assertFalse("Year 2024 must clear after life change ($afterLifeDiag); chips=$afterLifeChips", "2024" in afterLifeChips)
+            assertFalse("Year 2025 must clear after life change ($afterLifeDiag); chips=$afterLifeChips", "2025" in afterLifeChips)
         } finally {
             holdNext.set(false)
             releaseHeld.get().countDown()
