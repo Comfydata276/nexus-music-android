@@ -132,6 +132,10 @@ internal fun DecemberRoute(
     }
 
     val view = remember(viewOverride, screen?.viewJson) { viewOverride ?: screen?.viewJson?.let(DecemberView::fromCoreJson) }
+    val list = rememberStatsList(
+        session?.scope, period = null,
+        hasResult = view?.status == DecemberView.Status.READY || view?.status == DecemberView.Status.EMPTY,
+    )
     if (view == null) { Box(Modifier.fillMaxSize()); return }
 
     val targetIds = remember(view) {
@@ -187,5 +191,5 @@ internal fun DecemberRoute(
             work.launch { try { nexus.listening.refresh(force = true); delay(300) } finally { refreshing = false } }
         }
     }
-    DecemberPage(view = view, refreshing = refreshing, onRefresh = onRefresh, onBack = ui.navigator::backPressed, targets = targets)
+    DecemberPage(view = view, refreshing = refreshing, onRefresh = onRefresh, onBack = ui.navigator::backPressed, targets = targets, list = list)
 }

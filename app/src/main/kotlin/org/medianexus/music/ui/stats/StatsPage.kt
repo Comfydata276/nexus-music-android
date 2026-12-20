@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
@@ -198,6 +200,15 @@ internal fun keepStatsMatches(current: StatsMatches, scope: AppScope?, period: I
     scope == null -> StatsMatches()
     current.scope == scope && current.period == period -> current
     else -> StatsMatches(scope = scope, period = period)
+}
+
+// The shell keeps rememberLazyListState per navigation entry. Keep that state alive
+// even when hide clears the view. Measuring the short loading list with it would
+// clamp the saved index and offset to the top before the result arrives.
+@Composable
+internal fun rememberStatsList(scope: AppScope?, period: Int?, hasResult: Boolean): LazyListState {
+    val result = key(scope, period) { rememberLazyListState() }
+    return if (hasResult) result else remember { LazyListState() }
 }
 
 @Composable
@@ -445,10 +456,11 @@ internal fun StatsPage(
         }
     }
 
+    val list = rememberStatsList(scope, period, hasResult = view != null)
     Column(Modifier.fillMaxSize()) {
         TitleBar(StatsWords["title"], onBack = ui.navigator::backPressed)
         Refreshable(refreshing, onRefresh) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 item(key = "periods") {
                     StatsPeriods(
                         period.coerceAtMost(all),
