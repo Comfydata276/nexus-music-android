@@ -522,7 +522,9 @@ internal class ListeningJournal(
     }
 
     suspend fun recent(scope: JournalScope): JsonArray? {
-        if (recapScope != scope) return recentLegacy(scope)
+        // RECENT-OFFLINE-OFF: not recording in the recap form here (or an Off held): read only,
+        // on the reader, the rows of the life journalled before the Off beside the shipped ones.
+        if (recapScope != scope || offHeld(scope)) return recentLegacy(scope)
         val job = Job.RecapRecent(scope, CompletableDeferred())
         jobs.offer(job)
         LockSupport.unpark(writer)
@@ -534,10 +536,11 @@ internal class ListeningJournal(
         kotlinx.coroutines.suspendCancellableCoroutine { reply ->
             reader.execute {
                 val found = if (current != scope) null else safe {
-                    call("recent", buildJsonObject {
+                    val request = buildJsonObject {
                         put("scope", scope.wire())
                         put("through", visible.through)
-                    }) as? JsonArray
+                    }
+                    (if (recapEnabled) recapCall("recap_recent_read", request) else call("recent", request)) as? JsonArray
                 }
                 reply.resumeWith(Result.success(found.takeIf { current == scope }))
             }

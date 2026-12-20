@@ -37,6 +37,9 @@ enum Action {
     RecapAppend { scope: Scope, records: Vec<Capture> },
     RecapContinuation { scope: Scope, song_id: String },
     RecapRecent { scope: Scope },
+    /// RECENT-OFFLINE-OFF: Recently played for a life that does not record in the recap form
+    /// here, read only (`through`: as far as the shipped writer has made its rows visible).
+    RecapRecentRead { scope: Scope, through: u64 },
     RecapChange { effect: Change, active: Option<Scope>, now: u64 },
     RecapRead { account: Account, life: u64, from_sequence: u64, max_events: usize, max_bytes: usize },
     RecapAction { scope: Scope, press: Press, actions: Vec<ActionSpec>, claim: bool, now: u64 },
@@ -235,19 +238,25 @@ struct Lane {
     claims: Option<HashSet<EventId>>,
 }
 
+/// The readable segments of a life's recap journal, read only.
+fn segments(folder: &Path, life: u64) -> io::Result<BTreeMap<u64, Segment>> {
+    let mut files = BTreeMap::new();
+    for first in journal::segment_numbers(folder, "events")? {
+        let path = folder.join(format!("{first}.events"));
+        let Ok(bytes) = read(&path, events::FILE_BYTES) else { continue; };
+        let Ok(file) = recap::read_journal(&bytes) else { continue; };
+        if file.life != life { continue; }
+        // Keep readable objects, and start a new segment after a torn tail.
+        files.insert(first, Segment {
+            rows: file.rows, bytes: bytes.len(), complete: file.skipped_lines == 0,
+        });
+    }
+    Ok(files)
+}
+
 impl Lane {
     fn scan(legacy_root: &Path, folder: PathBuf, scope: Scope) -> io::Result<Self> {
-        let mut files = BTreeMap::new();
-        for first in journal::segment_numbers(&folder, "events")? {
-            let path = folder.join(format!("{first}.events"));
-            let Ok(bytes) = read(&path, events::FILE_BYTES) else { continue; };
-            let Ok(file) = recap::read_journal(&bytes) else { continue; };
-            if file.life != scope.life { continue; }
-            // Keep readable objects, and start a new segment after a torn tail.
-            files.insert(first, Segment {
-                rows: file.rows, bytes: bytes.len(), complete: file.skipped_lines == 0,
-            });
-        }
+        let files = segments(&folder, scope.life)?;
         // Settlements that cannot be read are treated as none: those rows are sent again,
         // and the server keeps each original id once.
         let mut kept: Kept = match load(&folder.join("settled.json"), STATE_BYTES) {
@@ -784,6 +793,27 @@ impl Writer {
     }
 }
 
+/// RECENT-OFFLINE-OFF: Recently played for a life that does not record in the recap form here
+/// (Off said or on disk, or the form not known yet). The shipped journal's Starts as far as its
+/// writer has made them visible, beside the Starts of this life's recap journal, which were
+/// journalled before the Off. A life the recap journal has moved on from (its high-water, read
+/// without saving a rebuilt `life.json`) is not read, though its folder is left behind.
+///
+/// Reads only: no writer is opened, no Off retried, nothing recovered, repaired or saved; those
+/// stay with the writers. A torn last line is skipped, as the writers' scans skip it.
+fn recent_read(legacy: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
+    // With no ordinary Start in it the answer is what the line gave, nothing, so the phone shows
+    // its own Recently played file as before: the plays from before the Off come only beside one.
+    let Some(shipped) = journal::visible_starts(legacy, scope, through)?.filter(|starts| !starts.is_empty())
+    else { return Ok(json!([])); };
+    let root = legacy.with_file_name(recap::JOURNAL_DIRECTORY);
+    let account = root.join(scope.account.key()?);
+    let retired = account.exists() && newest_life(&account)? > scope.life;
+    let segments = if retired { BTreeMap::new() } else { segments(&scope.folder(&root)?, scope.life)? };
+    let recap = segments.values().flat_map(|segment| &segment.rows).filter_map(Row::ordinary);
+    to_value(nexus_core::nexus::record::recent_starts(shipped.iter().chain(recap).map(Placed::record)))
+}
+
 /// The newest life of every account on this phone except `active`'s. A folder that
 /// cannot be read is counted in `faults` and passed over.
 fn other_lanes(root: &Path, active: &Account, faults: &mut u64) -> Vec<Scope> {
@@ -838,20 +868,35 @@ fn high_water(account: &Path) -> io::Result<u64> {
     match load::<u64>(&account.join("life.json"), 32) {
         Ok(high) => Ok(high.unwrap_or(0)),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            let mut high = 0;
-            for dir in fs::read_dir(account)? {
-                let dir = dir?;
-                if let Some(life) = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok())
-                    && dir.file_type()?.is_dir()
-                {
-                    high = high.max(life);
-                }
-            }
+            let high = newest_folder(account)?;
             keep(&account.join("life.json"), &high)?;
             Ok(high)
         }
         Err(error) => Err(error),
     }
+}
+
+/// The same, read only: a `life.json` that cannot be read is rebuilt in memory, not saved.
+fn newest_life(account: &Path) -> io::Result<u64> {
+    match load::<u64>(&account.join("life.json"), 32) {
+        Ok(high) => Ok(high.unwrap_or(0)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => newest_folder(account),
+        Err(error) => Err(error),
+    }
+}
+
+/// The newest numbered life folder of an account.
+fn newest_folder(account: &Path) -> io::Result<u64> {
+    let mut high = 0;
+    for dir in fs::read_dir(account)? {
+        let dir = dir?;
+        if let Some(life) = dir.file_name().to_str().and_then(|raw| raw.parse::<u64>().ok())
+            && dir.file_type()?.is_dir()
+        {
+            high = high.max(life);
+        }
+    }
+    Ok(high)
 }
 
 fn choose_form(root: &Path, scope: &Scope, confirmed: bool) -> io::Result<bool> {
@@ -1005,6 +1050,10 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
     if matches!(action, Action::RecapWords {}) {
         return Ok(json!(nexus_core::nexus::account::Notice::RECAP_TEXT));
     }
+    // RECENT-OFFLINE-OFF: a read only, before any writer, form choice or retried Off.
+    if let Action::RecapRecentRead { scope, through } = &action {
+        return recent_read(&root, scope, *through);
+    }
     if let Action::RecapSwitched { scope } = &action {
         return Ok(json!(choose_form(&root.with_file_name(recap::JOURNAL_DIRECTORY), scope, false)?));
     }
@@ -1022,7 +1071,7 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
         if !writers.contains_key(&root) { writers.insert(root.clone(), Writer::open(root.clone())?); }
         let writer = writers.get_mut(&root).ok_or_else(|| invalid(()))?;
         match action {
-            Action::RecapWords {} | Action::RecapSwitched { .. } => unreachable!(),
+            Action::RecapWords {} | Action::RecapSwitched { .. } | Action::RecapRecentRead { .. } => unreachable!(),
             Action::RecapActivate { scope, now, local, .. } => {
                 if !writer.switch(&scope, false)? {
                     return Ok(json!({"switched": false, "waiting": writer.report(&scope, now)?}));
