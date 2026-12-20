@@ -1,0 +1,661 @@
+package org.medianexus.music.ui.stats
+
+import android.content.res.Configuration
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsOwner
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import java.io.File
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import org.junit.After
+import org.junit.AfterClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.App
+import org.medianexus.music.DatabasesClosed
+import org.medianexus.music.Graph
+import org.medianexus.music.graph
+import org.medianexus.music.library.CopyStamp
+import org.medianexus.music.library.LibraryCopy
+import org.medianexus.music.library.LibrarySnapshot
+import org.medianexus.music.net.Album
+import org.medianexus.music.net.Artist
+import org.medianexus.music.net.Playlist
+import org.medianexus.music.net.Song
+import org.medianexus.music.nexus.AccountListening
+import org.medianexus.music.nexus.BackendStandIn
+import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.store.SecretBox
+import org.medianexus.music.store.SongTable
+import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.parts.LocalToasts
+import org.medianexus.music.ui.shell.LiveScreen
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Motion
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.Shell
+import org.medianexus.music.ui.shell.Tab
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.stats.DecemberView.Block
+import org.medianexus.music.ui.stats.DecemberView.Row
+import org.medianexus.music.ui.stats.DecemberView.Section
+import org.medianexus.music.ui.stats.DecemberView.Status
+import org.medianexus.music.ui.stats.DecemberView.Target
+import org.medianexus.music.ui.stats.DecemberView.TargetKind
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
+
+/**
+ * PHONE-7D-UNIT2 tests: Route.December navigation/cold-restore/withdrawal, 260 ms slide
+ * page-checked `leave()`, 640x360 landscape inside the REAL `Shell` with its 80 dp rail
+ * (measuring 528 dp content width and 2 figure columns), real menu + availability guard +
+ * December playback source + song removed between draw and tap, About middle paragraph /
+ * Albums / Playlists / Error / Empty presence guards, and StatsPage entry + Back + Refresh.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = App::class, qualifiers = "w360dp-h640dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class DecemberRouteTest {
+    @get:Rule val databasesClosed = DatabasesClosed()
+    @get:Rule val composeAwake = ComposeAwake()
+
+    companion object {
+        @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
+        @JvmStatic @AfterClass fun untrust() = BackendStandIn.untrust()
+
+        private const val CHOICE = "/nexus/api/events/recap/choice"
+        private const val STATS = "/nexus/api/events/stats"
+        private const val LOOKBACK = "/nexus/api/events/lookback"
+        private const val SEND = "/nexus/api/events/send"
+        private val NOON_BRISBANE: Instant = Instant.parse("2027-01-02T02:00:00Z")
+        private val BRISBANE: ZoneId = ZoneId.of("Australia/Brisbane")
+        private val THREE_PARAGRAPH_ABOUT = DecemberView.About(
+            "About these figures",
+            listOf(
+                "This uses the history your devices have sent. Plays made offline can arrive later.",
+                "A play counts once you've heard 30 seconds, so quick skips stay out of December.",
+                "Where local time is missing, we estimate it. This can change which plays fall in December.",
+            ),
+        )
+    }
+
+    private val app = RuntimeEnvironment.getApplication()
+    private val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
+    private val controllers = mutableListOf<ActivityController<ComponentActivity>>()
+    private val lookbackBodies = CopyOnWriteArrayList<JsonObject>()
+    @Volatile private var recording = "on"
+    @Volatile private var life = 1L
+    @Volatile private var change = 5L
+    @Volatile private var statsEmptyToday = false
+
+    @Before
+    fun start() {
+        standIn.backendThere = true
+        standIn.start()
+        runBlocking { app.graph.session.restored() }
+    }
+
+    @After
+    fun stop() {
+        try {
+            RuntimeEnvironment.setFontScale(1f)
+            RuntimeEnvironment.setQualifiers("w360dp-h640dp-port-mdpi")
+            for (c in controllers) runCatching { if (!c.get().isDestroyed) c.pause().stop().destroy() }
+            frames(200)
+            retire(app.graph)
+        } finally {
+            standIn.stop()
+            File(app.noBackupFilesDir, "nexus-signin.sealed").delete()
+        }
+    }
+
+    private fun retire(graph: Graph) {
+        graph.nexus?.listening?.shutdown()
+        graph.nexus?.stop()
+        graph.http.dispatcher.cancelAll()
+        val closing = graph.accounts.state.value?.close()
+        runBlocking {
+            withTimeout(30_000) {
+                graph.scope.coroutineContext[Job]?.cancelAndJoin()
+                closing?.join()
+            }
+        }
+        graph.http.connectionPool.evictAll()
+    }
+
+    private fun frames(millis: Long = 200) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+
+    private fun composeRoot(view: View): ViewRootForTest? {
+        if (view is ViewRootForTest) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) composeRoot(view.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
+    private fun layoutWindow(activity: ComponentActivity, wDp: Int, hDp: Int) {
+        val w = (wDp * activity.resources.displayMetrics.density).toInt()
+        val h = (hDp * activity.resources.displayMetrics.density).toInt()
+        val root = activity.window.decorView
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+        )
+        root.layout(0, 0, w, h)
+        frames(100)
+        composeRoot(root)?.measureAndLayoutForTest()
+    }
+
+    private fun nodes(activity: ComponentActivity): List<SemanticsNode> {
+        val owner: SemanticsOwner = composeRoot(activity.window.decorView)?.semanticsOwner ?: return emptyList()
+        val out = mutableListOf<SemanticsNode>()
+        fun walk(node: SemanticsNode) {
+            out += node
+            node.children.forEach(::walk)
+        }
+        walk(owner.unmergedRootSemanticsNode)
+        return out
+    }
+
+    private fun nodeText(node: SemanticsNode): String = buildList {
+        node.config.getOrNull(SemanticsProperties.ContentDescription)?.let(::addAll)
+        node.config.getOrNull(SemanticsProperties.Text)?.forEach { add(it.text) }
+    }.joinToString(" ")
+
+    private fun <T : Any> waitFor(what: String, seconds: Long = 8, look: () -> T?): T = runBlocking {
+        withTimeoutOrNull(seconds * 1_000) {
+            var v = look()
+            while (v == null) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                delay(20)
+                v = look()
+            }
+            v
+        } ?: throw AssertionError("timed out waiting for $what; asked=${standIn.asked.toList()}")
+    }
+
+    private fun <T : Any> waitUi(activity: ComponentActivity, w: Int, h: Int, what: String, seconds: Long = 8, look: () -> T?): T {
+        val deadline = System.nanoTime() + seconds * 1_000_000_000L
+        while (System.nanoTime() < deadline) {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+            layoutWindow(activity, w, h)
+            look()?.let { return it }
+            Thread.sleep(25)
+        }
+        val labels = nodes(activity).map(::nodeText).filter(String::isNotBlank).take(40)
+        throw AssertionError("timed out waiting for $what; labels=$labels")
+    }
+
+    private fun settleWorker(nexus: Nexus) {
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        runBlocking {
+            withTimeout(15_000) {
+                while (true) {
+                    while (calls.activeCount > 0 || calls.queue.isNotEmpty()) delay(10)
+                    worker.submit {}.get(10, TimeUnit.SECONDS)
+                    if (calls.activeCount == 0 && calls.queue.isEmpty()) break
+                }
+            }
+        }
+    }
+
+    private fun helloWithDecember(): MockResponse {
+        val plain = standIn.feature("hello_recap")
+        val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+        val extra = listOf("recap_choice_1", "stats_overview", "stats_lookback", "held_history_1").map(::JsonPrimitive)
+        val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + extra)))
+        return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+    }
+
+    private fun signedInDecember(
+        clock: AtomicReference<Instant> = AtomicReference(NOON_BRISBANE),
+        zone: AtomicReference<ZoneId> = AtomicReference(BRISBANE),
+    ): Pair<Nexus, AccountListening> {
+        retire(app.graph)
+        val graph = Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray): ByteArray? = sealed
+        }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+        graph.front.value = true
+        graph.resumed.value = true
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWithDecember()
+                "/nexus/api/events/held" -> standIn.feature("history_open", life = life)
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice", life = life)
+                CHOICE -> standIn.recapState(recording, life, true)
+                STATS -> standIn.feature("stats", life = life, change = change)
+                LOOKBACK -> {
+                    val query = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("query").jsonObject
+                    lookbackBodies += query
+                    val rule = query["rule"]?.jsonPrimitive?.content
+                    val kind = when {
+                        rule == "heard_30s" -> "lookback_first_heard"
+                        statsEmptyToday -> "lookback_empty"
+                        else -> "lookback"
+                    }
+                    standIn.feature(kind, life = life, change = change, day = "2026-12-08")
+                }
+                SEND -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    standIn.feature("events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                "$SEND/recap" -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    standIn.feature("recap_events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                else -> standIn.there(request)
+            }
+        }
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = checkNotNull(graph.nexus)
+        waitFor("recording notice", seconds = 10) { nexus.shown.value?.notice }
+        nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+        waitFor("verified lookback session", seconds = 10) { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+        waitFor("journal scope", seconds = 10) { graph.recording.scope() }
+        waitFor("recap choice on", seconds = 10) { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        waitFor("sign-in prefetch lookback", seconds = 10) {
+            lookbackBodies.firstOrNull { it["rule"]?.jsonPrimitive?.content == "all_starts" }
+        }
+        settleWorker(nexus)
+        val listening = nexus.listening
+        listening.clockNowForTests = { clock.get() }
+        listening.zoneNowForTests = { zone.get() }
+        lookbackBodies.clear()
+        return nexus to listening
+    }
+
+    private fun mountShell(w: Int, h: Int, landscape: Boolean = false): ComponentActivity {
+        RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if (landscape) "land" else "port"}-mdpi")
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val activity = controller.get()
+        if (landscape) {
+            val cfg = Configuration(activity.resources.configuration).apply {
+                screenWidthDp = w
+                screenHeightDp = h
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+            }
+            activity.onConfigurationChanged(cfg)
+        }
+        activity.setContent {
+            val base = LocalDensity.current
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(base.density, 1f),
+                    LocalToasts provides app.graph.toasts,
+                ) {
+                    Shell(app.graph)
+                }
+            }
+        }
+        layoutWindow(activity, w, h)
+        return activity
+    }
+
+    private fun fullContentView(): DecemberView {
+        val albums = Block.Ranked(
+            Section.ALBUMS, "Albums", "1 album", "Album plays count tracks from the same album.",
+            listOf(Row("Paper Tracks", "Juniper Static", "4 plays", Target(TargetKind.ALBUM, "al1"), "Paper Tracks, Juniper Static, 4 plays")),
+            emptyList(),
+        )
+        val playlists = Block.Ranked(
+            Section.PLAYLISTS, "Playlists", "1 playlist", "Plays started from your playlists.",
+            listOf(Row("Night Drive", "", "2 plays", Target(TargetKind.PLAYLIST, "pl1"), "Night Drive, 2 plays")),
+            emptyList(),
+        )
+        return DecemberFixtures.several().copy(
+            blocks = listOf(DecemberFixtures.overview(), DecemberFixtures.songs, DecemberFixtures.artists, albums, playlists, DecemberFixtures.genres, DecemberFixtures.days),
+            about = THREE_PARAGRAPH_ABOUT,
+        )
+    }
+
+    @Test
+    fun navigatorRemovesDecemberWithoutPressAndColdRestoreStripsIt() {
+        val nav = Navigator.fresh()
+        val presses = AtomicInteger(0)
+        nav.pressed = { presses.incrementAndGet() }
+
+        nav.select(Tab.LIBRARY)
+        nav.open(Route.Stats(3))
+        nav.open(Route.December)
+        assertEquals("december-2026", Route.December.key)
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3), Route.December), nav.visible.map { it.route })
+
+        // Cold restore strips Route.December so a fresh start never wakes on a stale child route.
+        val saved = with(Navigator.saver) { SaverScope { true }.save(nav) }!!
+        val restored = Navigator.saver.restore(saved)!!
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), restored.visible.map { it.route })
+
+        // Programmatic withdrawal pops December with Motion.POP and without calling pressed().
+        val before = presses.get()
+        assertTrue("removeDecember moved from December", nav.removeDecember())
+        assertEquals(Motion.POP, nav.motion)
+        assertEquals(before, presses.get())
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), nav.visible.map { it.route })
+        assertFalse("removeDecember false when absent", nav.removeDecember())
+    }
+
+    @Test
+    fun pageCheckedLeaveProtectsIncomingRouteDuring260msSlide() {
+        val (_, listening) = signedInDecember()
+
+        // Push Stats -> December: StatsPage's onDispose runs 260 ms AFTER December opens.
+        listening.open(0)
+        waitFor("stats ready") { listening.state.value.takeIf { it.status == "ready" && it.view != null } }
+        listening.openDecember()
+        waitFor("december ready") { listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null } }
+
+        listening.leave("stats")
+        assertEquals("ready", listening.decemberState.value.status)
+        assertNotNull("december view kept after outgoing stats leave", listening.decemberState.value.viewJson)
+
+        // Pop December -> Stats: DecemberRoute's onDispose runs 260 ms AFTER Stats restores.
+        listening.open(0)
+        waitFor("stats ready again") { listening.state.value.takeIf { it.status == "ready" && it.view != null } }
+        listening.leave("december")
+        assertEquals("ready", listening.state.value.status)
+        assertNotNull("stats view kept after outgoing december leave", listening.state.value.view)
+    }
+
+    @Test
+    fun realShellLandscape640x360With80dpRailMeasures528dpAndUsesTwoFigureColumns() {
+        signedInDecember()
+        val activity = mountShell(640, 360, landscape = true)
+        waitUi(activity, 640, 360, "live shell mounted") {
+            var mounted: Ui? = null
+            LiveScreen.act { mounted = it }
+            mounted
+        }
+        LiveScreen.act { it.open(Route.December) }
+        waitUi(activity, 640, 360, "December figures in real landscape Shell") {
+            nodes(activity).firstOrNull { nodeText(it).contains("plays") && nodeText(it).contains("minutes listened").not() }
+        }
+        val all = nodes(activity)
+        // Real SideRail occupies the leading 80 dp (80 px at mdpi); content starts at x >= 80 dp.
+        val railTab = all.firstOrNull { nodeText(it) == "Home" }
+        assertNotNull("SideRail Home tab present at 640x360", railTab)
+        assertTrue("SideRail width <= 80 dp: ${railTab!!.boundsInRoot}", railTab.boundsInRoot.right <= 80f + 1f)
+
+        // Measure the figure tiles inside the real Shell's content column (640 - 80 rail - 32 pagePad = 528 dp).
+        val titleNode = all.first { nodeText(it) == DecemberFixtures.TITLE }
+        assertTrue("TitleBar starts after 80 dp rail: ${titleNode.boundsInRoot}", titleNode.boundsInRoot.left >= 80f)
+        val figureNodes = all.filter {
+            val d = it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull().orEmpty()
+            d.endsWith("plays") || d.endsWith("minutes listened") || d.endsWith("songs") || d.endsWith("artists") || d.endsWith("albums") || d.endsWith("playlists") || d.endsWith("playlist") || d.endsWith("song") || d.endsWith("artist") || d.endsWith("album")
+        }.filter { it.boundsInRoot.width > 100f }
+        assertTrue("expected >= 2 figure tiles in landscape Shell, found ${figureNodes.map(::nodeText)}", figureNodes.size >= 2)
+        val firstRowTop = figureNodes.minOf { it.boundsInRoot.top }
+        val topRow = figureNodes.filter { abs(it.boundsInRoot.top - firstRowTop) <= 2f }
+        val rowSpanDp = (topRow.maxOf { it.boundsInRoot.right } - topRow.minOf { it.boundsInRoot.left }) / activity.resources.displayMetrics.density
+        assertTrue("measured figure row span in real 640x360 Shell should be ~528 dp, was $rowSpanDp dp", abs(rowSpanDp - 528f) <= 4f)
+        assertEquals("at 528 dp (< 560 dp) inside 80 dp rail, figure columns must be 2", 2, topRow.size)
+        assertEquals(2, decemberFigureColumns(rowSpanDp, 1f, figureNodes.size))
+    }
+
+    @Test
+    fun realMenuAvailabilityGuardDecemberSourceAndRemovedSongBetweenDrawAndTap() {
+        signedInDecember()
+        val account = waitFor("account graph") { app.graph.accounts.state.value }
+        val s1 = Song(id = "s1", title = "Glass Lantern", artist = "Juniper Static", displayArtist = "Juniper Static", album = "Paper Tracks", duration = 210)
+        val s3 = Song(id = "s3", title = "Hour Two", artist = "Pale Ferry", displayArtist = "Pale Ferry", album = "Paper Tracks", duration = 180)
+        @Suppress("UNCHECKED_CAST")
+        val copyState = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
+            .get(account.copy) as MutableStateFlow<LibrarySnapshot?>
+        copyState.value = LibrarySnapshot(
+            songs = SongTable.Builder().apply { add(s1); add(s3) }.build(),
+            albums = listOf(Album(id = "al1", name = "Paper Tracks", artist = "Juniper Static", displayArtist = "Juniper Static")),
+            artists = listOf(Artist(id = "ar1", name = "Juniper Static")),
+            stamp = CopyStamp(1, "", 1),
+        )
+        val playlists = mapOf("pl1" to Playlist(id = "pl1", name = "Night Drive", songCount = 2))
+        val nav = Navigator.fresh()
+        val ui = Ui(app.graph, nav).also { it.account = account }
+        val played = CopyOnWriteArrayList<Triple<List<String>, Int, String>>()
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val activity = controller.get()
+        activity.setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui, LocalToasts provides app.graph.toasts) {
+                    Box(Modifier.fillMaxSize()) {
+                        DecemberRoute(
+                            Route.December,
+                            viewOverride = fullContentView(),
+                            playlistsOverride = playlists,
+                            onPlay = { songs, start, _, source -> played += Triple(songs.map(Song::id), start, source) },
+                        )
+                    }
+                }
+            }
+        }
+        val rowS1 = waitUi(activity, 360, 2400, "Glass Lantern TrackRow") {
+            nodes(activity).firstOrNull {
+                nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null
+            }
+        }
+        // Tapping plays with DECEMBER_SOURCE_KEY.
+        rowS1.config[SemanticsActions.OnClick].action!!.invoke()
+        frames(100)
+        assertEquals(1, played.size)
+        assertEquals(Triple(listOf("s1", "s3"), 0, DECEMBER_SOURCE_KEY), played.last())
+
+        // Tapping More opens the real SongMenu on ui.menu.
+        val moreS1 = nodes(activity).first {
+            nodeText(it).contains("More options") && abs(it.boundsInRoot.center.y - rowS1.boundsInRoot.center.y) <= 24f
+        }
+        moreS1.config[SemanticsActions.OnClick].action!!.invoke()
+        frames(100)
+        assertEquals("s1", ui.menu?.song?.id)
+        ui.menu = null
+
+        // Offline availability guard: unavailable song loses Add to queue action and shows Unavailable.
+        app.graph.settings.update { it.copy(offline = true) }
+        waitUi(activity, 360, 2400, "Glass Lantern unavailable offline") {
+            nodes(activity).firstOrNull {
+                nodeText(it).startsWith("Glass Lantern") && nodeText(it).contains("Unavailable")
+            }
+        }
+        val offlineRow = nodes(activity).first { nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        val offlineActions = offlineRow.config.getOrNull(SemanticsActions.CustomActions).orEmpty().map { it.label }
+        assertFalse("offline unavailable song cannot be queued: $offlineActions", offlineActions.any { it.contains("queue", ignoreCase = true) })
+        app.graph.settings.update { it.copy(offline = false) }
+        waitUi(activity, 360, 2400, "Glass Lantern online again") {
+            nodes(activity).firstOrNull {
+                nodeText(it).startsWith("Glass Lantern") && !nodeText(it).contains("Unavailable") && it.config.getOrNull(SemanticsActions.OnClick) != null
+            }
+        }
+
+        // Remove s1 from the live library WITHOUT redrawing the row, then tap the already-drawn row & More.
+        val drawnRow = nodes(activity).first { nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        val drawnMore = nodes(activity).first {
+            nodeText(it).contains("More options") && abs(it.boundsInRoot.center.y - drawnRow.boundsInRoot.center.y) <= 24f
+        }
+        val playsBeforeRemove = played.size
+        copyState.value = LibrarySnapshot(
+            songs = SongTable.Builder().apply { add(s3) }.build(),
+            albums = emptyList(),
+            artists = emptyList(),
+            stamp = CopyStamp(2, "", 2),
+        )
+        drawnRow.config[SemanticsActions.OnClick].action!!.invoke()
+        drawnMore.config[SemanticsActions.OnClick].action!!.invoke()
+        frames(100)
+        assertEquals("song removed between draw and tap must play nothing", playsBeforeRemove, played.size)
+        assertNull("song removed between draw and tap must open no menu", ui.menu)
+    }
+
+    @Test
+    fun contentPresenceGuardsAboutMiddleParagraphAlbumsPlaylistsErrorAndEmpty() {
+        val nav = Navigator.fresh()
+        val ui = Ui(app.graph, nav)
+        val currentView: MutableState<DecemberView> = mutableStateOf(fullContentView())
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        val activity = controller.get()
+        activity.setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui, LocalToasts provides app.graph.toasts) {
+                    Box(Modifier.fillMaxSize()) {
+                        DecemberRoute(Route.December, viewOverride = currentView.value)
+                    }
+                }
+            }
+        }
+        // Ready state: About middle paragraph, Albums section, and Playlists section must all be present.
+        waitUi(activity, 360, 2400, "About middle paragraph") {
+            nodes(activity).firstOrNull { nodeText(it).contains(THREE_PARAGRAPH_ABOUT.lines[1]) }
+        }
+        val readyTexts = nodes(activity).map(::nodeText)
+        assertTrue("About middle paragraph present", readyTexts.any { it.contains(THREE_PARAGRAPH_ABOUT.lines[1]) })
+        assertTrue("Albums heading present", readyTexts.any { it == "Albums" })
+        assertTrue("Album row Paper Tracks present", readyTexts.any { it.contains("Paper Tracks") })
+        assertTrue("Playlists heading present", readyTexts.any { it == "Playlists" })
+        assertTrue("Playlist row Night Drive present", readyTexts.any { it.contains("Night Drive") })
+
+        // Error state: status_message shown, Refresh present, blocks and About absent.
+        currentView.value = DecemberFixtures.view(Status.ERROR, message = DecemberFixtures.ERROR)
+        waitUi(activity, 360, 2400, "Error state message") {
+            nodes(activity).firstOrNull { nodeText(it).contains(DecemberFixtures.ERROR) }
+        }
+        val errorTexts = nodes(activity).map(::nodeText)
+        assertTrue("Error message present", errorTexts.any { it.contains(DecemberFixtures.ERROR) })
+        assertTrue("Refresh action present in Error state", errorTexts.any { it == "Refresh" })
+        assertFalse("Albums absent in Error state", errorTexts.any { it == "Albums" })
+        assertFalse("About absent in Error state", errorTexts.any { it.contains("About these figures") })
+
+        // Empty state: emptyMessage + emptyNotes + About (including middle paragraph) present, blocks absent.
+        val emptyMsg = "No 30-second plays recorded in December 2026."
+        val emptyNote = "Plays under 30 seconds stay in Your stats."
+        currentView.value = DecemberFixtures.view(Status.EMPTY, empty = emptyMsg, emptyNotes = listOf(emptyNote)).copy(about = THREE_PARAGRAPH_ABOUT)
+        waitUi(activity, 360, 2400, "Empty state message") {
+            nodes(activity).firstOrNull { nodeText(it).contains(emptyMsg) }
+        }
+        val emptyTexts = nodes(activity).map(::nodeText)
+        assertTrue("Empty message present", emptyTexts.any { it.contains(emptyMsg) })
+        assertTrue("Empty note present", emptyTexts.any { it.contains(emptyNote) })
+        assertTrue("About middle paragraph present in Empty state", emptyTexts.any { it.contains(THREE_PARAGRAPH_ABOUT.lines[1]) })
+        assertFalse("Albums absent in Empty state", emptyTexts.any { it == "Albums" })
+    }
+
+    @Test
+    fun statsEntryShowsOnEmptyTodayOnlyWhenConfirmedOnAndBackRestoresPeriodAndRefreshForcesReload() {
+        statsEmptyToday = true
+        val (nexus, listening) = signedInDecember()
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        // Open empty Today (period 0): quiet entry row must appear above empty state when confirmed On.
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 640, "December entry row on empty Today") {
+            nodes(activity).firstOrNull {
+                nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null
+            }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "December route opened and ready") {
+            nodes(activity).firstOrNull { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+                ?.takeIf { listening.decemberState.value.status == "ready" }
+        }
+        assertEquals(Route.December, ui.navigator.visible.last().route)
+
+        // Refresh button invokes refresh(force = true) -> posts a fresh heard_30s lookback without reopening.
+        settleWorker(nexus)
+        val genBefore = listening.decemberState.value.generation
+        val postsBefore = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" }
+        change += 1
+        val refreshBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        refreshBtn.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "forced refresh heard_30s lookback") {
+            lookbackBodies.takeIf { it.count { b -> b["rule"]?.jsonPrimitive?.content == "heard_30s" } > postsBefore }
+        }
+        assertEquals("Refresh uses refresh(force = true) keeping the same generation", genBefore, listening.decemberState.value.generation)
+
+        // Back returns to StatsPage with its period intact.
+        val backBtn = nodes(activity).first { nodeText(it) == "Back" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        backBtn.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "Back returned to StatsPage") {
+            ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Stats(0) }
+        }
+
+        // Reopen December, then withdraw via sign-out: pops December via removeDecember() without calling pressed().
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "December ready before withdrawal") {
+            listening.decemberState.value.takeIf { it.status == "ready" }
+        }
+        val presses = AtomicInteger(0)
+        val prevPressed = ui.navigator.pressed
+        ui.navigator.pressed = { presses.incrementAndGet(); prevPressed() }
+        listening.sessionChanged(null)
+        waitUi(activity, 360, 640, "withdrawn December popped to Stats") {
+            ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Stats(0) }
+        }
+        assertEquals("withdrawal pops without calling navigator.pressed", 0, presses.get())
+    }
+}

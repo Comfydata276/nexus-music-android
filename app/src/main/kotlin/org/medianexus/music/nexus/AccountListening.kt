@@ -563,7 +563,7 @@ internal class AccountListening(
     }
 
     /** Route disposed: detaches the subscriber synchronously while retaining driver terminals. */
-    fun leave() {
+    fun leave(expectedPage: String? = null) {
         disarmMidnight()
         val out = synchronized(routeLock) {
             val owner = activeOwner

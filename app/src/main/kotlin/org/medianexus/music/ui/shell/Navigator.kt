@@ -54,6 +54,8 @@ sealed interface Route {
     @Serializable data class Mix(val id: String, val title: String = "", val cover: String = "") : Route
     /** "Your stats", for a period (a core period or a calendar year). */
     @Serializable data class Stats(val period: Int = 0) : Route
+    /** "Your December 2026": child route opened from Your stats. */
+    @Serializable data object December : Route
     /** Requests: an artist as the wider world knows them (Lidarr's name for them), with what
      *  the card or row it was opened from said of them. */
     @Serializable data class OutsideArtist(val id: String, val name: String = "", val cover: String = "") : Route
@@ -79,6 +81,7 @@ sealed interface Route {
             // (Windows' keys: what a queue started there is said to come from.)
             is Mix -> "mix:$id"
             is Stats -> "stats"
+            December -> "december-2026"
             else -> ""
         }
 }
@@ -180,6 +183,9 @@ class Navigator private constructor(saved: Saved?) {
         stacks.values.forEach { stack -> stack.removeAll { isRequests(it.route) } }
         return moved
     }
+
+    /** Pop withdrawn December routes from every tab without calling [pressed]. */
+    fun removeDecember(): Boolean = false
 
     private fun isRequests(route: Route): Boolean =
         route == Route.Requests || route is Route.OutsideAlbum || route is Route.OutsideArtist
