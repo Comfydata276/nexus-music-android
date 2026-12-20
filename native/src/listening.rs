@@ -1934,6 +1934,69 @@ mod tests {
         }
     }
 
+    fn claim_for_test(machine: u64, owner_id: u64, call_id: u64, attempt: u64, ask: u64, live: &Value) {
+        let live_route: LiveRoute = serde_json::from_value(live.clone()).unwrap();
+        let access = with_machine_access(machine, false, None, false, |snap| snap.access);
+        let owner = registry().lock().unwrap().lookup(owner_id).expect("owner present");
+        let mut state = owner.state.lock().unwrap();
+        let parsed = resolve_live(owner.account, access, Some(&live_route)).unwrap();
+        let fresh = parsed.as_ref().and_then(|p| p.want);
+        let call = state.attempts.get(&(call_id, attempt)).expect("prepared attempt present").call;
+        let perm = state.queue.claim(call, fresh);
+        assert!(perm.allowed, "claim must allow prepared call {call_id}/{attempt}");
+        state.attempts.get_mut(&(call_id, attempt)).unwrap().granted_ask = Some(ask);
+    }
+
+    fn deliver_granted_reply(
+        machine: u64, owner: u64, source: u64, prep: &Value, ask: u64, now_ms: u64,
+        reply: Result<(u16, String), &str>, live: &Value,
+    ) -> Value {
+        let call_id = prep["call"].as_u64().unwrap();
+        let attempt = prep["attempt"].as_u64().unwrap();
+        let adm = stats_step_json(json!({
+            "step": "admit", "machine": machine, "owner": owner, "source": source,
+            "generation": prep["generation"], "call": call_id, "attempt": attempt,
+            "now_ms": now_ms, "live": live,
+        })).unwrap();
+        assert_eq!(adm["allowed"], true, "admit denied for {prep}: {adm}");
+        claim_for_test(machine, owner, call_id, attempt, ask, live);
+        let mut done_in = json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": source,
+            "generation": prep["generation"], "call": call_id, "attempt": attempt,
+            "now_ms": now_ms + 1, "live": live,
+        });
+        match reply {
+            Ok((status, body)) => {
+                done_in["status"] = json!(status);
+                done_in["body"] = json!(body);
+            }
+            Err(transport) => {
+                done_in["transport"] = json!(transport);
+            }
+        }
+        let after_driver = stats_step_json(done_in).unwrap();
+        assert!(
+            after_driver["effects"].as_array().unwrap().is_empty(),
+            "granted call must wait for transport_ended before settling: {after_driver}",
+        );
+        let wrong_wire = stats_step_json(json!({
+            "step": "transport_ended", "machine": machine, "ask": ask + 99_999,
+            "owner": owner, "source": source,
+            "generation": prep["generation"], "call": call_id, "attempt": attempt,
+            "now_ms": now_ms + 2, "live": live,
+        })).unwrap();
+        assert!(
+            wrong_wire["effects"].as_array().unwrap().is_empty(),
+            "unmatched ask id must not settle granted call: {wrong_wire}",
+        );
+        stats_step_json(json!({
+            "step": "transport_ended", "machine": machine, "ask": ask,
+            "owner": owner, "source": source,
+            "generation": prep["generation"], "call": call_id, "attempt": attempt,
+            "now_ms": now_ms + 3, "live": live,
+        })).unwrap()
+    }
+
     #[test]
     fn prefetch_faults_cured_revokes_slow_prefetch_and_blocks_late_error_and_delayed_prefetch() {
         use nexus_core::nexus::events::lookback;
@@ -1947,7 +2010,8 @@ mod tests {
         assert_eq!(pre["allowed"], true);
         let owner = pre["owner"].as_u64().unwrap();
         let pre_src = pre["source"].as_u64().unwrap();
-        let pre_prep = pre["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let pre_prep = pre["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected prefetch prepare in {pre}")).clone();
 
         // Visible attach revokes the prefetch call immediately (even if slow/in-flight) and blocks later prefetch.
         let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
@@ -1959,7 +2023,7 @@ mod tests {
         let delayed = stats_step_json(json!({"step": "prefetch", "machine": machine, "live": live0})).unwrap();
         assert_eq!(delayed["allowed"], false);
 
-        // Visible restore opens This week (period 1); old prefetch fails late with unreachable -> cannot stamp error!
+        // Visible restore opens This week (period 1); old ungranted prefetch fails late with unreachable -> cannot stamp error!
         let live1 = live_day(1, t0, 600);
         let opened = stats_step_json(json!({"step": "restore", "machine": machine, "owner": owner, "source": vis_src, "live": live1})).unwrap();
         let vis_gen = opened["generation"].as_u64().unwrap();
@@ -1970,26 +2034,22 @@ mod tests {
         })).unwrap();
         assert_eq!(late_fail["generation"], vis_gen);
         // Late prefetch failure settles the old slot and prepares the visible summary (never stamps error!).
-        assert!(late_fail["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "prepare"));
-        assert!(late_fail["effects"].as_array().unwrap().iter().all(|e| e["status"] != "error"));
+        assert!(late_fail["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "prepare"), "expected prepare in {late_fail}");
+        assert!(late_fail["effects"].as_array().unwrap().iter().all(|e| e["status"] != "error"), "unexpected error in {late_fail}");
 
-        // Finish summary + lookback for visible route and project: 4-arg calendar + open_id + habits!
-        let p_sum = late_fail["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        // Finish summary + lookback for visible route through the real grant + transport_ended lifecycle,
+        // then project: 4-arg calendar + open_id + habits!
+        let p_sum = late_fail["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected summary prepare in {late_fail}")).clone();
         let (st, bd) = done_reply!(backend, account, 5, StatsPage { starts: 4, recent: vec![], next: None, account_revision: None });
-        let after_sum = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
-            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
-            "now_ms": 600, "status": st, "body": bd, "live": live1,
-        })).unwrap();
-        let p_lb = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let after_sum = deliver_granted_reply(machine, owner, vis_src, &p_sum, 5001, 600, Ok((st, bd)), &live1);
+        let p_lb = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected lookback prepare in {after_sum}")).clone();
         assert_eq!(p_lb["path"], lookback::PATH);
         let (st2, bd2) = done_reply!(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-20", 4));
-        let after_lb = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
-            "generation": p_lb["generation"], "call": p_lb["call"], "attempt": p_lb["attempt"],
-            "now_ms": 700, "status": st2, "body": bd2, "live": live1,
-        })).unwrap();
-        let show = after_lb["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let after_lb = deliver_granted_reply(machine, owner, vis_src, &p_lb, 5002, 700, Ok((st2, bd2)), &live1);
+        let show = after_lb["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show")
+            .unwrap_or_else(|| panic!("expected show effect in {after_lb}")).clone();
         let projected = stats_step_json(json!({
             "step": "project", "machine": machine, "owner": owner, "source": vis_src,
             "generation": show["generation"], "sequence": show["sequence"], "revision": 0, "browse": 0,
@@ -2024,22 +2084,17 @@ mod tests {
         assert!(owner > 0, "attach must return a live owner id");
         let src = att["source"].as_u64().unwrap();
         let opened = stats_step_json(json!({"step": "want", "machine": machine, "owner": owner, "source": src, "live": live0})).unwrap();
-        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected summary prepare in {opened}")).clone();
         let (st, bd) = done_reply!(backend, account, 3, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
-        let after_sum = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
-            "now_ms": 100, "status": st, "body": bd, "live": live0,
-        })).unwrap();
-        let p_ov = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let after_sum = deliver_granted_reply(machine, owner, src, &p_sum, 6001, 100, Ok((st, bd)), &live0);
+        let p_ov = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected overview prepare in {after_sum}")).clone();
         assert_eq!(p_ov["path"], stats::PATH, "legacy server must request overview, never lookback");
         let (st2, bd2) = done_reply!(backend, account, 3, stats::Overview { starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 60_000, ..Default::default() });
-        let after_ov = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p_ov["generation"], "call": p_ov["call"], "attempt": p_ov["attempt"],
-            "now_ms": 200, "status": st2, "body": bd2, "live": live0,
-        })).unwrap();
-        let show = after_ov["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let after_ov = deliver_granted_reply(machine, owner, src, &p_ov, 6002, 200, Ok((st2, bd2)), &live0);
+        let show = after_ov["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show")
+            .unwrap_or_else(|| panic!("expected show effect in {after_ov}")).clone();
         let projected = stats_step_json(json!({
             "step": "project", "machine": machine, "owner": owner, "source": src,
             "generation": show["generation"], "sequence": show["sequence"], "revision": 0, "browse": 0,
@@ -2062,7 +2117,8 @@ mod tests {
         assert!(owner > 0, "attach must return a live owner id");
         let src = att["source"].as_u64().unwrap();
         let opened = stats_step_json(json!({"step": "restore", "machine": machine, "owner": owner, "source": src, "live": day1})).unwrap();
-        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected day1 summary prepare in {opened}")).clone();
 
         // Midnight rolls over before admission/grant: admit denies and reselects day2!
         let denied = stats_step_json(json!({
@@ -2079,43 +2135,31 @@ mod tests {
             "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
             "now_ms": 110, "transport": "stopped", "live": day2,
         })).unwrap();
-        let p2 = settled["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let p2 = settled["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected day2 summary prepare in {settled}")).clone();
         // Summary succeeds at change=5, all_starts succeeds, heard_30s fails -> same mark 5 MUST retry!
         let (st, bd) = done_reply!(backend, account, 5, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
-        let after_sum = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p2["generation"], "call": p2["call"], "attempt": p2["attempt"],
-            "now_ms": 120, "status": st, "body": bd, "live": day2,
-        })).unwrap();
-        let p_all = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let after_sum = deliver_granted_reply(machine, owner, src, &p2, 7001, 120, Ok((st, bd.clone())), &day2);
+        let p_all = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected all_starts prepare in {after_sum}")).clone();
         let (st_all, bd_all) = done_reply!(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-21", 3));
-        let after_all = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p_all["generation"], "call": p_all["call"], "attempt": p_all["attempt"],
-            "now_ms": 130, "status": st_all, "body": bd_all, "live": day2,
-        })).unwrap();
-        let p_first = after_all["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
-        // Fail heard_30s with unreachable.
-        let _after_first_fail = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p_first["generation"], "call": p_first["call"], "attempt": p_first["attempt"],
-            "now_ms": 140, "transport": "unreachable", "live": day2,
-        })).unwrap();
+        let after_all = deliver_granted_reply(machine, owner, src, &p_all, 7002, 130, Ok((st_all, bd_all)), &day2);
+        let p_first = after_all["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected heard_30s prepare in {after_all}")).clone();
+        // Fail heard_30s with unreachable (granted call still waits for matching transport_ended).
+        let _after_first_fail = deliver_granted_reply(machine, owner, src, &p_first, 7003, 140, Err("unreachable"), &day2);
         // Refresh at the same change mark 5 must still request lookback to recover first song!
         let gen2 = p2["generation"].as_u64().unwrap();
         let ref_out = stats_step_json(json!({
             "step": "refresh", "machine": machine, "owner": owner, "source": src,
             "generation": gen2, "force": false, "live": day2,
         })).unwrap();
-        let p_ref = ref_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
-        let after_ref = stats_step_json(json!({
-            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
-            "generation": p_ref["generation"], "call": p_ref["call"], "attempt": p_ref["attempt"],
-            "now_ms": 200, "status": st, "body": bd, "live": day2,
-        })).unwrap();
+        let p_ref = ref_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare")
+            .unwrap_or_else(|| panic!("expected refresh summary prepare in {ref_out}")).clone();
+        let after_ref = deliver_granted_reply(machine, owner, src, &p_ref, 7004, 200, Ok((st, bd)), &day2);
         assert!(
             after_ref["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "prepare" && e["path"] == lookback::PATH),
-            "same-mark refresh after failed first_heard must retry lookback",
+            "same-mark refresh after failed first_heard must retry lookback: {after_ref}",
         );
     }
 }
