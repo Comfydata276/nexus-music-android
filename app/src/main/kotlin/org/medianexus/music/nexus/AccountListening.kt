@@ -6,9 +6,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -222,20 +224,33 @@ internal class AccountListening(
     private var activePeriod: Int? = null
     private var activeVisible: Boolean = false
     private var activeScope: AppScope? = null
+    private var prefetchOwner: Long = 0L
+    private var prefetchSource: Long = 0L
     private var rememberedFirstMs: Pair<AppScope, Long>? = null
     @Volatile private var latestCandidates: StatsCandidates = StatsCandidates()
     private var activeCandidatesRev: Long = 0L
 
-    // Independent per-(owner, token) wait timers and separate next-local-midnight timer.
+    // Independent per-(owner, token) wait timers, retained attempt retire hooks, and midnight timer.
     private val timers = ConcurrentHashMap<Pair<Long, Long>, Job>()
+    private val pendingAttempts = ConcurrentHashMap<Triple<Long, Long, Long>, () -> Unit>()
     @Volatile private var midnightJob: Job? = null
     @Volatile private var stopped: Boolean = false
 
     private fun calendar(): StatsCalendar = StatsCalendar(clockNow(), zoneNow())
 
-    private fun currentLive(): JsonObject? {
-        val period = synchronized(routeLock) { if (activeVisible) activePeriod else null } ?: return null
+    private fun liveFor(owner: Long, source: Long): JsonObject? {
+        val period = synchronized(routeLock) {
+            when {
+                activeOwner == owner -> if (activeVisible) activePeriod else null
+                prefetchOwner == owner && prefetchSource == source -> 0
+                else -> null
+            }
+        } ?: return null
         return calendar().live(period)
+    }
+
+    private fun isVisibleRoute(owner: Long, source: Long): Boolean = synchronized(routeLock) {
+        activeVisible && activeOwner == owner && activeSource == source
     }
 
     private fun attachFields(builder: kotlinx.serialization.json.JsonObjectBuilder, checkPublished: Boolean = true) {
@@ -288,15 +303,24 @@ internal class AccountListening(
      *  visible route opens or taps a period. */
     fun prefetch(scope: AppScope) {
         if (stopped || machineId() == 0L || currentScope() != scope) return
-        val out = safe {
-            nativeStats("prefetch") {
-                attachFields(this)
-                put("live", calendar().live(0))
+        val out = synchronized(routeLock) {
+            if (activeOwner != 0L) return@synchronized null
+            val res = safe {
+                nativeStats("prefetch") {
+                    attachFields(this)
+                    put("live", calendar().live(0))
+                }
+            } ?: return@synchronized null
+            if (res["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@synchronized null
+            val owner = res["owner"]?.jsonPrimitive?.longOrNull ?: 0L
+            val source = res["source"]?.jsonPrimitive?.longOrNull ?: 0L
+            if (owner != 0L && source != 0L) {
+                prefetchOwner = owner
+                prefetchSource = source
             }
+            res
         } ?: return
-        if (out["allowed"]?.jsonPrimitive?.booleanOrNull == true) {
-            dispatchEffects(out, isPrefetch = true)
-        }
+        dispatchEffects(out)
     }
 
     /** First visible open, resume, or period selection from `StatsPage`. Synchronous on caller. */
@@ -348,6 +372,8 @@ internal class AccountListening(
             activeVisible = true
             activePeriod = period
             activeScope = scope
+            prefetchOwner = 0L
+            prefetchSource = 0L
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             val live = calendar().live(period)
             val stepName = if (shouldRestore) "restore" else "want"
@@ -366,7 +392,7 @@ internal class AccountListening(
             )
         }
         armMidnight()
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     /** Synchronous chip/filter tap on the main thread: advances the native queue immediately,
@@ -396,7 +422,7 @@ internal class AccountListening(
             result
         }
         armMidnight()
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
@@ -417,7 +443,7 @@ internal class AccountListening(
                 }
             }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
         }
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     fun restore(period: Int, candidates: StatsCandidates = latestCandidates) {
@@ -436,6 +462,8 @@ internal class AccountListening(
             activePeriod = null
             activeVisible = false
             activeScope = null
+            prefetchOwner = 0L
+            prefetchSource = 0L
             rememberedFirstMs = null
             clearDisplayed()
             if (owner == 0L || source == 0L) return@synchronized null
@@ -446,7 +474,7 @@ internal class AccountListening(
                 }
             }
         }
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     /** Re-evaluates the full live key (date, offset, span, session, hold, capabilities) and
@@ -475,7 +503,7 @@ internal class AccountListening(
             result
         }
         armMidnight()
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     /** Visible 20-second tick or upload (`force = false`) or pull-to-refresh (`force = true`). */
@@ -504,7 +532,7 @@ internal class AccountListening(
             result
         }
         armMidnight()
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     /** Library or playlist candidates changed: bumps monotonic revision synchronously and
@@ -525,7 +553,7 @@ internal class AccountListening(
                 }
             }
         }
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     fun calendarChanged() { boundary() }
@@ -566,7 +594,7 @@ internal class AccountListening(
             }
             null
         }
-        out?.let { dispatchEffects(it, isPrefetch = false) }
+        out?.let { dispatchEffects(it) }
     }
 
     fun shutdown() {
@@ -576,6 +604,12 @@ internal class AccountListening(
         timers.clear()
         leave()
         workers.cancel()
+        // Terminal path (2): retire every retained prepare synchronously once so the native slot
+        // drains even when workers.cancel() cuts off a queued coroutine before entry. Granted
+        // asks still deliver transport_ended(ask) independently on the transport's finally path.
+        for (retire in pendingAttempts.values.toList()) {
+            retire()
+        }
     }
 
     // ---- LBQ effect dispatcher (runs outside all native/route locks on account workers) ----
@@ -583,9 +617,22 @@ internal class AccountListening(
     private fun JsonObject.effectsArray(): List<JsonObject> =
         (this["effects"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
 
-    private fun dispatchEffects(response: JsonObject, isPrefetch: Boolean) {
+    private fun dispatchEffects(response: JsonObject) {
         val owner = response["owner"]?.jsonPrimitive?.longOrNull ?: return
         val source = response["source"]?.jsonPrimitive?.longOrNull ?: 0L
+        val respGen = response["generation"]?.jsonPrimitive?.longOrNull
+        var genAdvanced = false
+        if (respGen != null) {
+            synchronized(routeLock) {
+                if (activeVisible && activeOwner == owner && activeSource == source && respGen > activeGeneration) {
+                    activeGeneration = respGen
+                    clearDisplayed(keepFirstForScope = currentScope())
+                    genAdvanced = true
+                }
+            }
+        }
+        if (genAdvanced) armMidnight()
+
         val effects = response.effectsArray()
         if (effects.isEmpty()) return
 
@@ -602,13 +649,13 @@ internal class AccountListening(
                 "wait" -> {
                     val token = effect["token"]?.jsonPrimitive?.longOrNull ?: continue
                     val dueMs = effect["due_ms"]?.jsonPrimitive?.longOrNull ?: continue
-                    scheduleWait(owner, source, token, dueMs, isPrefetch)
+                    scheduleWait(owner, source, token, dueMs)
                 }
                 "prepare" -> {
-                    launchPrepare(owner, source, effect, isPrefetch)
+                    launchPrepare(owner, source, effect)
                 }
                 "show" -> {
-                    if (!isPrefetch) {
+                    if (isVisibleRoute(owner, source)) {
                         val gen = effect["generation"]?.jsonPrimitive?.longOrNull ?: continue
                         val seq = effect["sequence"]?.jsonPrimitive?.longOrNull ?: continue
                         val status = effect["status"]?.jsonPrimitive?.contentOrNull ?: continue
@@ -624,7 +671,7 @@ internal class AccountListening(
         }
     }
 
-    private fun scheduleWait(owner: Long, source: Long, token: Long, dueMs: Long, isPrefetch: Boolean) {
+    private fun scheduleWait(owner: Long, source: Long, token: Long, dueMs: Long) {
         if (stopped) return
         val check = safe {
             nativeStats("installable") {
@@ -639,7 +686,7 @@ internal class AccountListening(
             val waitMs = (dueMs - elapsedNow()).coerceAtLeast(0L)
             if (waitMs > 0L) delay(waitMs)
             timers.remove(key)
-            val live = if (isPrefetch) calendar().live(0) else currentLive()
+            val live = liveFor(owner, source)
             val out = safe {
                 nativeStats("timer") {
                     attachFields(this)
@@ -650,13 +697,12 @@ internal class AccountListening(
                     put("live", live ?: JsonNull)
                 }
             } ?: return@launch
-            dispatchEffects(out, isPrefetch = isPrefetch)
+            dispatchEffects(out)
         }
         timers.put(key, job)?.cancel()
     }
 
-    private fun launchPrepare(owner: Long, source: Long, effect: JsonObject, isPrefetch: Boolean) {
-        if (stopped) return
+    private fun launchPrepare(owner: Long, source: Long, effect: JsonObject) {
         val generation = effect["generation"]?.jsonPrimitive?.longOrNull ?: return
         val callId = effect["call"]?.jsonPrimitive?.longOrNull ?: return
         val attemptNum = effect["attempt"]?.jsonPrimitive?.longOrNull ?: return
@@ -672,7 +718,7 @@ internal class AccountListening(
             call = callId,
             attempt = attemptNum,
             onAdmit = { att ->
-                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val live = liveFor(att.owner, att.source)
                 val out = safe {
                     nativeStats("admit") {
                         attachFields(this)
@@ -685,11 +731,11 @@ internal class AccountListening(
                         put("live", live ?: JsonNull)
                     }
                 }
-                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+                if (out != null) dispatchEffects(out)
                 out?.get("allowed")?.jsonPrimitive?.booleanOrNull == true
             },
             onWrite = { machine, request, ask, atMs, offline, published, att ->
-                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val live = liveFor(att.owner, att.source)
                 val out = Core.nexusCall(buildJsonObject {
                     put("machine", machine)
                     put("offline_here", offline)
@@ -708,14 +754,14 @@ internal class AccountListening(
                         put("live", live ?: JsonNull)
                     })
                 })
-                dispatchEffects(out, isPrefetch = isPrefetch)
+                dispatchEffects(out)
                 StatsAttempt.WriteDecision(
                     allowed = out["allowed"]?.jsonPrimitive?.booleanOrNull == true,
                     withdraw = out["withdraw"]?.jsonPrimitive?.booleanOrNull == true,
                 )
             },
             onTransportEnded = { ask, att ->
-                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val live = liveFor(att.owner, att.source)
                 val out = safe {
                     nativeStats("transport_ended") {
                         attachFields(this)
@@ -729,49 +775,81 @@ internal class AccountListening(
                         put("live", live ?: JsonNull)
                     }
                 }
-                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+                if (out != null) dispatchEffects(out)
             },
         )
 
-        workers.launch {
-            val admitted = attempt.onAdmit(attempt)
-            if (!admitted) {
-                submitDriverDone(attempt, FeatureResult.Stopped, isPrefetch)
-                return@launch
-            }
-            val result = try {
-                postStats(scope, FeaturePost(path, body), attempt)
-            } catch (_: CancellationException) {
-                FeatureResult.Stopped
-            } catch (_: Exception) {
-                FeatureResult.Unreachable
-            }
-            if (result is FeatureResult.NoRoom) {
-                val live = if (isPrefetch) calendar().live(0) else currentLive()
-                val out = safe {
-                    nativeStats("no_room") {
-                        attachFields(this)
-                        put("owner", owner)
-                        put("source", source)
-                        put("generation", generation)
-                        put("call", callId)
-                        put("attempt", attemptNum)
-                        put("now_ms", elapsedNow())
-                        put("live", live ?: JsonNull)
+        // Single-submission driver terminal gate: all four paths — (1) already-stopped entry,
+        // (2) synchronous retire in shutdown(), (3) normal worker result (!admitted / NoRoom /
+        // Checked / Unreachable / Stopped), and (4) CoroutineStart.ATOMIC finally — claim
+        // `driverDoneSent` via compareAndSet(false, true) so driver_done/no_room fires at most once.
+        val attemptKey = Triple(owner, callId, attemptNum)
+        val driverDoneSent = AtomicBoolean(false)
+        fun sendDriverDoneOnce(result: FeatureResult) {
+            if (!driverDoneSent.compareAndSet(false, true)) return
+            pendingAttempts.remove(attemptKey)
+            submitDriverDone(attempt, result)
+        }
+
+        // Register for terminal path (2) (shutdown()) before checking `stopped` or launching.
+        pendingAttempts[attemptKey] = { sendDriverDoneOnce(FeatureResult.Stopped) }
+        // Terminal path (1): prepare arrived after shutdown() set `stopped`.
+        if (stopped) {
+            sendDriverDoneOnce(FeatureResult.Stopped)
+            return
+        }
+
+        workers.launch(start = CoroutineStart.ATOMIC) {
+            try {
+                if (stopped || driverDoneSent.get()) return@launch
+                val admitted = attempt.onAdmit(attempt)
+                if (!admitted) {
+                    // Terminal path (3a): admission refused.
+                    sendDriverDoneOnce(FeatureResult.Stopped)
+                    return@launch
+                }
+                val result = try {
+                    postStats(scope, FeaturePost(path, body), attempt)
+                } catch (_: CancellationException) {
+                    FeatureResult.Stopped
+                } catch (_: Exception) {
+                    FeatureResult.Unreachable
+                }
+                if (result is FeatureResult.NoRoom) {
+                    // Terminal path (3b): no_room claims the same AtomicBoolean gate as driver_done.
+                    if (driverDoneSent.compareAndSet(false, true)) {
+                        pendingAttempts.remove(attemptKey)
+                        val live = liveFor(owner, source)
+                        val out = safe {
+                            nativeStats("no_room") {
+                                attachFields(this)
+                                put("owner", owner)
+                                put("source", source)
+                                put("generation", generation)
+                                put("call", callId)
+                                put("attempt", attemptNum)
+                                put("now_ms", elapsedNow())
+                                put("live", live ?: JsonNull)
+                            }
+                        }
+                        if (out != null) dispatchEffects(out)
                     }
+                } else {
+                    if (result is FeatureResult.HelloPending || result is FeatureResult.NotAvailable) {
+                        boundary()
+                    }
+                    // Terminal path (3c): normal Checked / Unreachable / Stopped driver_done.
+                    sendDriverDoneOnce(result)
                 }
-                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
-            } else {
-                if (result is FeatureResult.HelloPending || result is FeatureResult.NotAvailable) {
-                    boundary()
-                }
-                submitDriverDone(attempt, result, isPrefetch)
+            } finally {
+                // Terminal path (4): fallback on cancellation/throw if paths (1)-(3) did not win.
+                sendDriverDoneOnce(FeatureResult.Stopped)
             }
         }
     }
 
-    private fun submitDriverDone(attempt: StatsAttempt, result: FeatureResult, isPrefetch: Boolean) {
-        val live = if (isPrefetch) calendar().live(0) else currentLive()
+    private fun submitDriverDone(attempt: StatsAttempt, result: FeatureResult) {
+        val live = liveFor(attempt.owner, attempt.source)
         val out = safe {
             nativeStats("driver_done") {
                 attachFields(this)
@@ -792,7 +870,7 @@ internal class AccountListening(
                 put("live", live ?: JsonNull)
             }
         }
-        if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+        if (out != null) dispatchEffects(out)
     }
 
     private fun handleShow(owner: Long, source: Long, generation: Long, sequence: Long, status: String) {
@@ -839,7 +917,7 @@ internal class AccountListening(
                     put("live", live)
                 }
             } ?: return@launch
-            dispatchEffects(projected, isPrefetch = false)
+            dispatchEffects(projected)
             val proj = projected["projection"] as? JsonObject ?: return@launch
             val projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
             val projWords = proj["words"]?.jsonPrimitive?.contentOrNull
@@ -870,7 +948,7 @@ internal class AccountListening(
                     }
                 }
                 if (filterOut != null) {
-                    dispatchEffects(filterOut, isPrefetch = false)
+                    dispatchEffects(filterOut)
                     if (filterOut["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
                     filterChips = decodeChips(filterOut["filters"] as? JsonArray)
                 }
@@ -889,7 +967,7 @@ internal class AccountListening(
                     put("live", calendar().live(projPeriod))
                 }
             } ?: return@launch
-            dispatchEffects(guard, isPrefetch = false)
+            dispatchEffects(guard)
             if (guard["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
 
             synchronized(routeLock) {
