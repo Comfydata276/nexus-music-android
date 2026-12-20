@@ -297,8 +297,9 @@ fn recently_played_while_off_reads_the_ordinary_rows_through_the_visible_bound()
     assert_eq!(recent_read(&root, 1, b), vec![json!("track-two"), json!("track-one")], "exactly at B");
 }
 
-/// A life the recap journal has moved on from is not read, though its folder is still there;
-/// and once the shipped journal has moved on too, the old life answers nothing at all.
+/// A life the recap journal has moved on from is not read, though its folder is still there
+/// (the high-water is written first, and a removal cut short leaves the folder); and once the
+/// shipped journal has moved on too, the old life answers nothing at all.
 #[test]
 fn recently_played_for_an_older_life_never_reads_its_recap_journal_left_behind() {
     let root = TestRoot::new();
@@ -306,7 +307,9 @@ fn recently_played_for_an_older_life_never_reads_its_recap_journal_left_behind()
     append(&root, vec![start()]).unwrap();
     switch(&root, false, 1, 1);
     let first = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
-    assert_eq!(activate(&root, 2, false)["switched"], false);
+    assert_eq!(recent_read(&root, 1, first), vec![json!("track-two"), json!("track-one")], "life 1, current");
+    // Retiring life 1, as `retire` does for life 2, cut short after the high-water.
+    fs::write(root.0.join("listening-recap").join(BACKEND).join("1").join("life.json"), b"2").unwrap();
     assert_eq!(rows_on_disk(&root), 1, "life 1's recap journal is left behind");
     assert_eq!(recent_read(&root, 1, first), vec![json!("track-two")], "only the shipped rows of life 1");
     let second = ordinary_start(&root, 2, THIRD, "track-three", NOW + 40_000);
