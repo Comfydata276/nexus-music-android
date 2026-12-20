@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,11 +64,10 @@ import org.medianexus.music.R
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Song
-import org.medianexus.music.nexus.AccountListening
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.HeldWords
-import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsCalendar
+import org.medianexus.music.nexus.StatsCandidates
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.downloads.RowMark
 import org.medianexus.music.ui.downloads.rememberDownloadMarks
@@ -149,36 +149,22 @@ internal fun fitTitleToLines(title: String, fits: (String) -> Boolean): String {
 internal fun statsRankKey(kind: CardKind, index: Int, rowKey: String, rowName: String): String =
     "$kind/#$index/$rowKey/$rowName"
 
-/** Earliest recorded play time across any loaded period for [scope], so year filters stay steady
- *  while switching to "All time" (matching Windows' `previous` overview). */
-internal fun statsFirstMs(
-    pages: Map<Int, AccountListening.Page>,
-    scope: AppScope?,
-    all: Int,
-    overview: ListeningOverview?,
-    online: Boolean,
-    capable: Boolean,
-    held: Boolean,
-): Long? {
-    if (!online || !capable || held || scope == null) return null
-    return pages[all]?.takeIf { it.scope == scope }?.stats?.firstMs
-        ?: overview?.firstMs
-        ?: pages.values.firstNotNullOfOrNull { it.takeIf { p -> p.scope == scope }?.stats?.firstMs }
-}
-
-/** The top notice shown above the figures: a refresh error supersedes the partial-cap note
- *  (matching Windows' `pages::stats_page`). */
+/** The partial-cap notice shown above the figures when data is present (kept separate from
+ *  any refresh error shown above it, matching LBQ §3 and Windows' `pages::stats_page`). */
 internal fun statsNotice(error: String?, view: StatsView?): String? = when {
     view == null -> null
-    error != null -> error
     view.starts > 0L -> view.partial
     else -> null
 }
 
+/** The refresh error shown above both any partial-cap notice and the cached figures. */
+internal fun statsError(error: String?, view: StatsView?): String? =
+    error?.takeIf { view != null }
+
 /** The standalone centered message shown when there are no figures (loading, error, account state,
  *  or empty period). */
 internal fun statsEmpty(status: String?, view: StatsView?, period: Int): String? = when {
-    view != null && view.starts == 0L -> StatsWords.empty(period)
+    view != null && view.starts == 0L -> view.empty.ifEmpty { StatsWords.empty(period) }
     view == null -> status
     else -> null
 }
@@ -223,40 +209,76 @@ internal fun StatsPage(
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val visible = front && ui.navigator.visible.lastOrNull()?.route === route && !ui.nowPlaying
     var period by rememberSaveable { mutableIntStateOf(route.period) }
-    val pages = nexus?.listening?.pages?.collectAsStateWithLifecycle()?.value.orEmpty()
-    val page = pages[period]?.takeIf { it.scope == scope }
+    val screen = nexus?.listening?.state?.collectAsStateWithLifecycle()?.value
     val online = session?.verified == true && !session.offline
     val capable = session?.statsOverview == true
     // H1: the server holds a history it had back, and shows it to nobody until that is answered.
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && online
-    val overview = page?.stats?.takeIf { online && capable && !held }
-    val view = remember(overview, viewOverride, period) {
-        viewOverride?.invoke(period) ?: overview?.let { StatsView.fromOverview(it) }
+    val activeScreen = screen?.takeIf { online && capable && !held && it.scope == scope && it.period == period }
+    val view = remember(activeScreen?.view, viewOverride, period) {
+        viewOverride?.invoke(period) ?: activeScreen?.view
     }
     val all = StatsWords.all
     val first = if (viewOverride != null) {
         viewOverride.invoke(all)?.firstMs ?: view?.firstMs
     } else {
-        statsFirstMs(pages, scope, all, overview, online, capable, held)
+        activeScreen?.firstMs ?: screen?.takeIf { online && capable && !held && it.scope == scope }?.firstMs
     }
-    val filters = remember(first) { StatsCalendar().filters(first) }
+    val filters = remember(activeScreen?.filters, first) {
+        if (viewOverride == null && activeScreen != null && activeScreen.filters.isNotEmpty()) {
+            activeScreen.filters
+        } else {
+            StatsCalendar().filters(first)
+        }
+    }
     var refreshing by remember { mutableStateOf(false) }
     val work = rememberCoroutineScope()
 
-    // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
-    // start the timed read again. M3.)
+    val playlists = playlistsOverride ?: if (visible) {
+        rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
+    } else emptyMap()
+    val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
+    val candidates = remember(library, playlists) {
+        StatsCandidates(
+            artists = library?.artists.orEmpty().map { it.id to it.name },
+            albums = library?.albums.orEmpty().map { Triple(it.id, it.name, it.artistLabel) },
+            playlists = playlists.values.map { it.id to it.name },
+        )
+    }
+
     if (viewOverride == null) {
+        LaunchedEffect(candidates) {
+            nexus?.listening?.updateCandidates(candidates)
+        }
+        DisposableEffect(nexus, route) {
+            onDispose { nexus?.listening?.leave() }
+        }
+        // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
+        // start the timed read again. M3.)
         LaunchedEffect(session?.copy(checking = false), visible, period, held) {
-            if (nexus == null || scope == null || !capable || !online || !visible || held) return@LaunchedEffect
+            if (nexus == null) return@LaunchedEffect
+            if (!visible) {
+                nexus.listening.hide()
+                return@LaunchedEffect
+            }
+            if (scope == null || !capable || !online || held) {
+                nexus.listening.boundary()
+                return@LaunchedEffect
+            }
+            nexus.listening.open(period, candidates)
             val timer = flow {
                 while (true) {
                     delay(20_000)
                     emit(Unit)
                 }
             }
-            // The upload flow also gives the initial read when the page is opened.
+            var firstEmission = true
             merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
-                if (ui.graph.interactive()) nexus.listening.read(scope, period, checkRevision = true)
+                if (firstEmission) {
+                    firstEmission = false
+                    return@collect
+                }
+                if (ui.graph.interactive()) nexus.listening.refresh(force = false)
             }
         }
     }
@@ -269,17 +291,14 @@ internal fun StatsPage(
         !session.verified -> if (session.checking) StatsWords["checking"] else StatsWords["unreachable"]
         held -> HeldWords.stats
         !session.statsOverview -> StatsWords["update_server"]
-        page?.words != null -> page.words
-        overview == null -> StatsWords["checking"]
+        activeScreen?.words != null -> activeScreen.words
+        view == null -> StatsWords["checking"]
         else -> null
     }
-    val notice = if (held && viewOverride == null) null else statsNotice(if (viewOverride != null) null else page?.words, view)
+    val errorText = if (held && viewOverride == null) null else statsError(if (viewOverride != null) null else activeScreen?.takeIf { it.status == "error" }?.words, view)
+    val notice = if (held && viewOverride == null) null else statsNotice(errorText, view)
     val empty = if (held && viewOverride == null) null else statsEmpty(status, view, period)
 
-    val playlists = playlistsOverride ?: if (visible && view?.hasPlaylists == true) {
-        rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id }
-    } else emptyMap()
-    val library = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
     val matchDispatcher = LocalStatsMatchDispatcher.current
     val matches by produceState(StatsMatches(), scope, period, library, view, matchDispatcher) {
         if (scope == null || library == null || view == null || view.starts <= 0L) {
@@ -293,7 +312,7 @@ internal fun StatsPage(
         value = withContext(matchDispatcher) {
             val songsByKey = HashMap<String, Song>()
             if (view.songs.isNotEmpty()) {
-                val ids = view.songs.mapTo(HashSet()) { it.key }
+                val ids = view.songs.mapNotNullTo(HashSet()) { (it.openId ?: it.key).takeIf(String::isNotEmpty) }
                 val table = library.songs
                 for (i in 0 until table.size) {
                     val id = table.id(i)
@@ -304,8 +323,9 @@ internal fun StatsPage(
             val playableTracks = ArrayList<Song>(songsByKey.size)
             val playableIndexByKey = HashMap<String, Int>(songsByKey.size)
             for (row in view.songs) {
-                val song = songsByKey[row.key] ?: continue
-                playableIndexByKey[row.key] = playableTracks.size
+                val id = (row.openId ?: row.key).takeIf(String::isNotEmpty) ?: continue
+                val song = songsByKey[id] ?: continue
+                playableIndexByKey[id] = playableTracks.size
                 playableTracks += song
             }
             val artistsByName = HashMap<String, Artist>()
@@ -316,8 +336,8 @@ internal fun StatsPage(
                 .filter { it.kind == CardKind.ARTIST }.flatMap { it.rows }
             val albumRows = view.sections.filterIsInstance<StatsSection.Shelf>()
                 .filter { it.kind == CardKind.ALBUM }.flatMap { it.rows }
-            if (view.legacyOverview) {
-                // Legacy /events/overview carries blank artist/album IDs: keep today's unique name matching untouched.
+            if (viewOverride != null && view.legacyOverview) {
+                // Stage 1 pure-Compose fake legacy overview with blank openIds.
                 for (row in artistRows) {
                     uniqueMatch(library.artists) { it.name == row.name }?.let {
                         artistsByName[row.name] = it
@@ -331,14 +351,17 @@ internal fun StatsPage(
                     }
                 }
             } else {
-                // Look-back view: Kotlin matches to the library by ID only; core owns every matching rule.
+                // Core's `project_stats` resolves `openId` for both legacy and look-back views.
+                // Kotlin matches strictly by resolved `openId` (distinct from recorded `key`).
                 val artistIndex = library.artists.associateBy { it.id }
                 for (row in artistRows) {
-                    if (row.key.isNotEmpty()) artistIndex[row.key]?.let { artistsById[it.id] = it }
+                    val open = row.openId ?: continue
+                    if (open.isNotEmpty()) artistIndex[open]?.let { artistsById[it.id] = it }
                 }
                 val albumIndex = library.albums.associateBy { it.id }
                 for (row in albumRows) {
-                    if (row.key.isNotEmpty()) albumIndex[row.key]?.let { albumsById[it.id] = it }
+                    val open = row.openId ?: continue
+                    if (open.isNotEmpty()) albumIndex[open]?.let { albumsById[it.id] = it }
                 }
             }
             StatsMatches(scope, period, songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank, artistsById)
@@ -354,26 +377,26 @@ internal fun StatsPage(
     }
     val large = LocalDensity.current.fontScale >= LARGE_TYPE
 
-    val shelfCards = remember(view?.sections, view?.legacyOverview, matches.artistsById, matches.artistsByName, matches.albumsById, matches.albumsByRank, playlists) {
-        val legacy = view?.legacyOverview == true
+    val shelfCards = remember(view?.sections, view?.legacyOverview, viewOverride, matches.artistsById, matches.artistsByName, matches.albumsById, matches.albumsByRank, playlists) {
+        val fakeLegacy = viewOverride != null && view?.legacyOverview == true
         view?.sections.orEmpty().filterIsInstance<StatsSection.Shelf>().associate { section ->
             section.id to section.rows.map { row ->
                 when (section.kind) {
                     CardKind.ARTIST -> {
-                        val known = if (legacy) matches.artistsByName[row.name] else matches.artistsById[row.key]
+                        val known = if (fakeLegacy) matches.artistsByName[row.name] else row.openId?.let { matches.artistsById[it] }
                         CardData(CardKind.ARTIST, known?.id.orEmpty(), row.name, row.subtitle, known?.coverArt.orEmpty())
                     }
                     CardKind.ALBUM -> {
-                        val known = if (legacy) matches.albumsByRank[row.name to row.detail] else matches.albumsById[row.key]
+                        val known = if (fakeLegacy) matches.albumsByRank[row.name to row.detail] else row.openId?.let { matches.albumsById[it] }
                         CardData(CardKind.ALBUM, known?.id.orEmpty(), row.name, row.subtitle, known?.coverArt.orEmpty())
                     }
                     CardKind.PLAYLIST -> {
-                        val known = playlists[row.key]
-                        val title = if (legacy) known?.name ?: StatsWords["unnamed_playlist"] else row.name
+                        val known = row.openId?.let { playlists[it] }
+                        val title = if (fakeLegacy) known?.name ?: StatsWords["unnamed_playlist"] else row.name
                         CardData(CardKind.PLAYLIST, known?.id.orEmpty(), title, row.subtitle, known?.coverArt.orEmpty())
                     }
-                    CardKind.GENRE -> CardData(CardKind.GENRE, row.name, row.name, row.subtitle)
-                    CardKind.MIX -> CardData(CardKind.MIX, row.key, row.name, row.subtitle)
+                    CardKind.GENRE -> CardData(CardKind.GENRE, row.openId.orEmpty(), row.name, row.subtitle)
+                    CardKind.MIX -> CardData(CardKind.MIX, row.openId.orEmpty(), row.name, row.subtitle)
                 }
             }
         }
@@ -384,7 +407,8 @@ internal fun StatsPage(
             refreshing = true
             work.launch {
                 try {
-                    nexus.listening.read(scope, period, checkRevision = false)
+                    nexus.listening.refresh(force = true)
+                    delay(300)
                 } finally {
                     refreshing = false
                 }
@@ -397,15 +421,30 @@ internal fun StatsPage(
         Refreshable(refreshing, onRefresh) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 item(key = "periods") {
-                    StatsPeriods(period.coerceAtMost(all), onChoose = { if (it != period.coerceAtMost(all)) { ui.waitingForServer(); period = it } })
+                    StatsPeriods(
+                        period.coerceAtMost(all),
+                        onChoose = {
+                            if (it != period.coerceAtMost(all)) {
+                                ui.waitingForServer()
+                                period = it
+                                if (viewOverride == null) nexus?.listening?.selectPeriod(it)
+                            }
+                        },
+                    )
                 }
                 if (period >= all) item(key = "filters") {
                     ChipRow(
                         filters.map { it.first },
                         filters.indexOfFirst { it.second == period }.coerceAtLeast(0),
-                        onChoose = { ui.waitingForServer(); period = filters[it].second },
+                        onChoose = {
+                            ui.waitingForServer()
+                            val chosen = filters[it].second
+                            period = chosen
+                            if (viewOverride == null) nexus?.listening?.selectPeriod(chosen)
+                        },
                     )
                 }
+                if (errorText != null) item(key = "error") { Note(errorText) }
                 if (notice != null) item(key = "notice") { Note(notice) }
                 if (held && viewOverride == null) {
                     item(key = "held") { Note(HeldWords.stats) }
@@ -445,7 +484,7 @@ internal fun StatsPage(
                                                 CardKind.PLAYLIST -> playlists[card.id]?.let { playlist ->
                                                     ui.open(Route.Playlist(playlist.id, playlist.name, playlist.coverArt))
                                                 }
-                                                CardKind.GENRE -> ui.open(Route.Genre(card.id))
+                                                CardKind.GENRE -> if (card.id.isNotEmpty()) ui.open(Route.Genre(card.id))
                                                 CardKind.MIX -> Unit
                                             }
                                         },
@@ -461,8 +500,9 @@ internal fun StatsPage(
                                 item(key = "${section.id}-heading", contentType = "title") { SectionTitle(section.title) }
                                 itemsIndexed(section.rows, key = { index, row -> "song/$index/${row.key}" }, contentType = { _, _ -> "song" }) { index, row ->
                                     val playableTracks = matches.playableTracks
-                                    val matched = matches.songsByKey[row.key]
-                                    val playIndex = matches.playableIndexByKey[row.key]
+                                    val songId = (row.openId ?: row.key).takeIf(String::isNotEmpty)
+                                    val matched = songId?.let { matches.songsByKey[it] }
+                                    val playIndex = songId?.let { matches.playableIndexByKey[it] }
                                     val current = matched != null && playIndex != null && rowFrom.isRow(sourceKey, playIndex, matched.id)
                                     val track = TrackRowData(
                                         id = matched?.id.orEmpty(),

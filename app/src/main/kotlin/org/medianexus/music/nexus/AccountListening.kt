@@ -1,58 +1,46 @@
 package org.medianexus.music.nexus
 
+import android.os.SystemClock
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.boolean
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
 import org.medianexus.music.ui.stats.StatsView
-
-internal data class StatsCandidates(
-    val artists: List<Pair<String, String>> = emptyList(),
-    val albums: List<Triple<String, String, String>> = emptyList(),
-    val playlists: List<Pair<String, String>> = emptyList(),
-)
-
-internal data class StatsScreenState(
-    val owner: Long = 0L,
-    val source: Long = 0L,
-    val generation: Long = 0L,
-    val sequence: Long = 0L,
-    val revision: Long = 0L,
-    val browse: Long = 0L,
-    val scope: AppScope? = null,
-    val period: Int? = null,
-    val status: String = "cleared",
-    val words: String? = null,
-    val view: StatsView? = null,
-    val filters: List<Pair<String, Int>> = emptyList(),
-    val firstMs: Long? = null,
-    val range: JsonObject? = null,
-)
 
 @Serializable
 internal data class ListeningOverview(
@@ -92,14 +80,14 @@ internal class StatsCalendar(
     private val now: Instant = Instant.now(),
     private val zone: ZoneId = ZoneId.systemDefault(),
 ) {
-    private fun wallMillis(at: Instant) =
+    fun localWallMillis(at: Instant): Long =
         at.atZone(zone).toLocalDateTime().toInstant(ZoneOffset.UTC).toEpochMilli()
 
     fun span(period: Int): JsonObject {
         val result = Core.nexusStats(buildJsonObject {
             put("step", "span")
             put("period", period)
-            put("local_ms", wallMillis(now))
+            put("local_ms", localWallMillis(now))
         }).jsonObject
         val span = result.getValue("span").jsonObject
         if (result.getValue("unbounded").jsonPrimitive.boolean) return span
@@ -110,6 +98,8 @@ internal class StatsCalendar(
         })
     }
 
+    /** Single clock-and-zone sample for LBQ transitions (`utc_ms`, signed `offset_min`, and
+     *  zone-resolved `span` all from the exact same instant). */
     fun live(period: Int): JsonObject = buildJsonObject {
         val zoned = now.atZone(zone)
         put("page", "stats")
@@ -119,14 +109,43 @@ internal class StatsCalendar(
         put("span", span(period))
     }
 
+    /** Milliseconds until the next real local midnight in [zone]. */
+    fun nextMidnightDelayMs(): Long {
+        val tomorrow = now.atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant()
+        return (tomorrow.toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1L)
+    }
+
     fun filters(firstMs: Long?): List<Pair<String, Int>> = Json.decodeFromJsonElement(
         Core.nexusStats(buildJsonObject {
             put("step", "filters")
-            put("local_ms", wallMillis(now))
-            firstMs?.let { put("first_local_ms", wallMillis(Instant.ofEpochMilli(it)).coerceAtLeast(0)) }
+            put("local_ms", localWallMillis(now))
+            firstMs?.let { put("first_local_ms", localWallMillis(Instant.ofEpochMilli(it)).coerceAtLeast(0)) }
         }),
     )
 }
+
+internal data class StatsCandidates(
+    val artists: List<Pair<String, String>> = emptyList(),
+    val albums: List<Triple<String, String, String>> = emptyList(),
+    val playlists: List<Pair<String, String>> = emptyList(),
+)
+
+internal data class StatsScreenState(
+    val owner: Long = 0L,
+    val source: Long = 0L,
+    val generation: Long = 0L,
+    val sequence: Long = 0L,
+    val revision: Long = 0L,
+    val browse: Long = 0L,
+    val scope: AppScope? = null,
+    val period: Int? = null,
+    val status: String = "cleared",
+    val words: String? = null,
+    val view: StatsView? = null,
+    val filters: List<Pair<String, Int>> = emptyList(),
+    val firstMs: Long? = null,
+    val range: JsonObject? = null,
+)
 
 internal sealed interface ListeningResult<out T> {
     data class Done<T>(val value: T) : ListeningResult<T>
@@ -135,21 +154,40 @@ internal sealed interface ListeningResult<out T> {
     data class Error(val words: String, val owner: AppScope? = null, val waitS: Long? = null, val elsewhere: Boolean = false) : ListeningResult<Nothing>
 }
 
-/** Account stats are held in memory only for the current verified session and history life.
- *
- *  [clearHistory]: that account's history goes, in hand if it is the account in hand (the
- *  scope at its new life), else from its folder on disk; never what is in hand for another
- *  account. [coreScope]: the session core has signed in now (its life may have moved before
- *  it is published). [say]: words for a delete's end when no sheet is there to show them. */
+/**
+ * Account listening adapter:
+ * - Reads are owned by the shared native LBQ `ReadQueue` (one per `(backend, account)` across
+ *   sessions, route changes, hide/restore, midnight boundaries, and retries).
+ * - One-action history deletion (`delete`) stays separate on `Core.nexusListening`.
+ */
 internal class AccountListening(
     private val currentScope: () -> AppScope?,
     private val post: suspend (AppScope, FeaturePost) -> FeatureResult,
     private val clearHistory: suspend (AppScope) -> Unit,
     private val coreScope: () -> AppScope? = currentScope,
     private val say: (String) -> Unit = {},
+    private val postStats: suspend (AppScope, FeaturePost, StatsAttempt) -> FeatureResult = { s, r, _ -> post(s, r) },
+    private val machineId: () -> Long = { 0L },
+    private val offlineFlag: () -> Boolean = { false },
+    private val revokeCall: (owner: Long, callId: Long) -> Unit = { _, _ -> },
+    private val clockNow: () -> Instant = Instant::now,
+    private val zoneNow: () -> ZoneId = ZoneId::systemDefault,
+    private val elapsedNow: () -> Long = {
+        try { SystemClock.elapsedRealtime() } catch (_: RuntimeException) { System.nanoTime() / 1_000_000L }
+    },
 ) {
     constructor(nexus: Nexus, clearHistory: suspend (AppScope) -> Unit, say: (String) -> Unit) :
-        this({ nexus.appSession.value?.scope }, { scope, request -> nexus.postFeature(scope, request) }, clearHistory, nexus::coreSession, say)
+        this(
+            currentScope = { nexus.appSession.value?.scope },
+            post = { scope, request -> nexus.postFeature(scope, request) },
+            clearHistory = clearHistory,
+            coreScope = nexus::coreSession,
+            say = say,
+            postStats = { scope, request, attempt -> nexus.postFeature(scope, request, stats = attempt) },
+            machineId = nexus::statsMachine,
+            offlineFlag = nexus::statsOffline,
+            revokeCall = nexus::revokeStats,
+        )
 
     /**
      * P80 closing round (C2): the sheet that started one delete, while it lives. The end of that
@@ -163,91 +201,727 @@ internal class AccountListening(
         fun gone() { alive = false }
     }
 
-    data class Page(
-        val scope: AppScope, val period: Int, val stats: ListeningOverview?, val words: String? = null,
-        val change: ULong? = null, val span: JsonObject? = null,
-    )
-
-    private val kept = MutableStateFlow<Map<Int, Page>>(emptyMap())
-    val pages: StateFlow<Map<Int, Page>> = kept
     private val screenState = MutableStateFlow(StatsScreenState())
     val state: StateFlow<StatsScreenState> = screenState.asStateFlow()
+
     private val sent = MutableStateFlow(0L)
     val uploads = sent.asStateFlow()
 
-    fun open(period: Int, candidates: StatsCandidates = StatsCandidates()) {}
-    fun selectPeriod(period: Int) {}
-    fun hide() {}
-    fun restore(period: Int, candidates: StatsCandidates = StatsCandidates()) {}
-    fun leave() {}
-    fun boundary() {}
-    fun refresh(force: Boolean) {}
-    fun updateCandidates(candidates: StatsCandidates) {}
-    fun calendarChanged() {}
-    fun appBackgrounded() {}
-    fun appForegrounded() {}
-    fun accessChanged() {}
-    fun shutdown() {}
-
     fun eventsSent() { sent.update { it + 1 } }
-    private val reading = Mutex()
+
     private val random by lazy { SecureRandom() }
+    private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val routeLock = Any()
 
-    @Synchronized
-    fun sessionChanged(scope: AppScope?) {
-        if (kept.value.values.any { it.scope != scope }) kept.value = emptyMap()
+    // Active visible route state (mutated synchronously on route actions under `routeLock`).
+    private var activeOwner: Long = 0L
+    private var activeSource: Long = 0L
+    private var activeGeneration: Long = 0L
+    private var activePeriod: Int? = null
+    private var activeVisible: Boolean = false
+    private var activeScope: AppScope? = null
+    private var rememberedFirstMs: Pair<AppScope, Long>? = null
+    @Volatile private var latestCandidates: StatsCandidates = StatsCandidates()
+    private var activeCandidatesRev: Long = 0L
+
+    // Independent per-(owner, token) wait timers and separate next-local-midnight timer.
+    private val timers = ConcurrentHashMap<Pair<Long, Long>, Job>()
+    @Volatile private var midnightJob: Job? = null
+    @Volatile private var stopped: Boolean = false
+
+    private fun calendar(): StatsCalendar = StatsCalendar(clockNow(), zoneNow())
+
+    private fun currentLive(): JsonObject? {
+        val period = synchronized(routeLock) { if (activeVisible) activePeriod else null } ?: return null
+        return calendar().live(period)
     }
 
-    @Synchronized
-    private fun save(page: Page) {
-        if (currentScope() != page.scope) return
-        kept.value = kept.value + (page.period to page)
+    private fun attachFields(builder: kotlinx.serialization.json.JsonObjectBuilder, checkPublished: Boolean = true) {
+        builder.put("machine", machineId())
+        builder.put("offline_here", offlineFlag())
+        builder.put("check_published", checkPublished)
+        currentScope()?.let { builder.put("published_scope", it.wire) }
     }
 
-    @Synchronized
-    private fun empty(scope: AppScope) {
-        if (currentScope() == scope) {
-            kept.value = (kept.value.keys + 0).associateWith { Page(scope, it, ListeningOverview.empty) }
+    private fun nativeStats(step: String, build: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): JsonObject =
+        Core.nexusStats(buildJsonObject {
+            put("step", step)
+            build()
+        }).jsonObject
+
+    private fun clearDisplayed(keepFirstForScope: AppScope? = null) {
+        val keptFirst = rememberedFirstMs?.takeIf { it.first == keepFirstForScope }?.second
+        screenState.value = StatsScreenState(
+            owner = activeOwner,
+            source = activeSource,
+            generation = activeGeneration,
+            scope = keepFirstForScope,
+            period = if (activeVisible) activePeriod else null,
+            status = "cleared",
+            firstMs = keptFirst,
+        )
+    }
+
+    private fun armMidnight() {
+        midnightJob?.cancel()
+        val visible = synchronized(routeLock) { activeVisible && activeOwner != 0L && activeSource != 0L }
+        if (!visible || stopped) {
+            midnightJob = null
+            return
+        }
+        val delayMs = calendar().nextMidnightDelayMs()
+        midnightJob = workers.launch {
+            delay(delayMs)
+            boundary()
         }
     }
 
-    suspend fun prefetch(scope: AppScope) {
-        if (kept.value[0]?.scope != scope) read(scope, 0)
+    private fun disarmMidnight() {
+        midnightJob?.cancel()
+        midnightJob = null
     }
 
-    suspend fun read(
-        scope: AppScope, period: Int, checkRevision: Boolean = false,
-    ): ListeningResult<ListeningOverview> = reading.withLock {
-        val span = StatsCalendar().span(period)
-        val cached = kept.value[period]?.takeIf { it.scope == scope && it.span == span }
-        suspend fun fetch() = inBackground {
-            if (checkRevision && cached?.change != null && cached.stats != null) {
-                val reply = fetchStats(scope)
-                val revision = step(scope, "read_revision") { put("answer", reply) }
-                val observed = revision["change"]?.jsonPrimitive?.content?.toULongOrNull()
-                if (observed != null && observed <= cached.change) {
-                    if (cached.words != null) save(cached.copy(words = null))
-                    return@inBackground ListeningResult.Done(cached.stats)
+    /** Distinct non-visible sign-in prefetch for Today only: refuses if any visible route event
+     *  has occurred or an owner is hidden; never touches `screenState`; revoked immediately if a
+     *  visible route opens or taps a period. */
+    fun prefetch(scope: AppScope) {
+        if (stopped || machineId() == 0L || currentScope() != scope) return
+        val out = safe {
+            nativeStats("prefetch") {
+                attachFields(this)
+                put("live", calendar().live(0))
+            }
+        } ?: return
+        if (out["allowed"]?.jsonPrimitive?.booleanOrNull == true) {
+            dispatchEffects(out, isPrefetch = true)
+        }
+    }
+
+    /** First visible open, resume, or period selection from `StatsPage`. Synchronous on caller. */
+    fun open(period: Int, candidates: StatsCandidates = latestCandidates) {
+        if (stopped) return
+        val machine = machineId()
+        val scope = currentScope()
+        val out: JsonObject? = synchronized(routeLock) {
+            latestCandidates = candidates
+            if (machine == 0L || scope == null) {
+                clearDisplayed()
+                return@synchronized null
+            }
+            val needAttach = activeOwner == 0L || activeSource == 0L || activeScope?.person != scope.person
+            val extraEffects = mutableListOf<JsonObject>()
+            if (needAttach) {
+                if (activeOwner != 0L && activeSource != 0L) {
+                    val oldOwner = activeOwner
+                    val oldSource = activeSource
+                    safe {
+                        val closed = nativeStats("close") {
+                            put("owner", oldOwner)
+                            put("source", oldSource)
+                        }
+                        extraEffects += closed.effectsArray()
+                    }
+                }
+                val attached = safe { nativeStats("attach") { attachFields(this) } } ?: return@synchronized null
+                val owner = attached["owner"]?.jsonPrimitive?.longOrNull ?: 0L
+                val source = attached["source"]?.jsonPrimitive?.longOrNull ?: 0L
+                if (owner == 0L || source == 0L) {
+                    activeOwner = 0L
+                    activeSource = 0L
+                    activeGeneration = 0L
+                    clearDisplayed()
+                    return@synchronized null
+                }
+                activeOwner = owner
+                activeSource = source
+                activeGeneration = attached["generation"]?.jsonPrimitive?.longOrNull ?: 0L
+                activeCandidatesRev = attached["candidates_rev"]?.jsonPrimitive?.longOrNull ?: 0L
+                extraEffects += attached.effectsArray()
+            }
+            val alreadySelected = !needAttach && activeVisible && activeScope == scope && activePeriod == period && activeGeneration > 0L
+            if (alreadySelected) {
+                return@synchronized null
+            }
+            val shouldRestore = needAttach || !activeVisible || activeScope != scope
+            activeVisible = true
+            activePeriod = period
+            activeScope = scope
+            if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
+            val live = calendar().live(period)
+            val stepName = if (shouldRestore) "restore" else "want"
+            val result = safe {
+                nativeStats(stepName) {
+                    attachFields(this)
+                    put("owner", activeOwner)
+                    put("source", activeSource)
+                    put("live", live)
+                }
+            } ?: return@synchronized null
+            activeGeneration = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
+            clearDisplayed(keepFirstForScope = scope)
+            if (extraEffects.isEmpty()) result else JsonObject(
+                result + ("effects" to JsonArray(extraEffects + result.effectsArray())),
+            )
+        }
+        armMidnight()
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    /** Synchronous chip/filter tap on the main thread: advances the native queue immediately,
+     *  never waiting on a suspended `postFeature`. */
+    fun selectPeriod(period: Int) {
+        if (stopped) return
+        val out = synchronized(routeLock) {
+            if (!activeVisible || activeOwner == 0L || activeSource == 0L) {
+                activePeriod = period
+                return@synchronized null
+            }
+            if (activePeriod == period && activeGeneration > 0L) return@synchronized null
+            activePeriod = period
+            val scope = currentScope()
+            activeScope = scope
+            val live = calendar().live(period)
+            val result = safe {
+                nativeStats("want") {
+                    attachFields(this)
+                    put("owner", activeOwner)
+                    put("source", activeSource)
+                    put("live", live)
+                }
+            } ?: return@synchronized null
+            activeGeneration = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
+            clearDisplayed(keepFirstForScope = scope)
+            result
+        }
+        armMidnight()
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
+     *  any outstanding drivers for terminal completion. */
+    fun hide() {
+        disarmMidnight()
+        val out = synchronized(routeLock) {
+            if (!activeVisible && screenState.value.status == "cleared") return@synchronized null
+            activeVisible = false
+            val owner = activeOwner
+            val source = activeSource
+            clearDisplayed()
+            if (owner == 0L || source == 0L) return@synchronized null
+            safe {
+                nativeStats("hide") {
+                    put("owner", owner)
+                    put("source", source)
+                }
+            }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
+        }
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    fun restore(period: Int, candidates: StatsCandidates = latestCandidates) {
+        open(period, candidates)
+    }
+
+    /** Route disposed: detaches the subscriber synchronously while retaining driver terminals. */
+    fun leave() {
+        disarmMidnight()
+        val out = synchronized(routeLock) {
+            val owner = activeOwner
+            val source = activeSource
+            activeOwner = 0L
+            activeSource = 0L
+            activeGeneration = 0L
+            activePeriod = null
+            activeVisible = false
+            activeScope = null
+            rememberedFirstMs = null
+            clearDisplayed()
+            if (owner == 0L || source == 0L) return@synchronized null
+            safe {
+                nativeStats("close") {
+                    put("owner", owner)
+                    put("source", source)
                 }
             }
-            val command = step(scope, "overview") { put("span", span) }
-            val answer = send(scope, command, invalid = StatsWords["unavailable"])
-            val replied = step(scope, "read_overview") { put("answer", answer) }
-            val stats = Json.decodeFromJsonElement<ListeningOverview>(JsonObject(replied - "change"))
-            save(Page(scope, period, stats, change = replied["change"]?.jsonPrimitive?.content?.toULongOrNull(), span = span))
-            ListeningResult.Done(stats)
         }
-        var outcome = fetch()
-        val wait = (outcome as? ListeningResult.Error)?.waitS
-        if (wait != null && wait in 0L..2L && currentScope() == scope) {
-            delay(maxOf(300, wait * 1_000))
-            if (currentScope() == scope) outcome = fetch()
-        }
-        if (outcome is ListeningResult.Error) save(
-            cached?.copy(words = outcome.words) ?: Page(scope, period, null, outcome.words),
-        )
-        outcome
+        out?.let { dispatchEffects(it, isPrefetch = false) }
     }
+
+    /** Re-evaluates the full live key (date, offset, span, session, hold, capabilities) and
+     *  reschedules midnight. Safe to call even while idle. */
+    fun boundary() {
+        if (stopped) return
+        val out = synchronized(routeLock) {
+            if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
+            val period = activePeriod ?: return@synchronized null
+            val live = calendar().live(period)
+            val prevGen = activeGeneration
+            val result = safe {
+                nativeStats("boundary") {
+                    attachFields(this)
+                    put("owner", activeOwner)
+                    put("source", activeSource)
+                    put("generation", activeGeneration)
+                    put("live", live)
+                }
+            } ?: return@synchronized null
+            val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
+            activeGeneration = nextGen
+            if (nextGen != prevGen) {
+                clearDisplayed(keepFirstForScope = currentScope())
+            }
+            result
+        }
+        armMidnight()
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    /** Visible 20-second tick or upload (`force = false`) or pull-to-refresh (`force = true`). */
+    fun refresh(force: Boolean) {
+        if (stopped) return
+        val out = synchronized(routeLock) {
+            if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
+            val period = activePeriod ?: return@synchronized null
+            val live = calendar().live(period)
+            val prevGen = activeGeneration
+            val result = safe {
+                nativeStats("refresh") {
+                    attachFields(this)
+                    put("owner", activeOwner)
+                    put("source", activeSource)
+                    put("generation", activeGeneration)
+                    put("force", force)
+                    put("live", live)
+                }
+            } ?: return@synchronized null
+            val nextGen = result["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration
+            activeGeneration = nextGen
+            if (nextGen != prevGen) {
+                clearDisplayed(keepFirstForScope = currentScope())
+            }
+            result
+        }
+        armMidnight()
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    /** Library or playlist candidates changed: bumps monotonic revision synchronously and
+     *  triggers off-thread reprojection without making any network call. */
+    fun updateCandidates(candidates: StatsCandidates) {
+        if (stopped) return
+        val out = synchronized(routeLock) {
+            if (candidates == latestCandidates) return@synchronized null
+            latestCandidates = candidates
+            if (!activeVisible || activeOwner == 0L || activeSource == 0L) return@synchronized null
+            activeCandidatesRev += 1L
+            val rev = activeCandidatesRev
+            safe {
+                nativeStats("candidates") {
+                    put("owner", activeOwner)
+                    put("source", activeSource)
+                    put("revision", rev)
+                }
+            }
+        }
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    fun calendarChanged() { boundary() }
+
+    fun appBackgrounded() { hide() }
+
+    fun appForegrounded() {
+        val period = synchronized(routeLock) { activePeriod } ?: return
+        if (synchronized(routeLock) { activeOwner != 0L && !activeVisible }) {
+            restore(period, latestCandidates)
+        }
+    }
+
+    fun accessChanged() { boundary() }
+
+    fun sessionChanged(session: AppSession?) {
+        if (stopped) return
+        val scope = session?.scope
+        val out = synchronized(routeLock) {
+            if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
+            if (activeOwner == 0L || activeSource == 0L) return@synchronized null
+            if (scope == null || session.offline || !session.verified || !session.statsOverview) {
+                val owner = activeOwner
+                val source = activeSource
+                clearDisplayed()
+                return@synchronized safe {
+                    nativeStats("reset") {
+                        put("owner", owner)
+                        put("source", source)
+                    }
+                }?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
+            }
+            if (activeVisible && activeScope != scope) {
+                // Account or life changed while visible: re-open cleanly under the new scope.
+                val period = activePeriod ?: return@synchronized null
+                activeScope = null // force restore
+                return@synchronized null.also { workers.launch { open(period, latestCandidates) } }
+            }
+            null
+        }
+        out?.let { dispatchEffects(it, isPrefetch = false) }
+    }
+
+    fun shutdown() {
+        stopped = true
+        disarmMidnight()
+        timers.values.forEach(Job::cancel)
+        timers.clear()
+        leave()
+        workers.cancel()
+    }
+
+    // ---- LBQ effect dispatcher (runs outside all native/route locks on account workers) ----
+
+    private fun JsonObject.effectsArray(): List<JsonObject> =
+        (this["effects"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+
+    private fun dispatchEffects(response: JsonObject, isPrefetch: Boolean) {
+        val owner = response["owner"]?.jsonPrimitive?.longOrNull ?: return
+        val source = response["source"]?.jsonPrimitive?.longOrNull ?: 0L
+        val effects = response.effectsArray()
+        if (effects.isEmpty()) return
+
+        for (effect in effects) {
+            when (effect["kind"]?.jsonPrimitive?.contentOrNull) {
+                "cancel_timer" -> {
+                    val token = effect["token"]?.jsonPrimitive?.longOrNull ?: continue
+                    timers.remove(owner to token)?.cancel()
+                }
+                "revoke" -> {
+                    val callId = effect["call"]?.jsonPrimitive?.longOrNull ?: continue
+                    revokeCall(owner, callId)
+                }
+                "wait" -> {
+                    val token = effect["token"]?.jsonPrimitive?.longOrNull ?: continue
+                    val dueMs = effect["due_ms"]?.jsonPrimitive?.longOrNull ?: continue
+                    scheduleWait(owner, source, token, dueMs, isPrefetch)
+                }
+                "prepare" -> {
+                    launchPrepare(owner, source, effect, isPrefetch)
+                }
+                "show" -> {
+                    if (!isPrefetch) {
+                        val gen = effect["generation"]?.jsonPrimitive?.longOrNull ?: continue
+                        val seq = effect["sequence"]?.jsonPrimitive?.longOrNull ?: continue
+                        val status = effect["status"]?.jsonPrimitive?.contentOrNull ?: continue
+                        handleShow(owner, source, gen, seq, status)
+                    }
+                }
+                "failure" -> {
+                    val rule = effect["rule"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val reason = effect["reason"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    safe { android.util.Log.w("NexusStats", "stats lookback ($rule) failed: $reason") }
+                }
+            }
+        }
+    }
+
+    private fun scheduleWait(owner: Long, source: Long, token: Long, dueMs: Long, isPrefetch: Boolean) {
+        if (stopped) return
+        val check = safe {
+            nativeStats("installable") {
+                put("owner", owner)
+                put("token", token)
+                put("due_ms", dueMs)
+            }
+        }
+        if (check?.get("allowed")?.jsonPrimitive?.booleanOrNull != true) return
+        val key = owner to token
+        val job = workers.launch {
+            val waitMs = (dueMs - elapsedNow()).coerceAtLeast(0L)
+            if (waitMs > 0L) delay(waitMs)
+            timers.remove(key)
+            val live = if (isPrefetch) calendar().live(0) else currentLive()
+            val out = safe {
+                nativeStats("timer") {
+                    attachFields(this)
+                    put("owner", owner)
+                    put("source", source)
+                    put("token", token)
+                    put("now_ms", elapsedNow())
+                    live?.let { put("live", it) } ?: put("live", JsonNull)
+                }
+            } ?: return@launch
+            dispatchEffects(out, isPrefetch = isPrefetch)
+        }
+        timers.put(key, job)?.cancel()
+    }
+
+    private fun launchPrepare(owner: Long, source: Long, effect: JsonObject, isPrefetch: Boolean) {
+        if (stopped) return
+        val generation = effect["generation"]?.jsonPrimitive?.longOrNull ?: return
+        val callId = effect["call"]?.jsonPrimitive?.longOrNull ?: return
+        val attemptNum = effect["attempt"]?.jsonPrimitive?.longOrNull ?: return
+        val scopeObj = effect["scope"] as? JsonObject ?: return
+        val path = effect["path"]?.jsonPrimitive?.contentOrNull ?: return
+        val body = effect["body"]?.jsonPrimitive?.contentOrNull ?: return
+        val scope = AppScope(scopeObj)
+
+        val attempt = StatsAttempt(
+            owner = owner,
+            source = source,
+            generation = generation,
+            call = callId,
+            attempt = attemptNum,
+            onAdmit = { att ->
+                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val out = safe {
+                    nativeStats("admit") {
+                        attachFields(this)
+                        put("owner", att.owner)
+                        put("source", att.source)
+                        put("generation", att.generation)
+                        put("call", att.call)
+                        put("attempt", att.attempt)
+                        put("now_ms", elapsedNow())
+                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                    }
+                }
+                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+                out?.get("allowed")?.jsonPrimitive?.booleanOrNull == true
+            },
+            onWrite = { machine, request, ask, atMs, offline, published, att ->
+                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val out = Core.nexusCall(buildJsonObject {
+                    put("machine", machine)
+                    put("offline_here", offline)
+                    put("stats_write", buildJsonObject {
+                        put("request", request)
+                        put("ask", ask)
+                        put("at_ms", atMs)
+                        put("owner", att.owner)
+                        put("source", att.source)
+                        put("generation", att.generation)
+                        put("call", att.call)
+                        put("attempt", att.attempt)
+                        put("now_ms", elapsedNow())
+                        put("check_published", true)
+                        published?.let { put("published_scope", it.wire) }
+                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                    })
+                })
+                dispatchEffects(out, isPrefetch = isPrefetch)
+                StatsAttempt.WriteDecision(
+                    allowed = out["allowed"]?.jsonPrimitive?.booleanOrNull == true,
+                    withdraw = out["withdraw"]?.jsonPrimitive?.booleanOrNull == true,
+                )
+            },
+            onTransportEnded = { ask, att ->
+                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val out = safe {
+                    nativeStats("transport_ended") {
+                        attachFields(this)
+                        put("ask", ask)
+                        put("owner", att.owner)
+                        put("source", att.source)
+                        put("generation", att.generation)
+                        put("call", att.call)
+                        put("attempt", att.attempt)
+                        put("now_ms", elapsedNow())
+                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                    }
+                }
+                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+            },
+        )
+
+        workers.launch {
+            val admitted = attempt.onAdmit(attempt)
+            if (!admitted) {
+                submitDriverDone(attempt, FeatureResult.Stopped, isPrefetch)
+                return@launch
+            }
+            val result = try {
+                postStats(scope, FeaturePost(path, body), attempt)
+            } catch (_: CancellationException) {
+                FeatureResult.Stopped
+            } catch (_: Exception) {
+                FeatureResult.Unreachable
+            }
+            if (result is FeatureResult.NoRoom) {
+                val live = if (isPrefetch) calendar().live(0) else currentLive()
+                val out = safe {
+                    nativeStats("no_room") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("call", callId)
+                        put("attempt", attemptNum)
+                        put("now_ms", elapsedNow())
+                        live?.let { put("live", it) } ?: put("live", JsonNull)
+                    }
+                }
+                if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+            } else {
+                if (result is FeatureResult.HelloPending || result is FeatureResult.NotAvailable) {
+                    boundary()
+                }
+                submitDriverDone(attempt, result, isPrefetch)
+            }
+        }
+    }
+
+    private fun submitDriverDone(attempt: StatsAttempt, result: FeatureResult, isPrefetch: Boolean) {
+        val live = if (isPrefetch) calendar().live(0) else currentLive()
+        val out = safe {
+            nativeStats("driver_done") {
+                attachFields(this)
+                put("owner", attempt.owner)
+                put("source", attempt.source)
+                put("generation", attempt.generation)
+                put("call", attempt.call)
+                put("attempt", attempt.attempt)
+                put("now_ms", elapsedNow())
+                when (result) {
+                    is FeatureResult.Checked -> {
+                        put("status", result.status)
+                        put("body", result.body)
+                    }
+                    FeatureResult.Unreachable -> put("transport", "unreachable")
+                    else -> put("transport", "stopped")
+                }
+                live?.let { put("live", it) } ?: put("live", JsonNull)
+            }
+        }
+        if (out != null) dispatchEffects(out, isPrefetch = isPrefetch)
+    }
+
+    private fun handleShow(owner: Long, source: Long, generation: Long, sequence: Long, status: String) {
+        val matchesRoute = synchronized(routeLock) {
+            activeVisible && activeOwner == owner && activeSource == source && activeGeneration == generation
+        }
+        if (!matchesRoute) return
+        if (status == "cleared") {
+            synchronized(routeLock) {
+                if (activeOwner == owner && activeSource == source && activeGeneration == generation) {
+                    clearDisplayed(keepFirstForScope = currentScope())
+                }
+            }
+            return
+        }
+        val rev = synchronized(routeLock) { activeCandidatesRev }
+        val cands = latestCandidates
+        val period = synchronized(routeLock) { activePeriod } ?: return
+        val scope = currentScope()
+
+        workers.launch(Dispatchers.Default) {
+            val cal = calendar()
+            val live = cal.live(period)
+            val projected = safe {
+                nativeStats("project") {
+                    attachFields(this)
+                    put("owner", owner)
+                    put("source", source)
+                    put("generation", generation)
+                    put("sequence", sequence)
+                    put("revision", rev)
+                    put("browse", 0L)
+                    put("artists", buildJsonArray {
+                        for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
+                    })
+                    put("albums", buildJsonArray {
+                        for ((id, title, artist) in cands.albums) add(buildJsonObject {
+                            put("id", id); put("title", title); put("artist", artist)
+                        })
+                    })
+                    put("playlists", buildJsonArray {
+                        for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
+                    })
+                    put("live", live)
+                }
+            } ?: return@launch
+            dispatchEffects(projected, isPrefetch = false)
+            val proj = projected["projection"] as? JsonObject ?: return@launch
+            val projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
+            val projWords = proj["words"]?.jsonPrimitive?.contentOrNull
+            val projPeriod = proj["period"]?.jsonPrimitive?.intOrNull ?: period
+            val legacyOverview = proj["legacy_overview"]?.jsonPrimitive?.booleanOrNull == true
+            val view = (proj["view"] as? JsonObject)?.let { StatsView.fromCoreJson(it, legacyOverview) }
+            val range = proj["range"] as? JsonObject
+            val browse = proj["browse"]?.jsonPrimitive?.longOrNull ?: 0L
+
+            val firstMs = view?.firstMs ?: synchronized(routeLock) {
+                rememberedFirstMs?.takeIf { it.first == scope }?.second
+            }
+            var filterChips = decodeChips(proj["filters"] as? JsonArray)
+            if (view?.firstMs != null) {
+                val firstLocalMs = cal.localWallMillis(Instant.ofEpochMilli(view.firstMs)).coerceAtLeast(0L)
+                val filterOut = safe {
+                    nativeStats("projection_filters") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("sequence", sequence)
+                        put("revision", rev)
+                        put("browse", browse)
+                        put("first_ms", view.firstMs)
+                        put("first_local_ms", firstLocalMs)
+                        put("live", calendar().live(projPeriod))
+                    }
+                }
+                if (filterOut != null) {
+                    dispatchEffects(filterOut, isPrefetch = false)
+                    if (filterOut["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
+                    filterChips = decodeChips(filterOut["filters"] as? JsonArray)
+                }
+            }
+
+            // Final current guard immediately before publishing to UI state.
+            val guard = safe {
+                nativeStats("current") {
+                    attachFields(this)
+                    put("owner", owner)
+                    put("source", source)
+                    put("generation", generation)
+                    put("sequence", sequence)
+                    put("revision", rev)
+                    put("browse", browse)
+                    put("live", calendar().live(projPeriod))
+                }
+            } ?: return@launch
+            dispatchEffects(guard, isPrefetch = false)
+            if (guard["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
+
+            synchronized(routeLock) {
+                if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation) return@synchronized
+                if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
+                screenState.value = StatsScreenState(
+                    owner = owner,
+                    source = source,
+                    generation = generation,
+                    sequence = sequence,
+                    revision = rev,
+                    browse = browse,
+                    scope = scope,
+                    period = projPeriod,
+                    status = projStatus,
+                    words = projWords,
+                    view = view,
+                    filters = filterChips,
+                    firstMs = firstMs,
+                    range = range,
+                )
+            }
+        }
+    }
+
+    private fun decodeChips(array: JsonArray?): List<Pair<String, Int>> =
+        array.orEmpty().mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val label = obj["label"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val p = obj["period"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+            label to p
+        }
+
+    // ---- One-action history deletion (`Core.nexusListening`, kept separate from reads) ----
 
     /**
      * P80 N2 (C61 K6, K7, L2): deletes the history of the account `scope` is for, and says how it
@@ -274,7 +948,7 @@ internal class AccountListening(
             val now = currentScope()
             if (now != null && now.sameSession(scope) && now != scope) {
                 clearHistory(now)
-                empty(now)
+                resetAfterDelete(now)
                 return ListeningResult.Error("Your listening history was already deleted.", now)
             }
             return said(scope, if (error.unreachable) kind("unreachable") else notDone(error.words), error.waitS)
@@ -309,6 +983,16 @@ internal class AccountListening(
         return said(scope, outcome, waitS)
     }
 
+    private fun resetAfterDelete(atLife: AppScope) {
+        synchronized(routeLock) {
+            rememberedFirstMs = null
+            if (activeVisible && activePeriod != null) {
+                clearDisplayed()
+            }
+        }
+        boundary()
+    }
+
     /** The bridge's words for how the delete ended (`shown`), and that account's history cleared
      *  if it was done. */
     private suspend fun said(scope: AppScope, outcome: JsonObject, waitS: Long?): ListeningResult<AppScope> {
@@ -324,9 +1008,7 @@ internal class AccountListening(
         if (shown["clear"]?.jsonPrimitive?.boolean == true && atLife != null) clearHistory(atLife)
         return when (shown.getValue("shown").jsonPrimitive.content) {
             "deleted" -> {
-                val now = currentScope()?.takeIf { it.sameSession(scope) }
-                if (now != null) empty(now)
-                if (atLife != null) empty(atLife)
+                resetAfterDelete(atLife ?: scope)
                 ListeningResult.Done(atLife ?: scope)
             }
             "signed_out" -> {
@@ -344,7 +1026,7 @@ internal class AccountListening(
     private suspend fun fetchStats(scope: AppScope, unreachableNotDeleted: Boolean = false): JsonObject =
         send(scope, step(scope, "stats"), unreachableNotDeleted = unreachableNotDeleted)
 
-    /** A read or a step of a delete before anything is written. `unreachableNotDeleted`: a delete's
+    /** A step of a delete before anything is written. `unreachableNotDeleted`: a delete's
      *  step, whose "not reached" is said as nothing deleted. A delete's spend is not sent here. */
     private suspend fun send(scope: AppScope, command: JsonObject, invalid: String = INVALID, unreachableNotDeleted: Boolean = false): JsonObject {
         val request = FeaturePost.read(command) ?: throw ListeningFailure(INVALID)

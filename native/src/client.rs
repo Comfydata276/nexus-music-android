@@ -25,8 +25,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use nexus_core::link::host::ClaimHold;
-use nexus_core::nexus::account::{Notice, RequestHead, Stamp};
-use nexus_core::nexus::client::{AppResult, Client, ConnectReason, ConnectShows, LineId, RecapRow};
+use nexus_core::nexus::account::{AccountId, Notice, RequestHead, SessionId, Stamp};
+use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Client, ConnectReason, ConnectShows, LineId, RecapRow};
+use nexus_core::nexus::events::read_queue::Access;
 use nexus_core::nexus::proto::{BackendId, SPEAKS};
 
 use crate::{call_private, link_ingress::{Inbox, Ingress}, link_phone::Phone};
@@ -49,6 +50,119 @@ struct LinkMachine {
 fn machines() -> &'static Mutex<HashMap<u64, Machine>> {
     static MACHINES: OnceLock<Mutex<HashMap<u64, Machine>>> = OnceLock::new();
     MACHINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Live stats-read feature registrations, serialized strictly in lock order
+/// `machines() -> registered_stats() -> listening::Owner`.
+#[derive(Clone, Copy)]
+struct RegisteredStats {
+    owner: u64,
+    source: u64,
+    generation: u64,
+    call: u64,
+    attempt: u64,
+}
+
+fn registered_stats() -> &'static Mutex<HashMap<(u64, u64), RegisteredStats>> {
+    static REGISTERED: OnceLock<Mutex<HashMap<(u64, u64), RegisteredStats>>> = OnceLock::new();
+    REGISTERED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub(crate) struct AppScopeWire {
+    pub(crate) generation: u64,
+    pub(crate) backend: String,
+    pub(crate) account: u64,
+    pub(crate) session: u64,
+    pub(crate) restore: u64,
+    pub(crate) life: u64,
+}
+
+impl AppScopeWire {
+    pub(crate) fn to_scope(&self) -> Option<AppScope> {
+        Some(AppScope {
+            generation: self.generation,
+            backend: BackendId::from_hex(&self.backend)?,
+            account: AccountId::new(self.account)?,
+            session: SessionId::new(self.session)?,
+            restore: self.restore,
+            life: self.life,
+        })
+    }
+}
+
+pub(crate) struct MachineSnapshot {
+    pub(crate) access: Option<Access>,
+    pub(crate) account: Option<(BackendId, AccountId)>,
+    pub(crate) session: Option<AppSession>,
+    pub(crate) held: bool,
+    pub(crate) overview: bool,
+}
+
+fn snapshot_client(
+    client: &Client,
+    offline_here: bool,
+    published_scope: Option<&AppScopeWire>,
+    check_published: bool,
+) -> MachineSnapshot {
+    let raw_session = client.app_session();
+    let held = client.held_status().is_some();
+    let overview = client.stats_overview_supported();
+    let lookback = client.stats_lookback_supported();
+    let account = raw_session.map(|s| (s.scope.backend, s.scope.account));
+    let published_ok = !check_published || match (raw_session, published_scope.and_then(AppScopeWire::to_scope)) {
+        (Some(live), Some(pub_scope)) => live.scope == pub_scope,
+        _ => false,
+    };
+    let access = raw_session.filter(|_| published_ok).map(|mut session| {
+        session.offline |= offline_here;
+        Access { session, held, overview, lookback }
+    });
+    let session = raw_session.map(|mut s| {
+        s.offline |= offline_here;
+        s
+    });
+    MachineSnapshot { access, account, session, held, overview }
+}
+
+/// Sample live machine state under `machines()` before acquiring any stats owner lock.
+pub(crate) fn with_machine_access<T>(
+    machine: u64,
+    offline_here: bool,
+    published_scope: Option<&AppScopeWire>,
+    check_published: bool,
+    f: impl FnOnce(MachineSnapshot) -> T,
+) -> T {
+    let all = machines().lock().unwrap_or_else(|err| err.into_inner());
+    let snap = match all.get(&machine) {
+        Some(entry) => snapshot_client(&entry.client, offline_here, published_scope, check_published),
+        None => MachineSnapshot {
+            access: None,
+            account: None,
+            session: None,
+            held: false,
+            overview: false,
+        },
+    };
+    f(snap)
+}
+
+#[cfg(test)]
+pub(crate) fn test_insert_machine(client: Client) -> u64 {
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    machines().lock().unwrap().insert(number, Machine {
+        client,
+        link: None,
+        test_peer: None,
+    });
+    number
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_machine(machine: u64) {
+    let mut all = machines().lock().unwrap();
+    all.remove(&machine);
+    registered_stats().lock().unwrap().retain(|&(m, _), _| m != machine);
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -188,7 +302,23 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusMachine<'l>(env:
     })
 }
 
-/// `{"machine": n, "call": <the core's envelope>}`; or `{"machine": n, "close": true}`.
+#[derive(Deserialize)]
+struct StatsRegisterIn {
+    request: u64,
+    owner: u64,
+    source: u64,
+    generation: u64,
+    call: u64,
+    attempt: u64,
+}
+
+#[derive(Deserialize)]
+struct StatsRetireIn {
+    request: u64,
+}
+
+/// `{"machine": n, "call": <the core's envelope>}`; or `{"machine": n, "close": true}`;
+/// or a combined `stats_write` / `stats_register` / `stats_retire` operation.
 #[derive(Deserialize)]
 struct CallIn {
     machine: u64,
@@ -201,19 +331,11 @@ struct CallIn {
     #[serde(default)]
     offline_here: bool,
     #[serde(default)]
-    stats_write: Option<serde::de::IgnoredAny>,
-}
-
-#[cfg(test)]
-pub(crate) fn test_insert_machine(client: Client) -> u64 {
-    let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    machines().lock().unwrap().insert(number, Machine { client, link: None, test_peer: None });
-    number
-}
-
-#[cfg(test)]
-pub(crate) fn test_remove_machine(number: u64) {
-    machines().lock().unwrap().remove(&number);
+    stats_register: Option<StatsRegisterIn>,
+    #[serde(default)]
+    stats_retire: Option<StatsRetireIn>,
+    #[serde(default)]
+    stats_write: Option<crate::listening::StatsWriteIn>,
 }
 
 /// What Connect shows (core's `Client::connect_shows`, W28), with core's words for a reason:
@@ -244,6 +366,13 @@ fn recap_row_shown(row: Option<RecapRow>, parsed: &mut serde_json::Value) {
     given["readable"] = row.readable().into();
     if row == RecapRow::Accepted {
         given["accepted_text"] = Notice::RECAP_TEXT.split_once("\n\n").map_or("", |(_, body)| body).into();
+    }
+}
+
+fn app_result_json(result: AppResult) -> serde_json::Value {
+    match result {
+        AppResult::NoRoom => serde_json::Value::String("no_room".into()),
+        other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
     }
 }
 
@@ -280,30 +409,77 @@ struct AppCallPeek {
 ///   core gave that call and the phone has not yet said it took (`null` if none yet);
 /// - `{"stop":{}}`: `app_results`, every result core gave and the phone has not taken; on a
 ///   stop core gives one to every call still open (written: not known; else stopped).
+/// Preserves `NoRoom` as `"no_room"` in `do`, `app_call`, and `stop` snapshots.
 fn app_results_beside(client: &Client, peek: &Peek, parsed: &mut serde_json::Value) {
     mark_no_room(parsed, |id| client.app_call_result(id));
     if let Some(call) = &peek.app_call {
-        parsed["result"] = serde_json::to_value(client.app_call_result(call.request)).unwrap_or(serde_json::Value::Null);
+        parsed["result"] = client.app_call_result(call.request).map(app_result_json).unwrap_or(serde_json::Value::Null);
     }
     if peek.stop.is_some() {
         parsed["app_results"] = client.app_results().into_iter()
-            .map(|(request, result)| serde_json::json!({"request": request, "result": result}))
+            .map(|(request, result)| serde_json::json!({"request": request, "result": app_result_json(result)}))
             .collect::<Vec<_>>().into();
     }
 }
 
-fn app_result_json(result: AppResult) -> serde_json::Value {
-    serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
-}
-
+/// One call to the machine of that number, through `Client::call_json`: its answer as the core
+/// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
+/// Branches explicitly on `stats_register`, `stats_retire`, and `stats_write` BEFORE ordinary
+/// `call_json`, enforcing native lock order `machines() -> registered_stats() -> owner`.
 fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
     let mut all = machines().lock().map_err(|_| REFUSED.to_string())?;
     if given.close {
         all.remove(&given.machine);
+        if let Ok(mut reg) = registered_stats().lock() {
+            reg.retain(|&(m, _), _| m != given.machine);
+        }
         return Ok(serde_json::json!({}));
     }
-    if given.stats_write.is_some() {
-        return Ok(serde_json::json!({}));
+    if let Some(reg_in) = given.stats_register {
+        if !all.contains_key(&given.machine) {
+            return Ok(serde_json::json!({"ok": false}));
+        }
+        let mut reg = registered_stats().lock().map_err(|_| REFUSED.to_string())?;
+        reg.insert((given.machine, reg_in.request), RegisteredStats {
+            owner: reg_in.owner,
+            source: reg_in.source,
+            generation: reg_in.generation,
+            call: reg_in.call,
+            attempt: reg_in.attempt,
+        });
+        return Ok(serde_json::json!({"ok": true}));
+    }
+    if let Some(retire_in) = given.stats_retire {
+        let mut reg = registered_stats().lock().map_err(|_| REFUSED.to_string())?;
+        reg.remove(&(given.machine, retire_in.request));
+        return Ok(serde_json::json!({"ok": true}));
+    }
+    if let Some(sw) = given.stats_write {
+        let reg = registered_stats().lock().map_err(|_| REFUSED.to_string())?;
+        let Some(machine) = all.get_mut(&given.machine) else {
+            drop(reg);
+            drop(all);
+            return Ok(crate::listening::stats_write_missing_machine(sw));
+        };
+        let registered = reg.get(&(given.machine, sw.request)).is_some_and(|entry| {
+            entry.owner == sw.owner
+                && entry.source == sw.source
+                && entry.generation == sw.generation
+                && entry.call == sw.call
+                && entry.attempt == sw.attempt
+        });
+        let snap = snapshot_client(
+            &machine.client,
+            given.offline_here,
+            sw.published_scope.as_ref(),
+            sw.check_published,
+        );
+        return Ok(crate::listening::stats_write_locked(
+            &mut machine.client,
+            registered && !given.offline_here,
+            sw,
+            snap.access,
+        ));
     }
     let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
     let call = given.call.ok_or(REFUSED)?;
@@ -313,6 +489,7 @@ fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
     app_results_beside(&machine.client, &peek, &mut parsed);
     parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
     parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
+    parsed["stats_lookback_supported"] = machine.client.stats_lookback_supported().into();
     parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
     recap_row_shown(machine.client.recap_status().and_then(|status| status.row), &mut parsed);
     let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
@@ -327,8 +504,6 @@ fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
     Ok(parsed)
 }
 
-/// One call to the machine of that number, through `Client::call_json`: its answer as the core
-/// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
     call_private(env, input, nexus_call_in)

@@ -1,18 +1,29 @@
-//! Android projection of checked listening replies and the shared one-action deletion.
+//! Android projection of checked listening replies, the shared LBQ `ReadQueue` owner registry,
+//! and the shared one-action deletion.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use chrono::{DateTime, FixedOffset};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use nexus_core::nexus::account::{self, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
-use nexus_core::nexus::client::words as account_words;
-use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest};
-use nexus_core::nexus::events::stats;
-use chrono::DateTime;
-use crate::client::FeatureScope;
+use nexus_core::nexus::account::{self, AccountId, NotAllowed, Password, Refusal, Reply, RequestId, Stamp};
+use nexus_core::nexus::client::{Client, words as account_words};
+use nexus_core::nexus::events::{
+    self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, habits, lookback,
+    read_queue::{Access, Call, Data, Effects, Page, ReadQueue, Status, Version, Wake, Want},
+    stats,
+};
+use nexus_core::nexus::proto::BackendId;
+use nexus_core::nexus::requests::TransportError;
 
 use crate::call_private;
+use crate::client::{AppScopeWire, FeatureScope, MachineSnapshot, with_machine_access};
+
+// ---- One-action history deletion (`Core.nexusListening`, kept separate from reads) ----
 
 #[derive(Deserialize)]
 struct Answer {
@@ -116,61 +127,10 @@ fn shown_json(shown: Shown) -> Value {
     }
 }
 
-#[derive(Deserialize)]
-struct OverviewSpan {
-    from_ms: u64,
-    before_ms: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case")]
-enum StatsDisplay {
-    Words,
-    Span { period: usize, local_ms: i64 },
-    Filters { first_local_ms: Option<u64>, local_ms: i64 },
-}
-
-pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
-    use StatsDisplay::*;
-    let Ok(given) = serde_json::from_value::<StatsDisplay>(input) else {
-        return Ok(json!({
-            "owner": 0,
-            "source": 0,
-            "generation": 0,
-            "allowed": false,
-            "effects": [],
-            "projection": null,
-        }));
-    };
-    Ok(match given {
-        Words => json!({
-            "title": stats::TITLE, "periods": stats::PERIODS, "all": stats::ALL,
-            "empty": (0..=stats::ALL + 1).map(stats::empty).collect::<Vec<_>>(),
-            "groups": [stats::TOP_SONGS_TITLE, stats::TOP_ARTISTS_TITLE, stats::TOP_ALBUMS_TITLE, stats::TOP_PLAYLISTS_TITLE],
-            "top_genres": stats::TOP_GENRES_TITLE,
-            "unnamed_playlist": stats::UNNAMED_PLAYLIST, "update_server": stats::UPDATE_SERVER,
-            "checking": stats::CHECKING, "unreachable": stats::UNREACHABLE, "offline": stats::OFFLINE,
-            "sign_in": stats::SIGN_IN, "unavailable": stats::UNAVAILABLE, "refresh": stats::REFRESH,
-            "delete_history": stats::DELETE_HISTORY, "deleted": stats::DELETED,
-            "about": stats::ABOUT, "recording_copies": stats::RECORDING_COPIES.replace("from Your stats", "in Settings under Account")
-        }),
-        Span { period, local_ms } => {
-            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
-            let span = stats::span(period, &now);
-            json!({"span": span, "unbounded": span.from_ms == 0 && span.before_ms == events::TIME_MAX_MS + 1})
-        }
-        Filters { first_local_ms, local_ms } => {
-            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
-            json!(stats::filters(first_local_ms, &now).into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>())
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
-    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
-) -> jbyteArray {
-    call_private(env, input, stats_step_json)
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub(crate) struct OverviewSpan {
+    pub(crate) from_ms: u64,
+    pub(crate) before_ms: u64,
 }
 
 fn words(error: HistoryDeleteError) -> String {
@@ -228,7 +188,8 @@ fn step(Input { scope, step }: Input) -> Result<Value, HistoryDeleteError> {
                         "starts": stats::starts(row.starts),
                     })).collect::<Vec<_>>();
                     let mut overview = json!({
-                        "change": receipt.stamp.change, "first_ms": result.first_ms, "starts": result.starts, "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
+                        "change": receipt.stamp.change, "first_ms": result.first_ms, "starts": result.starts,
+                        "figures": result.figures().into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>(),
                         "partial": result.partial.then(stats::partial),
                         "songs": rank(&result.songs), "artists": rank(&result.artists),
                         "albums": rank(&result.albums), "playlists": rank(&result.playlists),
@@ -274,6 +235,1480 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusListening<'l>(
     call_private(env, input, |input: Input| {
         Ok(step(input).unwrap_or_else(refusal))
     })
+}
+
+// ---- Shared LBQ `ReadQueue` owner registry (`Core.nexusStats` + `stats_write`) ----
+
+#[derive(Deserialize, Clone, Debug)]
+pub(crate) struct LiveRoute {
+    pub(crate) page: String,
+    #[serde(default)]
+    pub(crate) period: Option<usize>,
+    pub(crate) utc_ms: i64,
+    pub(crate) offset_min: i32,
+    #[serde(default)]
+    pub(crate) span: Option<OverviewSpan>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub(crate) struct StatsWriteIn {
+    pub(crate) request: u64,
+    pub(crate) ask: u64,
+    pub(crate) at_ms: u64,
+    pub(crate) owner: u64,
+    pub(crate) source: u64,
+    pub(crate) generation: u64,
+    pub(crate) call: u64,
+    pub(crate) attempt: u64,
+    pub(crate) now_ms: u64,
+    #[serde(default)]
+    pub(crate) live: Option<LiveRoute>,
+    #[serde(default)]
+    pub(crate) published_scope: Option<AppScopeWire>,
+    #[serde(default)]
+    pub(crate) check_published: bool,
+}
+
+#[derive(Deserialize)]
+struct ArtistIn {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct AlbumIn {
+    id: String,
+    title: String,
+    artist: String,
+}
+
+#[derive(Deserialize)]
+struct PlaylistIn {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+enum StatsStep {
+    Words,
+    Span { period: usize, local_ms: i64 },
+    Filters { first_local_ms: Option<u64>, local_ms: i64 },
+    BlockedStatus {
+        machine: u64,
+        #[serde(default)]
+        signed_in: bool,
+        #[serde(default)]
+        offline_here: bool,
+    },
+    Attach {
+        machine: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+    },
+    Prefetch {
+        machine: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: LiveRoute,
+    },
+    Want {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Hide {
+        owner: u64,
+        source: u64,
+    },
+    Restore {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Boundary {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Refresh {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Reset {
+        owner: u64,
+        source: u64,
+    },
+    Close {
+        owner: u64,
+        source: u64,
+    },
+    Admit {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        call: u64,
+        attempt: u64,
+        now_ms: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    NoRoom {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        call: u64,
+        attempt: u64,
+        now_ms: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    DriverDone {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        call: u64,
+        attempt: u64,
+        now_ms: u64,
+        #[serde(default)]
+        status: Option<u16>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        transport: Option<String>,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    TransportEnded {
+        machine: u64,
+        ask: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        call: u64,
+        attempt: u64,
+        now_ms: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Installable {
+        owner: u64,
+        token: u64,
+        due_ms: u64,
+    },
+    Timer {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        token: u64,
+        now_ms: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Candidates {
+        owner: u64,
+        source: u64,
+        revision: u64,
+    },
+    Project {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        sequence: u64,
+        revision: u64,
+        #[serde(default)]
+        browse: u64,
+        #[serde(default)]
+        artists: Vec<ArtistIn>,
+        #[serde(default)]
+        albums: Vec<AlbumIn>,
+        #[serde(default)]
+        playlists: Vec<PlaylistIn>,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    ProjectionFilters {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        sequence: u64,
+        revision: u64,
+        #[serde(default)]
+        browse: u64,
+        first_ms: Option<u64>,
+        first_local_ms: Option<u64>,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+    Current {
+        machine: u64,
+        owner: u64,
+        source: u64,
+        generation: u64,
+        sequence: u64,
+        revision: u64,
+        #[serde(default)]
+        browse: u64,
+        #[serde(default)]
+        offline_here: bool,
+        #[serde(default)]
+        published_scope: Option<AppScopeWire>,
+        #[serde(default)]
+        check_published: bool,
+        live: Option<LiveRoute>,
+    },
+}
+
+struct RetainedAttempt {
+    call: Call,
+    granted_ask: Option<u64>,
+    withdrawn: bool,
+    driver_finished: bool,
+    wire_finished: bool,
+}
+
+impl RetainedAttempt {
+    fn is_drained(&self) -> bool {
+        self.driver_finished && (self.granted_ask.is_none() || self.wire_finished)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AcceptedCalendar {
+    today: lookback::LocalDate,
+    offset_min: i32,
+    page: &'static str,
+    period: Option<usize>,
+    span: Option<stats::Span>,
+    query: Option<lookback::Query>,
+}
+
+#[derive(Default)]
+struct OwnerState {
+    queue: ReadQueue,
+    active_source: Option<u64>,
+    /// False immediately after `attach`: the first visible `want` invokes `restore`.
+    attached_once: bool,
+    /// True once any visible route event occurred; blocks delayed non-visible prefetch.
+    saw_route_event: bool,
+    /// Active non-visible prefetch source & call ID, cancelled immediately when a visible route opens.
+    prefetch_source: Option<u64>,
+    prefetch_call_id: Option<u64>,
+    hidden: bool,
+    closed: bool,
+    version: Version,
+    candidates_rev: u64,
+    /// Reserved for PHONE-S6: local month browsing ordering ticket.
+    browse: u64,
+    /// Reserved for PHONE-S6: selected month token (None in PHONE-S5).
+    month: Option<String>,
+    /// Accepted calendar sample for the current generation (S6 reservation: captures `today`
+    /// from the exact same clock sample as `Want`).
+    calendar: Option<AcceptedCalendar>,
+    attempts: HashMap<(u64, u64), RetainedAttempt>,
+    active_timer: Option<u64>,
+    log_gate: lookback::LookbackLogGate,
+}
+
+impl OwnerState {
+    fn sync_calendar(&mut self, sample: Option<&ParsedLive>) {
+        match self.queue.selected() {
+            None => {
+                self.calendar = None;
+                self.month = None;
+                self.browse = 0;
+            }
+            Some(want) => {
+                let (page, period, span, query) = match want.page() {
+                    Page::Stats { period, span, query } => ("stats", Some(period), Some(span), query),
+                    Page::December(query) => ("december", None, None, Some(query)),
+                };
+                if let Some(parsed) = sample {
+                    let changed = self.calendar.as_ref().is_none_or(|old| {
+                        old.today != parsed.today
+                            || old.offset_min != parsed.offset_min
+                            || old.page != page
+                            || old.period != period
+                            || old.span != span
+                            || old.query != query
+                    });
+                    if changed {
+                        self.calendar = Some(AcceptedCalendar {
+                            today: parsed.today,
+                            offset_min: parsed.offset_min,
+                            page,
+                            period,
+                            span,
+                            query,
+                        });
+                        self.month = None;
+                        self.browse = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        self.closed
+            && self.active_source.is_none()
+            && self.prefetch_source.is_none()
+            && self.attempts.is_empty()
+            && self.active_timer.is_none()
+    }
+}
+
+struct Owner {
+    id: u64,
+    account: (BackendId, AccountId),
+    state: Mutex<OwnerState>,
+}
+
+struct Registry {
+    next_owner: u64,
+    next_source: u64,
+    by_id: HashMap<u64, Arc<Owner>>,
+    by_account: HashMap<(BackendId, AccountId), u64>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self { next_owner: 1, next_source: 1, by_id: HashMap::new(), by_account: HashMap::new() }
+    }
+}
+
+impl Registry {
+    fn alloc_owner(&mut self) -> Result<u64, String> {
+        let id = self.next_owner;
+        self.next_owner = id.checked_add(1).ok_or_else(|| "stats owner counter exhausted".to_string())?;
+        Ok(id)
+    }
+
+    fn alloc_source(&mut self) -> Result<u64, String> {
+        let id = self.next_source;
+        self.next_source = id.checked_add(1).ok_or_else(|| "stats source counter exhausted".to_string())?;
+        Ok(id)
+    }
+
+    fn get_or_create(&mut self, account: (BackendId, AccountId)) -> Result<Arc<Owner>, String> {
+        if let Some(&id) = self.by_account.get(&account) {
+            if let Some(owner) = self.by_id.get(&id) {
+                return Ok(owner.clone());
+            }
+        }
+        let id = self.alloc_owner()?;
+        let owner = Arc::new(Owner { id, account, state: Mutex::new(OwnerState::default()) });
+        self.by_id.insert(id, owner.clone());
+        self.by_account.insert(account, id);
+        Ok(owner)
+    }
+
+    fn lookup(&self, id: u64) -> Option<Arc<Owner>> {
+        self.by_id.get(&id).cloned()
+    }
+
+    fn maybe_reap(&mut self, owner: &Arc<Owner>, drained: bool) {
+        if !drained {
+            return;
+        }
+        if self.by_account.get(&owner.account) == Some(&owner.id) {
+            self.by_account.remove(&owner.account);
+        }
+        self.by_id.remove(&owner.id);
+    }
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
+}
+
+struct ParsedLive {
+    now: DateTime<FixedOffset>,
+    today: lookback::LocalDate,
+    offset_min: i32,
+    want: Option<Want>,
+}
+
+/// Validates a `LiveRoute` sample and computes `Option<Want>` against `access` and `account`.
+/// Returns `Err(())` only if the sample itself is malformed (invalid offset/date/period/span).
+fn resolve_live(
+    account: (BackendId, AccountId),
+    access: Option<Access>,
+    live: Option<&LiveRoute>,
+) -> Result<Option<ParsedLive>, ()> {
+    let Some(live) = live else { return Ok(None) };
+    if !(-840..=840).contains(&live.offset_min) {
+        return Err(());
+    }
+    let offset = FixedOffset::east_opt(live.offset_min * 60).ok_or(())?;
+    let utc = DateTime::from_timestamp_millis(live.utc_ms).ok_or(())?;
+    let now = utc.with_timezone(&offset);
+    let today = lookback::LocalDate::new(now.date_naive()).ok_or(())?;
+    let matching_access = access.filter(|a| (a.session.scope.backend, a.session.scope.account) == account);
+    let want = match live.page.as_str() {
+        "stats" => {
+            let period = live.period.ok_or(())?;
+            if !(period <= 6 || (1000..=9999).contains(&period)) {
+                return Err(());
+            }
+            let span = live.span.ok_or(())?;
+            if span.from_ms >= span.before_ms || span.before_ms > events::TIME_MAX_MS + 1 {
+                return Err(());
+            }
+            let core_span = stats::Span { from_ms: span.from_ms, before_ms: span.before_ms };
+            matching_access.and_then(|a| a.stats(period, &now, core_span))
+        }
+        "december" => {
+            // December entry rules arrive in S7A/S7b; reserve the page tag cleanly without inventing policy.
+            None
+        }
+        _ => return Err(()),
+    };
+    Ok(Some(ParsedLive { now, today, offset_min: live.offset_min, want }))
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Cleared => "cleared",
+        Status::Loading => "loading",
+        Status::Partial => "partial",
+        Status::Ready => "ready",
+        Status::RetryNextTick => "retry_next_tick",
+        Status::Error(_) => "error",
+    }
+}
+
+fn status_words(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Cleared => None,
+        Status::Loading => Some(stats::CHECKING),
+        Status::Partial | Status::Ready | Status::RetryNextTick => None,
+        Status::Error(words) => Some(words),
+    }
+}
+
+fn blocked_status_words(snap: &MachineSnapshot, signed_in: bool, offline_here: bool) -> Option<&'static str> {
+    match snap.session {
+        None if signed_in => Some(stats::UNREACHABLE),
+        None => Some(stats::SIGN_IN),
+        Some(s) if offline_here || s.offline => Some(stats::OFFLINE),
+        Some(s) if !s.verified && s.checking => Some(stats::CHECKING),
+        Some(s) if !s.verified => Some(stats::UNREACHABLE),
+        Some(_) if snap.held => Some(account_words::HELD_STATS),
+        Some(_) if !snap.overview => Some(stats::UPDATE_SERVER),
+        Some(_) => None,
+    }
+}
+
+fn collect_effects(
+    state: &mut OwnerState,
+    effects: Effects,
+    sample: Option<&ParsedLive>,
+    fresh: Option<Want>,
+    now_ms: u64,
+    extra_revokes: &[u64],
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for &call_id in extra_revokes {
+        out.push(json!({"kind": "revoke", "call": call_id}));
+    }
+    collect_effects_into(state, effects, sample, fresh, now_ms, &mut out);
+    out
+}
+
+fn collect_effects_into(
+    state: &mut OwnerState,
+    effects: Effects,
+    sample: Option<&ParsedLive>,
+    fresh: Option<Want>,
+    now_ms: u64,
+    out: &mut Vec<Value>,
+) {
+    state.sync_calendar(sample);
+    if let Some(token) = effects.cancel_timer {
+        if state.active_timer == Some(token) {
+            state.active_timer = None;
+        }
+        out.push(json!({"kind": "cancel_timer", "token": token}));
+    }
+    if let Some(call_id) = effects.revoke {
+        for attempt in state.attempts.values_mut() {
+            if attempt.call.id() == call_id {
+                attempt.withdrawn = true;
+            }
+        }
+        out.push(json!({"kind": "revoke", "call": call_id}));
+    }
+    if let Some(wake) = effects.wait {
+        if state.queue.installable(wake) {
+            state.active_timer = Some(wake.token);
+            out.push(json!({"kind": "wait", "token": wake.token, "due_ms": wake.due_ms}));
+        }
+    }
+    if let Some(version) = effects.show {
+        state.version = version;
+        if let Some((status, _)) = state.queue.view(version) {
+            out.push(json!({
+                "kind": "show",
+                "generation": version.generation,
+                "sequence": version.sequence,
+                "status": status_name(status),
+            }));
+        }
+    }
+    if let Some((rule, reason)) = effects.failure {
+        if state.log_gate.should_log(rule, &reason) {
+            let kind = match rule {
+                lookback::CountRule::AllStarts => "all_starts",
+                lookback::CountRule::Heard30s => "heard_30s",
+            };
+            out.push(json!({"kind": "failure", "rule": kind, "reason": reason}));
+        }
+    }
+    if let Some(call) = effects.prepare {
+        match call.post() {
+            Ok((path, body, limit)) => {
+                if let Ok(body_str) = std::str::from_utf8(body.bytes()) {
+                    state.attempts.insert((call.id(), call.attempt()), RetainedAttempt {
+                        call,
+                        granted_ask: None,
+                        withdrawn: false,
+                        driver_finished: false,
+                        wire_finished: false,
+                    });
+                    if state.prefetch_source.is_some() && state.active_source.is_none() {
+                        state.prefetch_call_id = Some(call.id());
+                    }
+                    out.push(json!({
+                        "kind": "prepare",
+                        "generation": call.generation(),
+                        "call": call.id(),
+                        "attempt": call.attempt(),
+                        "scope": call.scope(),
+                        "path": path,
+                        "body": body_str,
+                        "limit": limit,
+                    }));
+                } else {
+                    let settled = state.queue.driver_done(call.decode(Err(TransportError::Stopped)), fresh, now_ms);
+                    collect_effects_into(state, settled, sample, fresh, now_ms, out);
+                }
+            }
+            Err(_) => {
+                let settled = state.queue.driver_done(call.decode(Err(TransportError::Stopped)), fresh, now_ms);
+                collect_effects_into(state, settled, sample, fresh, now_ms, out);
+            }
+        }
+    }
+}
+
+fn active_response_source(state: &OwnerState, fallback: u64) -> u64 {
+    state.active_source.or(state.prefetch_source).unwrap_or(fallback)
+}
+
+fn envelope(owner: u64, source: u64, generation: u64, effects: Vec<Value>) -> Value {
+    json!({
+        "owner": owner,
+        "source": source,
+        "generation": generation,
+        "effects": effects,
+    })
+}
+
+fn envelope_allowed(owner: u64, source: u64, generation: u64, allowed: bool, effects: Vec<Value>) -> Value {
+    json!({
+        "owner": owner,
+        "source": source,
+        "generation": generation,
+        "allowed": allowed,
+        "effects": effects,
+    })
+}
+
+#[derive(Serialize)]
+struct ChipOut {
+    period: usize,
+    label: String,
+    selected: bool,
+}
+
+fn stats_chips(period: usize) -> Vec<ChipOut> {
+    let selected_chip = period.min(stats::ALL);
+    stats::PERIODS.iter().enumerate().map(|(index, &label)| ChipOut {
+        period: index,
+        label: label.to_owned(),
+        selected: index == selected_chip,
+    }).collect()
+}
+
+fn stats_filter_chips(period: usize, first_local_ms: Option<u64>, now: &DateTime<FixedOffset>) -> Vec<ChipOut> {
+    let wall_now = DateTime::from_timestamp_millis(
+        now.naive_local().and_utc().timestamp_millis(),
+    ).unwrap_or_else(|| now.to_utc());
+    let mut rows = stats::filters(first_local_ms, &wall_now);
+    // Preserve a selected calendar year even before the full first_ms list arrives.
+    if period >= 1000 && !rows.iter().any(|(_, p)| *p == period) {
+        rows.push((period.to_string(), period));
+    }
+    rows.into_iter().map(|(label, p)| ChipOut {
+        period: p,
+        label,
+        selected: p == period,
+    }).collect()
+}
+
+fn range_json(cal: Option<&AcceptedCalendar>) -> Value {
+    let Some(cal) = cal else { return Value::Null };
+    json!({
+        "day": cal.today.to_string(),
+        "offset_min": cal.offset_min,
+        "span": cal.span,
+        "query": cal.query,
+    })
+}
+
+/// Combined native write guard called from `Core.nexusCall` under lock order
+/// `machines() -> registered_stats() -> owner`.
+pub(crate) fn stats_write_locked(
+    client: &mut Client,
+    registered_and_online: bool,
+    sw: StatsWriteIn,
+    access: Option<Access>,
+) -> Value {
+    let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
+        return json!({
+            "owner": sw.owner, "source": sw.source, "generation": 0,
+            "allowed": false, "withdraw": true, "effects": [],
+        });
+    };
+    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let parsed = resolve_live(owner.account, access, sw.live.as_ref());
+    let (sample, fresh) = match &parsed {
+        Ok(Some(p)) => (Some(p), p.want),
+        Ok(None) | Err(()) => (None, None),
+    };
+    let Some(call) = state.attempts.get(&(sw.call, sw.attempt)).map(|a| a.call) else {
+        let effects = if parsed.is_err() && state.active_source == Some(sw.source) {
+            let next = state.queue.generation() + 1;
+            let eff = state.queue.select(next, None);
+            collect_effects(&mut state, eff, None, None, sw.now_ms, &[])
+        } else {
+            Vec::new()
+        };
+        let generation = state.queue.generation();
+        let src = active_response_source(&state, sw.source);
+        return json!({
+            "owner": owner.id, "source": src, "generation": generation,
+            "allowed": false, "withdraw": true, "effects": effects,
+        });
+    };
+    let already_withdrawn = state.attempts.get(&(sw.call, sw.attempt)).is_some_and(|a| a.withdrawn);
+    let already_granted = state.attempts.get(&(sw.call, sw.attempt)).is_some_and(|a| a.granted_ask.is_some());
+
+    if already_withdrawn || already_granted || !registered_and_online || !client.app_call_waiting(sw.request) {
+        // Normal gate denied: still process any live boundary change before returning.
+        let eff = state.queue.boundary(call.generation(), fresh);
+        let effects = collect_effects(&mut state, eff, sample, fresh, sw.now_ms, &[]);
+        let generation = state.queue.generation();
+        let src = active_response_source(&state, sw.source);
+        return json!({
+            "owner": owner.id, "source": src, "generation": generation,
+            "allowed": false,
+            "withdraw": already_withdrawn || !registered_and_online,
+            "effects": effects,
+        });
+    }
+
+    // Step 1: non-claiming queue admission check (evaluates live boundary & room timeout).
+    let admit = state.queue.admit(call, fresh, sw.now_ms);
+    let mut effects = Vec::new();
+    collect_effects_into(&mut state, admit.effects, sample, fresh, sw.now_ms, &mut effects);
+    if !admit.allowed {
+        if let Some(a) = state.attempts.get_mut(&(sw.call, sw.attempt)) {
+            a.withdrawn = true;
+        }
+        let generation = state.queue.generation();
+        let src = active_response_source(&state, sw.source);
+        return json!({
+            "owner": owner.id, "source": src, "generation": generation,
+            "allowed": false, "withdraw": true, "effects": effects,
+        });
+    }
+
+    // Step 2: run the usual consuming `grant_ask` ONCE under the same locks.
+    if !client.grant_ask(sw.ask, sw.at_ms) {
+        // Ordinary core/epoch denial: do NOT mark withdrawn so core can re-hold the request.
+        let generation = state.queue.generation();
+        let src = active_response_source(&state, sw.source);
+        return json!({
+            "owner": owner.id, "source": src, "generation": generation,
+            "allowed": false, "withdraw": false, "effects": effects,
+        });
+    }
+
+    // Step 3: final one-use `claim` under the same locks; record the granted ask identity.
+    let claim = state.queue.claim(call, fresh);
+    collect_effects_into(&mut state, claim.effects, sample, fresh, sw.now_ms, &mut effects);
+    if claim.allowed {
+        if let Some(a) = state.attempts.get_mut(&(sw.call, sw.attempt)) {
+            a.granted_ask = Some(sw.ask);
+        }
+    } else if let Some(a) = state.attempts.get_mut(&(sw.call, sw.attempt)) {
+        a.withdrawn = true;
+    }
+    let generation = state.queue.generation();
+    let src = active_response_source(&state, sw.source);
+    json!({
+        "owner": owner.id,
+        "source": src,
+        "generation": generation,
+        "allowed": claim.allowed,
+        "withdraw": !claim.allowed,
+        "effects": effects,
+    })
+}
+
+pub(crate) fn stats_write_missing_machine(sw: StatsWriteIn) -> Value {
+    let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(sw.owner) else {
+        return json!({
+            "owner": sw.owner, "source": sw.source, "generation": 0,
+            "allowed": false, "withdraw": true, "effects": [],
+        });
+    };
+    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let effects = if let Some(call) = state.attempts.get(&(sw.call, sw.attempt)).map(|a| a.call) {
+        let eff = state.queue.boundary(call.generation(), None);
+        collect_effects(&mut state, eff, None, None, sw.now_ms, &[])
+    } else {
+        Vec::new()
+    };
+    let generation = state.queue.generation();
+    let src = active_response_source(&state, sw.source);
+    json!({
+        "owner": owner.id, "source": src, "generation": generation,
+        "allowed": false, "withdraw": true, "effects": effects,
+    })
+}
+
+fn maybe_reap_owner(owner: &Arc<Owner>, drained: bool) {
+    if drained {
+        registry().lock().unwrap_or_else(|e| e.into_inner()).maybe_reap(owner, true);
+    }
+}
+
+pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
+    let given: StatsStep = serde_json::from_value(input).map_err(|_| "unsupported stats step".to_string())?;
+    match given {
+        StatsStep::Words => Ok(json!({
+            "title": stats::TITLE, "periods": stats::PERIODS, "all": stats::ALL,
+            "empty": (0..=stats::ALL + 1).map(stats::empty).collect::<Vec<_>>(),
+            "groups": [stats::TOP_SONGS_TITLE, stats::TOP_ARTISTS_TITLE, stats::TOP_ALBUMS_TITLE, stats::TOP_PLAYLISTS_TITLE],
+            "top_genres": stats::TOP_GENRES_TITLE,
+            "unnamed_playlist": stats::UNNAMED_PLAYLIST, "update_server": stats::UPDATE_SERVER,
+            "checking": stats::CHECKING, "unreachable": stats::UNREACHABLE, "offline": stats::OFFLINE,
+            "sign_in": stats::SIGN_IN, "unavailable": stats::UNAVAILABLE, "refresh": stats::REFRESH,
+            "delete_history": stats::DELETE_HISTORY, "deleted": stats::DELETED,
+            "about": stats::ABOUT, "about_with_first_song": stats::ABOUT_WITH_FIRST_SONG,
+            "recording_copies": stats::RECORDING_COPIES.replace("from Your stats", "in Settings under Account")
+        })),
+        StatsStep::Span { period, local_ms } => {
+            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
+            let span = stats::span(period, &now);
+            Ok(json!({"span": span, "unbounded": span.from_ms == 0 && span.before_ms == events::TIME_MAX_MS + 1}))
+        }
+        StatsStep::Filters { first_local_ms, local_ms } => {
+            let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
+            Ok(json!(stats::filters(first_local_ms, &now).into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>()))
+        }
+        StatsStep::BlockedStatus { machine, signed_in, offline_here } => {
+            Ok(with_machine_access(machine, offline_here, None, false, |snap| {
+                json!({"words": blocked_status_words(&snap, signed_in, offline_here)})
+            }))
+        }
+        StatsStep::Attach { machine, offline_here, published_scope, check_published } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(account) = snap.account else {
+                    return Ok(envelope(0, 0, 0, Vec::new()));
+                };
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let owner = reg.get_or_create(account)?;
+                let source = reg.alloc_source()?;
+                drop(reg);
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.active_source = Some(source);
+                state.attached_once = false;
+                state.saw_route_event = true;
+                state.closed = false;
+                state.prefetch_source = None;
+                // Revoke any in-flight start-up prefetch immediately (even if already granted on
+                // the wire) so a slow prefetch can never hold up a visible open/tap.
+                let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
+                let mut effects = Vec::new();
+                for &call_id in &extra_revokes {
+                    for attempt in state.attempts.values_mut() {
+                        if attempt.call.id() == call_id {
+                            attempt.withdrawn = true;
+                        }
+                    }
+                    effects.push(json!({"kind": "revoke", "call": call_id}));
+                }
+                let generation = state.queue.generation();
+                let candidates_rev = state.candidates_rev;
+                Ok(json!({
+                    "owner": owner.id,
+                    "source": source,
+                    "generation": generation,
+                    "candidates_rev": candidates_rev,
+                    "effects": effects,
+                }))
+            })
+        }
+        StatsStep::Prefetch { machine, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(account) = snap.account else {
+                    return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
+                };
+                // Prefetch is strictly for ordinary Today (period 0) only.
+                if live.page != "stats" || live.period != Some(0) {
+                    return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
+                }
+                let Ok(Some(parsed)) = resolve_live(account, snap.access, Some(&live)) else {
+                    return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
+                };
+                if parsed.want.is_none() {
+                    return Ok(envelope_allowed(0, 0, 0, false, Vec::new()));
+                }
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let owner = reg.get_or_create(account)?;
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                // Never disturb a hidden owner, an active visible source, or any owner that has
+                // already seen a route event; refuse delayed prefetch cleanly.
+                if state.saw_route_event || state.hidden || state.active_source.is_some()
+                    || state.queue.selected().is_some() || state.prefetch_source.is_some()
+                {
+                    let gen = state.queue.generation();
+                    let src = active_response_source(&state, 0);
+                    return Ok(envelope_allowed(owner.id, src, gen, false, Vec::new()));
+                }
+                let source = reg.alloc_source()?;
+                drop(reg);
+                state.prefetch_source = Some(source);
+                state.closed = false;
+                let next = state.queue.generation() + 1;
+                let eff = state.queue.select(next, parsed.want);
+                let effects = collect_effects(&mut state, eff, Some(&parsed), parsed.want, 0, &[]);
+                let gen = state.queue.generation();
+                Ok(envelope_allowed(owner.id, source, gen, true, effects))
+            })
+        }
+        StatsStep::Want { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) {
+                    let gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                }
+                state.saw_route_event = true;
+                let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let next = state.queue.generation() + 1;
+                let eff = if !state.attached_once || state.hidden {
+                    state.attached_once = true;
+                    state.hidden = false;
+                    state.queue.restore(next, fresh)
+                } else {
+                    state.queue.select(next, fresh)
+                };
+                let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
+                let gen = state.queue.generation();
+                Ok(envelope(owner.id, source, gen, effects))
+            })
+        }
+        StatsStep::Restore { machine, owner: owner_id, source, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) {
+                    let gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                }
+                state.saw_route_event = true;
+                state.attached_once = true;
+                state.hidden = false;
+                let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let next = state.queue.generation() + 1;
+                let eff = state.queue.restore(next, fresh);
+                let effects = collect_effects(&mut state, eff, sample, fresh, 0, &extra_revokes);
+                let gen = state.queue.generation();
+                Ok(envelope(owner.id, source, gen, effects))
+            })
+        }
+        StatsStep::Hide { owner: owner_id, source } => {
+            let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                return Ok(envelope(owner_id, source, 0, Vec::new()));
+            };
+            let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active_source != Some(source) {
+                let gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+            }
+            state.saw_route_event = true;
+            state.hidden = true;
+            let next = state.queue.generation() + 1;
+            let eff = state.queue.hide(next);
+            let effects = collect_effects(&mut state, eff, None, None, 0, &[]);
+            let gen = state.queue.generation();
+            Ok(envelope(owner.id, source, gen, effects))
+        }
+        StatsStep::Boundary { machine, owner: owner_id, source, generation, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) || state.hidden {
+                    let gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let eff = if state.queue.selected().is_none() && fresh.is_some() && generation == state.queue.generation() {
+                    let next = state.queue.generation() + 1;
+                    state.queue.select(next, fresh)
+                } else {
+                    state.queue.boundary(generation, fresh)
+                };
+                let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
+                let gen = state.queue.generation();
+                Ok(envelope(owner.id, source, gen, effects))
+            })
+        }
+        StatsStep::Refresh { machine, owner: owner_id, source, generation, force, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) || state.hidden {
+                    let gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let eff = if state.queue.selected().is_none() && fresh.is_some() && generation == state.queue.generation() {
+                    let next = state.queue.generation() + 1;
+                    state.queue.select(next, fresh)
+                } else if state.queue.selected() != fresh {
+                    state.queue.boundary(generation, fresh)
+                } else {
+                    state.queue.refresh(generation, force)
+                };
+                let effects = collect_effects(&mut state, eff, sample, fresh, 0, &[]);
+                let gen = state.queue.generation();
+                Ok(envelope(owner.id, source, gen, effects))
+            })
+        }
+        StatsStep::Reset { owner: owner_id, source } => {
+            let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                return Ok(envelope(owner_id, source, 0, Vec::new()));
+            };
+            let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active_source != Some(source) {
+                let gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+            }
+            state.saw_route_event = true;
+            let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
+            let next = state.queue.generation() + 1;
+            let eff = state.queue.select(next, None);
+            let effects = collect_effects(&mut state, eff, None, None, 0, &extra_revokes);
+            let gen = state.queue.generation();
+            Ok(envelope(owner.id, source, gen, effects))
+        }
+        StatsStep::Close { owner: owner_id, source } => {
+            let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                return Ok(envelope(owner_id, source, 0, Vec::new()));
+            };
+            let (gen, effects, drained) = {
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                // A stale close cannot detach a newer subscriber.
+                if state.active_source != Some(source) {
+                    let gen = state.queue.generation();
+                    return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                }
+                state.saw_route_event = true;
+                state.active_source = None;
+                state.closed = true;
+                let extra_revokes: Vec<u64> = state.prefetch_call_id.take().into_iter().collect();
+                let next = state.queue.generation() + 1;
+                let eff = state.queue.select(next, None);
+                let effects = collect_effects(&mut state, eff, None, None, 0, &extra_revokes);
+                (state.queue.generation(), effects, state.is_drained())
+            };
+            maybe_reap_owner(&owner, drained);
+            Ok(envelope(owner.id, source, gen, effects))
+        }
+        StatsStep::Admit { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope_allowed(owner_id, source, 0, false, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
+                    let gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                };
+                if state.attempts.get(&(call_id, attempt)).is_some_and(|a| a.withdrawn) {
+                    let gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let perm = state.queue.admit(call, fresh, now_ms);
+                if !perm.allowed {
+                    if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
+                        a.withdrawn = true;
+                    }
+                }
+                let effects = collect_effects(&mut state, perm.effects, sample, fresh, now_ms, &[]);
+                let gen = state.queue.generation();
+                let src = active_response_source(&state, source);
+                Ok(envelope_allowed(owner.id, src, gen, perm.allowed, effects))
+            })
+        }
+        StatsStep::NoRoom { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let (gen, src, effects, drained) = {
+                    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
+                        let gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    };
+                    if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
+                        a.driver_finished = true;
+                        if a.is_drained() {
+                            state.attempts.remove(&(call_id, attempt));
+                        }
+                    }
+                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let (sample, fresh) = match &parsed {
+                        Ok(Some(p)) => (Some(p), p.want),
+                        Ok(None) | Err(()) => (None, None),
+                    };
+                    let eff = state.queue.no_room(call, fresh, now_ms);
+                    let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
+                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                };
+                maybe_reap_owner(&owner, drained);
+                Ok(envelope(owner.id, src, gen, effects))
+            })
+        }
+        StatsStep::DriverDone { machine, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, status, body, transport, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let (gen, src, effects, drained) = {
+                    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(call) = state.attempts.get(&(call_id, attempt)).map(|a| a.call) else {
+                        let gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    };
+                    if state.prefetch_call_id == Some(call_id) {
+                        state.prefetch_call_id = None;
+                    }
+                    if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
+                        a.driver_finished = true;
+                        if a.is_drained() {
+                            state.attempts.remove(&(call_id, attempt));
+                        }
+                    }
+                    let reply = match (status, body.as_deref(), transport.as_deref()) {
+                        (Some(code), Some(text), None) => Ok((code, text.as_bytes())),
+                        (_, _, Some("unreachable")) => Err(TransportError::Unreachable),
+                        _ => Err(TransportError::Stopped),
+                    };
+                    let completed = call.decode(reply);
+                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let (sample, fresh) = match &parsed {
+                        Ok(Some(p)) => (Some(p), p.want),
+                        Ok(None) | Err(()) => (None, None),
+                    };
+                    let eff = state.queue.driver_done(completed, fresh, now_ms);
+                    let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
+                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                };
+                maybe_reap_owner(&owner, drained);
+                Ok(envelope(owner.id, src, gen, effects))
+            })
+        }
+        StatsStep::TransportEnded { machine, ask, owner: owner_id, source, generation: _, call: call_id, attempt, now_ms, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let (gen, src, effects, drained) = {
+                    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    // Require matching granted ask identity; ignore cleanup of any denied/replaced ask.
+                    let matched = state.attempts.get(&(call_id, attempt))
+                        .filter(|a| a.granted_ask == Some(ask) && !a.wire_finished)
+                        .map(|a| a.call);
+                    let Some(call) = matched else {
+                        let gen = state.queue.generation();
+                        return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+                    };
+                    if let Some(a) = state.attempts.get_mut(&(call_id, attempt)) {
+                        a.wire_finished = true;
+                        if a.is_drained() {
+                            state.attempts.remove(&(call_id, attempt));
+                        }
+                    }
+                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let (sample, fresh) = match &parsed {
+                        Ok(Some(p)) => (Some(p), p.want),
+                        Ok(None) | Err(()) => (None, None),
+                    };
+                    let eff = state.queue.transport_ended(call, fresh, now_ms);
+                    let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
+                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                };
+                maybe_reap_owner(&owner, drained);
+                Ok(envelope(owner.id, src, gen, effects))
+            })
+        }
+        StatsStep::Installable { owner: owner_id, token, due_ms } => {
+            let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                return Ok(envelope_allowed(owner_id, 0, 0, false, Vec::new()));
+            };
+            let state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let allowed = state.queue.installable(Wake { token, due_ms });
+            let gen = state.queue.generation();
+            let src = active_response_source(&state, 0);
+            Ok(envelope_allowed(owner.id, src, gen, allowed, Vec::new()))
+        }
+        StatsStep::Timer { machine, owner: owner_id, source, token, now_ms, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope(owner_id, source, 0, Vec::new()));
+                };
+                let (gen, src, effects, drained) = {
+                    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.active_timer == Some(token) {
+                        state.active_timer = None;
+                    }
+                    let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                    let (sample, fresh) = match &parsed {
+                        Ok(Some(p)) => (Some(p), p.want),
+                        Ok(None) | Err(()) => (None, None),
+                    };
+                    let eff = state.queue.timer(token, fresh, now_ms);
+                    let effects = collect_effects(&mut state, eff, sample, fresh, now_ms, &[]);
+                    (state.queue.generation(), active_response_source(&state, source), effects, state.is_drained())
+                };
+                maybe_reap_owner(&owner, drained);
+                Ok(envelope(owner.id, src, gen, effects))
+            })
+        }
+        StatsStep::Candidates { owner: owner_id, source, revision } => {
+            let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                return Ok(envelope(owner_id, source, 0, Vec::new()));
+            };
+            let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active_source != Some(source) || state.hidden || revision < state.candidates_rev {
+                let gen = state.queue.generation();
+                return Ok(envelope(owner.id, active_response_source(&state, source), gen, Vec::new()));
+            }
+            state.candidates_rev = revision;
+            let version = state.version;
+            let effects = if let Some((status, _)) = state.queue.view(version) {
+                vec![json!({
+                    "kind": "show",
+                    "generation": version.generation,
+                    "sequence": version.sequence,
+                    "status": status_name(status),
+                })]
+            } else {
+                Vec::new()
+            };
+            let gen = state.queue.generation();
+            Ok(envelope(owner.id, source, gen, effects))
+        }
+        StatsStep::Project { machine, owner: owner_id, source, generation, sequence, revision, browse, artists, albums, playlists, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(json!({"owner": owner_id, "source": source, "generation": 0, "effects": [], "projection": Value::Null}));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) || state.hidden || state.closed {
+                    let gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": gen, "effects": [], "projection": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let boundary_eff = state.queue.boundary(generation, fresh);
+                let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
+                let current_gen = state.queue.generation();
+                let target = Version { generation, sequence };
+                if current_gen != generation || state.version != target || state.candidates_rev != revision || state.browse != browse {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                }
+                let Some((status, data)) = state.queue.view(target) else {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                };
+                let cal = state.calendar.clone();
+                let (page, period, chips, filters, view_json, legacy_overview) = match (cal.as_ref(), data) {
+                    (Some(c), Some(Data::Stats(stats_data))) if c.page == "stats" => {
+                        let period = c.period.unwrap_or(0);
+                        let artist_cands: Vec<lookback::ArtistCandidate<'_>> = artists.iter()
+                            .map(|a| lookback::ArtistCandidate { id: a.id.as_str(), name: a.name.as_str() }).collect();
+                        let album_cands: Vec<lookback::AlbumCandidate<'_>> = albums.iter()
+                            .map(|a| lookback::AlbumCandidate { id: a.id.as_str(), title: a.title.as_str(), artist: a.artist.as_str() }).collect();
+                        let playlist_cands: Vec<lookback::PlaylistCandidate<'_>> = playlists.iter()
+                            .map(|p| lookback::PlaylistCandidate { id: p.id.as_str(), name: p.name.as_str() }).collect();
+                        let candidates = lookback::LibraryCandidates {
+                            artists: &artist_cands,
+                            albums: &album_cands,
+                            playlists: &playlist_cands,
+                        };
+                        let habit_cal = match stats_data {
+                            lookback::StatsData::Lookback { .. } => {
+                                let Some(query) = c.query else {
+                                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
+                                };
+                                Some(habits::Calendar { query, today: c.today, month: state.month.as_deref() })
+                            }
+                            lookback::StatsData::Overview(_) => None,
+                        };
+                        let projected = lookback::project_stats(period, stats_data, &candidates, habit_cal);
+                        let is_legacy = matches!(stats_data, lookback::StatsData::Overview(_));
+                        let chips = stats_chips(period);
+                        let filters = sample.map(|p| stats_filter_chips(period, None, &p.now)).unwrap_or_default();
+                        (Some("stats"), Some(period), chips, filters, serde_json::to_value(&projected).unwrap_or(Value::Null), is_legacy)
+                    }
+                    (Some(c), None) if c.page == "stats" => {
+                        let period = c.period.unwrap_or(0);
+                        let chips = stats_chips(period);
+                        let filters = sample.map(|p| stats_filter_chips(period, None, &p.now)).unwrap_or_default();
+                        (Some("stats"), Some(period), chips, filters, Value::Null, false)
+                    }
+                    _ => (None, None, Vec::new(), Vec::new(), Value::Null, false),
+                };
+                Ok(json!({
+                    "owner": owner.id,
+                    "source": source,
+                    "generation": current_gen,
+                    "effects": effects,
+                    "projection": {
+                        "generation": generation,
+                        "sequence": sequence,
+                        "revision": revision,
+                        "browse": browse,
+                        "page": page,
+                        "period": period,
+                        "range": range_json(cal.as_ref()),
+                        "chips": chips,
+                        "filters": filters,
+                        "status": status_name(status),
+                        "words": status_words(status),
+                        "legacy_overview": legacy_overview,
+                        "view": view_json,
+                    }
+                }))
+            })
+        }
+        StatsStep::ProjectionFilters { machine, owner: owner_id, source, generation, sequence, revision, browse, first_ms, first_local_ms, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(json!({"owner": owner_id, "source": source, "generation": 0, "allowed": false, "effects": [], "filters": Value::Null}));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) || state.hidden || state.closed {
+                    let gen = state.queue.generation();
+                    return Ok(json!({"owner": owner.id, "source": active_response_source(&state, source), "generation": gen, "allowed": false, "effects": [], "filters": Value::Null}));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let boundary_eff = state.queue.boundary(generation, fresh);
+                let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
+                let current_gen = state.queue.generation();
+                let target = Version { generation, sequence };
+                if current_gen != generation || state.version != target || state.candidates_rev != revision || state.browse != browse {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": effects, "filters": Value::Null}));
+                }
+                let Some((_, data)) = state.queue.view(target) else {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": effects, "filters": Value::Null}));
+                };
+                let version_first = match data {
+                    Some(Data::Stats(s)) => s.first_ms(),
+                    _ => None,
+                };
+                if version_first != first_ms {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": effects, "filters": Value::Null}));
+                }
+                let period = state.calendar.as_ref().and_then(|c| c.period).unwrap_or(0);
+                let Some(p) = sample else {
+                    return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "allowed": false, "effects": effects, "filters": Value::Null}));
+                };
+                let filters = stats_filter_chips(period, first_local_ms, &p.now);
+                Ok(json!({
+                    "owner": owner.id,
+                    "source": source,
+                    "generation": current_gen,
+                    "allowed": true,
+                    "effects": effects,
+                    "filters": filters,
+                }))
+            })
+        }
+        StatsStep::Current { machine, owner: owner_id, source, generation, sequence, revision, browse, offline_here, published_scope, check_published, live } => {
+            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+                    return Ok(envelope_allowed(owner_id, source, 0, false, Vec::new()));
+                };
+                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active_source != Some(source) || state.hidden || state.closed {
+                    let gen = state.queue.generation();
+                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), gen, false, Vec::new()));
+                }
+                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+                let (sample, fresh) = match &parsed {
+                    Ok(Some(p)) => (Some(p), p.want),
+                    Ok(None) | Err(()) => (None, None),
+                };
+                let boundary_eff = state.queue.boundary(generation, fresh);
+                let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
+                let current_gen = state.queue.generation();
+                let target = Version { generation, sequence };
+                let allowed = current_gen == generation
+                    && state.version == target
+                    && state.candidates_rev == revision
+                    && state.browse == browse
+                    && state.queue.view(target).is_some();
+                Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
+            })
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
+) -> jbyteArray {
+    call_private(env, input, stats_step_json)
 }
 
 #[cfg(test)]

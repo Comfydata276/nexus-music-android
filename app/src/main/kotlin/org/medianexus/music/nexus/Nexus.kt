@@ -170,9 +170,6 @@ class Nexus internal constructor(
     /** The machine's number in the core; 0 until it is made. Set on [worker]. */
     @Volatile private var machine = 0L
 
-    /** The core machine handle, for the shared stats read-queue adapter and tests. */
-    internal fun statsMachine(): Long = machine
-
     /** What is kept, as last put in place. Only touched on [worker]. */
     private var parts = NexusKept.Parts.NONE
     private var noticesSeen = JsonArray(emptyList())
@@ -197,6 +194,7 @@ class Nexus internal constructor(
     @Volatile private var liveApp: AppSession? = null
     private var failedLifeMove: AppScope? = null
     private val features = mutableMapOf<Long, FeatureFlight>()
+    private val statsRequests = mutableMapOf<Pair<Long, Long>, Long>()
     private val featureResults = mutableMapOf<Long, JsonElement>()
     /** A call's own limit, and the longer wait for a deed written (tests shorten them). */
     internal var featureWithinMs = FEATURE_WITHIN_MS
@@ -521,7 +519,10 @@ class Nexus internal constructor(
     }
 
     private fun showHeld(body: JsonObject?) {
-        keptHeld.value = body?.let(HeldStatus::read)?.takeIf { it.isOf(parts.saved?.let(JournalScope::saved)) }
+        val next = body?.let(HeldStatus::read)?.takeIf { it.isOf(parts.saved?.let(JournalScope::saved)) }
+        val changed = keptHeld.value != next
+        keptHeld.value = next
+        if (changed) listening.accessChanged()
     }
 
     private val jamsOffered = MutableStateFlow(false)
@@ -882,6 +883,7 @@ class Nexus internal constructor(
         post: FeaturePost,
         allowed: () -> Boolean = { true },
         sharing: Boolean = false,
+        stats: StatsAttempt? = null,
     ): FeatureResult {
         val request = featureNumbers.incrementAndGet()
         val done = CompletableDeferred<FeatureResult>()
@@ -890,7 +892,11 @@ class Nexus internal constructor(
                 done.complete(FeatureResult.Stopped)
                 return@onWorker
             }
-            features[request] = FeatureFlight(scope, post.deletesHistory, sharing, done, allowed)
+            if (stats != null) {
+                statsRegister(machine, request, stats)
+                statsRequests[stats.owner to stats.call] = request
+            }
+            features[request] = FeatureFlight(scope, post.deletesHistory, sharing, done, allowed, stats)
             tell(buildJsonObject {
                 put("app_post", buildJsonObject {
                     put("request", request)
@@ -923,6 +929,42 @@ class Nexus internal constructor(
      *  Offline or not. */
     internal fun coreSession(): AppScope? = liveApp?.scope
 
+    internal fun statsMachine(): Long = machine
+    internal fun statsOffline(): Boolean = stopped.get() || criticalKeepFailed || offlineNow()
+    internal fun statsPublishedScope(): AppScope? = featureSession.value?.scope
+
+    internal fun revokeStats(owner: Long, callId: Long) = onWorker {
+        val request = statsRequests.remove(owner to callId) ?: return@onWorker
+        val flight = features[request]
+        if (flight != null) flight.localWithdraw = true
+        if (machine != 0L) statsRetire(machine, request)
+        giveUp(request)
+    }
+
+    private fun statsRegister(machineNumber: Long, request: Long, stats: StatsAttempt) {
+        safe {
+            Core.nexusCall(buildJsonObject {
+                put("machine", machineNumber)
+                put("stats_register", buildJsonObject {
+                    put("request", request)
+                    put("owner", stats.owner)
+                    put("source", stats.source)
+                    put("generation", stats.generation)
+                    put("call", stats.call)
+                    put("attempt", stats.attempt)
+                })
+            })
+        }
+    }
+
+    private fun statsRetire(machineNumber: Long, request: Long) {
+        safe {
+            Core.nexusCall(buildJsonObject {
+                put("machine", machineNumber)
+                put("stats_retire", buildJsonObject { put("request", request) })
+            })
+        }
+    }
     /** On [worker]: core holds this call's deed as written and has given no result yet. */
     private fun featureWaitsForCore(request: Long): Boolean {
         if (request !in features || request in featureResults || machine == 0L) return false
@@ -937,6 +979,10 @@ class Nexus internal constructor(
      *  result comes as any other; nothing is completed here. */
     private fun giveUp(request: Long) {
         val flight = features[request] ?: return
+        flight.stats?.let { stats ->
+            if (statsRequests[stats.owner to stats.call] == request) statsRequests.remove(stats.owner to stats.call)
+            if (machine != 0L) statsRetire(machine, request)
+        }
         if (flight.givenUp) return
         flight.givenUp = true
         tell(buildJsonObject { put("app_cancelled", buildJsonObject { put("request", request) }) })
@@ -978,7 +1024,7 @@ class Nexus internal constructor(
             app.copy(checking = false), liveCapability.value, JsonObject(app.scope.wire.filterKeys { it in SHARING_OWNER_KEYS } + ("device" to device)),
         )
         if (app?.scope != sharingClock?.scope || app?.offline == true || app?.verified == false) sharingClock = null
-        listening.sessionChanged(app?.scope)
+        listening.sessionChanged(app)
         statsSignIn?.takeIf { it == app?.scope }?.let { scope ->
             statsSignIn = null
             if (app?.verified == true && !app.offline && app.statsOverview) statsSignedIn(scope)
@@ -990,6 +1036,10 @@ class Nexus internal constructor(
         featureResults.clear()
         for ((request, result) in results) {
             val flight = features.remove(request) ?: continue
+            flight.stats?.let { stats ->
+                if (statsRequests[stats.owner to stats.call] == request) statsRequests.remove(stats.owner to stats.call)
+                if (machine != 0L) statsRetire(machine, request)
+            }
             deliver(request, flight, FeatureResult.fromCore(result, flight.answer), app)
         }
     }
@@ -1009,6 +1059,7 @@ class Nexus internal constructor(
      */
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
+        listening.shutdown()
         phoneLink?.shut()
         val closer = {
             live?.cancelSocket()
@@ -1036,6 +1087,7 @@ class Nexus internal constructor(
                         flight.done.complete(result?.let { FeatureResult.fromCore(it, flight.answer) } ?: FeatureResult.Stopped)
                     }
                     features.clear()
+                    statsRequests.clear()
                     featureResults.clear()
                     if (number != 0L) {
                         quiet { Core.nexusCall(buildJsonObject { put("machine", number); put("close", true) }) }
@@ -1134,6 +1186,7 @@ class Nexus internal constructor(
         val nextApp = (out["app_session"] as? JsonObject)?.let(AppSession::read)?.copy(
             lyricsSearch = (out["lyrics_search_supported"] as? JsonPrimitive)?.booleanOrNull == true,
             statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
+            statsLookback = (out["stats_lookback_supported"] as? JsonPrimitive)?.booleanOrNull == true,
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp
@@ -1205,7 +1258,7 @@ class Nexus internal constructor(
         }
     }
 
-    private data class PreparedHttpWrite(val machine: Long, val feature: FeatureFlight?)
+    private data class PreparedHttpWrite(val machine: Long, val request: Long?, val feature: FeatureFlight?)
 
     /** Publish any offline or resume change before the transport reaches its header write. */
     private fun prepareHttpWrite(request: Long?): PreparedHttpWrite? = try {
@@ -1218,18 +1271,48 @@ class Nexus internal constructor(
             if (offline) return@submit null
             val feature = if (request == null) null else features[request] ?: return@submit null
             if (feature != null && (feature.givenUp || !feature.allowed() || !canUseFeature(feature.scope))) return@submit null
-            PreparedHttpWrite(machine, feature)
+            val stats = feature?.stats
+            if (stats != null && !stats.onAdmit(stats)) {
+                feature.localWithdraw = true
+                return@submit null
+            }
+            PreparedHttpWrite(machine, request, feature)
         }.get()
     } catch (_: Exception) {
         null
     }
 
-    /** Sample the registered ask immediately before OkHttp starts writing its headers. */
-    private fun mayWriteHttp(prepared: PreparedHttpWrite, id: JsonPrimitive): Boolean {
+    /** Sample the registered ask immediately before OkHttp starts writing its headers.
+     *  For LBQ stats reads, replaces the separate `waits_for` path with the single combined
+     *  native `stats_write` operation (lock order `machine -> registered feature/ask -> owner`). */
+    private fun mayWriteHttp(
+        prepared: PreparedHttpWrite,
+        id: JsonPrimitive,
+        onGrantedAsk: (Long) -> Unit = {},
+    ): Boolean {
         if (machine != prepared.machine || stopped.get() || criticalKeepFailed || offlineNow()) return false
         val feature = prepared.feature
         if (feature != null && (feature.givenUp || !feature.allowed() ||
             featureSession.value?.scope != feature.scope)) return false
+        val stats = feature?.stats
+        val reqId = prepared.request
+        if (stats != null && reqId != null) {
+            val askId = id.longOrNull ?: return false
+            val decision = try {
+                stats.onWrite(prepared.machine, reqId, askId, elapsed(), offlineNow(), featureSession.value?.scope, stats)
+            } catch (closed: CoreException) {
+                if (!stopped.get()) throw closed
+                return false
+            }
+            if (!decision.allowed) {
+                if (decision.withdraw) feature.localWithdraw = true
+                return false
+            }
+            // Native claim recorded `granted_ask = askId`: register cleanup unconditionally
+            // so `transport_ended(askId)` always runs even if shutdown races this return.
+            onGrantedAsk(askId)
+            return !stopped.get() && !criticalKeepFailed
+        }
         val check = buildJsonObject {
             put("waits_for", buildJsonObject { put("ask", id); put("at_ms", elapsed()) })
         }
@@ -1515,16 +1598,19 @@ class Nexus internal constructor(
     private fun send(ask: JsonObject) {
         val id = ask["id"] as? JsonPrimitive ?: return
         val request = (ask["app_request"] as? JsonPrimitive)?.longOrNull
-        if (request != null) {
+        val statsAttempt = if (request != null) {
             val flight = features[request] ?: run { happened(cancelledAsk(id)); return }
             flight.ask = id
-        }
+            flight.stats
+        } else null
         try {
             calls.execute {
                 var sample: SharingClock.Sample? = null
+                var localWithdraw = false
                 val result = try {
                     beforeAsk?.invoke(this)
-                    if (stopped.get()) cancelledAsk(id) else outcome(id, ask, request) { sample = it }
+                    if (stopped.get()) cancelledAsk(id)
+                    else outcome(id, ask, request, statsAttempt, { sample = it }) { localWithdraw = true }
                 } catch (e: Exception) {
                     failed(id, "connect", null)
                 } catch (e: LinkageError) {
@@ -1533,7 +1619,7 @@ class Nexus internal constructor(
                 if (request == null) {
                     happened(result)
                 } else {
-                    onWorker { featureAnswered(request, result, sample) }
+                    onWorker { featureAnswered(request, result, sample, localWithdraw) }
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
@@ -1542,10 +1628,18 @@ class Nexus internal constructor(
     }
 
     /** P80 N1 (C61 L1): whatever came of a call's ask goes to core, which alone decides the
-     *  call's result (a dropped ask: core holds it again, or settles it). */
-    private fun featureAnswered(request: Long, event: JsonElement, sample: SharingClock.Sample?) {
+     *  call's result (a dropped ask: core holds it again, or settles it). For a deliberate local
+     *  stats withdrawal, sends `app_cancelled` BEFORE `ask_cancelled` so core does not count
+     *  the local decision against Reach. */
+    private fun featureAnswered(
+        request: Long,
+        event: JsonElement,
+        sample: SharingClock.Sample?,
+        localWithdraw: Boolean = false,
+    ) {
         val flight = features[request]
         if (flight == null || event is JsonObject && "ask_cancelled" in event) {
+            if (localWithdraw || flight?.localWithdraw == true) giveUp(request)
             tell(event)
             return
         }
@@ -1568,7 +1662,14 @@ class Nexus internal constructor(
             .also { http = it }
     }
 
-    private fun outcome(id: JsonPrimitive, ask: JsonObject, request: Long?, observed: (SharingClock.Sample?) -> Unit): JsonElement {
+    private fun outcome(
+        id: JsonPrimitive,
+        ask: JsonObject,
+        request: Long?,
+        statsAttempt: StatsAttempt?,
+        observed: (SharingClock.Sample?) -> Unit,
+        onLocalWithdraw: () -> Unit,
+    ): JsonElement {
         val url = (ask["url"] as? JsonPrimitive)?.contentOrNull?.toHttpUrlOrNull()
         // (The machine only ever asks over HTTPS, at the address the person typed: anything else
         // is not sent.)
@@ -1581,6 +1682,7 @@ class Nexus internal constructor(
         val client = backendHttp()
         calling.incrementAndGet()
         var prepared: PreparedHttpWrite? = null
+        var grantedAsk: Long? = null
         val sent = try {
             exchange(
                 client, url, post, authorization, body, userAgent, within, most, reading,
@@ -1589,7 +1691,7 @@ class Nexus internal constructor(
                     if (prepared != null) afterHttpPreparedForTests?.invoke(url.encodedPath)
                     prepared != null
                 },
-                mayWrite = { prepared?.let { mayWriteHttp(it, id) } == true },
+                mayWrite = { prepared?.let { mayWriteHttp(it, id) { askId -> grantedAsk = askId } } == true },
                 diagnosticsOff = { recording?.diagnostics?.explicitlyOff == true },
                 clock = clock.takeIf { request != null },
                 heardBackend = { stamp ->
@@ -1605,6 +1707,14 @@ class Nexus internal constructor(
             inFlight.remove(id)
             calling.decrementAndGet()
             body.fill(0)
+            // Always signal transport_ended for the granted ask after actual I/O ends,
+            // even if the feature table or session closed immediately after native claim.
+            grantedAsk?.let { askId ->
+                statsAttempt?.onTransportEnded?.invoke(askId, statsAttempt)
+            }
+        }
+        if (sent is Sent.Dropped && prepared?.feature?.localWithdraw == true) {
+            onLocalWithdraw()
         }
         if (sent is Sent.Answer) {
             observed(sent.clock)

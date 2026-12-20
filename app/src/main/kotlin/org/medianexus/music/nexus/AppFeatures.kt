@@ -121,6 +121,31 @@ internal sealed interface FeatureResult {
 }
 
 /**
+ * LBQ stats read attempt carried through `Nexus.postFeature`, `FeatureFlight`, and `Line.kt`'s
+ * header write boundary.
+ */
+internal class StatsAttempt(
+    val owner: Long,
+    val source: Long,
+    val generation: Long,
+    val call: Long,
+    val attempt: Long,
+    val onAdmit: (StatsAttempt) -> Boolean,
+    val onWrite: (
+        machine: Long,
+        request: Long,
+        ask: Long,
+        atMs: Long,
+        offline: Boolean,
+        published: AppScope?,
+        attempt: StatsAttempt,
+    ) -> WriteDecision,
+    val onTransportEnded: (ask: Long, attempt: StatsAttempt) -> Unit,
+) {
+    data class WriteDecision(val allowed: Boolean, val withdraw: Boolean)
+}
+
+/**
  * One app call, from its `app_post` until core's result for it is delivered (P80 N1, C61 L1/L2):
  * only core completes it (`app_result`), and the phone tells core when it took that result
  * (`app_taken`). Staging belongs to the driver thread. [givenUp]: the caller stopped waiting
@@ -132,10 +157,12 @@ internal class FeatureFlight(
     val sharing: Boolean,
     val done: CompletableDeferred<FeatureResult>,
     val allowed: () -> Boolean,
+    val stats: StatsAttempt? = null,
 ) {
     var ask: JsonPrimitive? = null
     var answer: FeatureResult.Checked? = null
     @Volatile var givenUp: Boolean = false
+    @Volatile var localWithdraw: Boolean = false
 }
 
 /** A Rust Requests operation keeps this endpoint for its entire lifetime. */

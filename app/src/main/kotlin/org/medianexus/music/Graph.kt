@@ -813,6 +813,26 @@ class Graph(
         }
         scope.launch { car.state.collect { recording.diagnostics.car(it.connected) } }
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
+        scope.launch {
+            resumed.drop(1).distinctUntilChanged().collect { inFront ->
+                if (inFront) nexus?.listening?.appForegrounded() else nexus?.listening?.appBackgrounded()
+            }
+        }
+        // Calendar / zone / clock changes re-evaluate any visible stats period immediately.
+        run {
+            val calendarReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: android.content.Intent) {
+                    nexus?.listening?.calendarChanged()
+                }
+            }
+            val filter = android.content.IntentFilter().apply {
+                addAction(android.content.Intent.ACTION_TIME_CHANGED)
+                addAction(android.content.Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(android.content.Intent.ACTION_DATE_CHANGED)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(calendarReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else app.registerReceiver(calendarReceiver, filter)
+        }
         // P71: the screen lit or dark changes what paints the followed player: a turn at once.
         if (BuildConfig.NEXUS_ONE_HOST && phoneLink != null) {
             val screen = object : android.content.BroadcastReceiver() {
