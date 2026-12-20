@@ -1800,7 +1800,9 @@ class PlaybackService : MediaLibraryService() {
     /** Set while a queue is put in place that is not a change made here. */
     private var queueQuiet = false
 
-    private class LinkMark(val revision: Long, val valid: () -> Boolean, val previous: String?) {
+    private class LinkMark(
+        val revision: Long, val valid: () -> Boolean, val previous: String?, val previousClaim: SavedSharingClaim?,
+    ) {
         var owner: String? = null
     }
 
@@ -1812,7 +1814,7 @@ class PlaybackService : MediaLibraryService() {
         save()
         val revision = queueRevision
         fun still() = linkMark?.revision == revision && queueRevision == revision && authorized()
-        val mark = LinkMark(revision, ::still, queueTaken)
+        val mark = LinkMark(revision, ::still, queueTaken, queueSharingClaim)
         val writer = kept.linkWriter(tag, ::still) ?: return null
         linkMark = mark
         return LinkSide.MarkPlan(
@@ -1821,13 +1823,17 @@ class PlaybackService : MediaLibraryService() {
                 if (linkMark === mark && still()) {
                     mark.owner = owner
                     queueTaken = owner
+                    queueSharingClaim = null
                     true
                 } else false
             },
             release = {
                 if (linkMark === mark) {
                     linkMark = null
-                    if (mark.owner != null && queueTaken == mark.owner && queueRevision == revision) queueTaken = mark.previous
+                    if (mark.owner != null && queueTaken == mark.owner && queueRevision == revision) {
+                        queueTaken = mark.previous
+                        queueSharingClaim = mark.previousClaim
+                    }
                 }
             },
         )
