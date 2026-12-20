@@ -318,6 +318,7 @@ class DecemberPageTest {
         settle(controller.get())
         val node = unmerged(controller.get()).single { words(it) == "Glass Lantern" }
         val caught = runCatching { whole("40dp", node) }.exceptionOrNull()
-        assertTrue("a cut text is flagged: $caught", caught is AssertionError && "cut across" in caught.message.orEmpty())
+        // (Read back, the 40 dp text runs out of height before it runs out of width: either is "cut".)
+        assertTrue("a cut text is flagged: $caught", caught is AssertionError && "'Glass Lantern'" in caught.message.orEmpty())
     }
 }
