@@ -32,6 +32,32 @@ struct MusicIn {
     count: u64,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CustomRankIn {
+    key: String,
+    name: String,
+    detail: String,
+    album: String,
+    starts: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CustomOverviewIn {
+    starts: u64,
+    first_ms: Option<u64>,
+    unique_songs: u64,
+    unique_artists: u64,
+    heard_ms: u64,
+    partial: bool,
+    songs: Vec<CustomRankIn>,
+    artists: Vec<CustomRankIn>,
+    albums: Vec<CustomRankIn>,
+    playlists: Vec<CustomRankIn>,
+    genres: Vec<CustomRankIn>,
+}
+
 #[derive(Deserialize)]
 struct StandInIn {
     /// "hello", "recap_notice", "recap_notice_accepted", "signed_in", "music_login", "devices", "signed_out", "forced_out",
@@ -52,6 +78,12 @@ struct StandInIn {
     count: u64,
     #[serde(default = "first_life")]
     life: u64,
+    #[serde(default)]
+    change: Option<u64>,
+    #[serde(default)]
+    day: Option<String>,
+    #[serde(default)]
+    overview: Option<CustomOverviewIn>,
     /// Whose answer it is, for a test with more than one person.
     #[serde(default = "first_account")]
     account: u64,
@@ -79,7 +111,14 @@ const SESSION_ID: u64 = 11;
 
 fn receipt(given: &StandInIn, count: u64) -> Option<Receipt> {
     Some(Receipt {
-        stamp: Stamp { backend: BackendId::from_hex(&given.backend)?, restore: 1, account: AccountId::new(given.account)?, life: given.life, change: given.life, tag: StampTag::from_bytes([7; 32]) },
+        stamp: Stamp {
+            backend: BackendId::from_hex(&given.backend)?,
+            restore: 1,
+            account: AccountId::new(given.account)?,
+            life: given.life,
+            change: given.change.unwrap_or(given.life),
+            tag: StampTag::from_bytes([7; 32]),
+        },
         music_login_count: count,
     })
 }
@@ -110,11 +149,12 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
     call_private(env, input, |given: StandInIn| {
         let count = given.music.as_ref().map(|music| music.count).unwrap_or(given.count);
         match given.kind.as_str() {
-            "hello" | "hello_overview" | "hello_recording_2" | "hello_recording_3" | "hello_recap" => {
+            "hello" | "hello_overview" | "hello_lookback" | "hello_recording_2" | "hello_recording_3" | "hello_recap" => {
                 let version = Version::parse("0.2.0").ok_or(BAD)?;
                 let backend = BackendId::from_hex(&given.backend).ok_or(BAD)?;
                 let hello = match given.kind.as_str() {
                     "hello_overview" => Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY]).ok_or(BAD)?,
+                    "hello_lookback" => Hello::new(version, backend, SPEAKS, &["accounts", events::stats::CAPABILITY, events::lookback::CAPABILITY]).ok_or(BAD)?,
                     "hello_recording_2" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::GENRES_CAPABILITY]).ok_or(BAD)?,
                     "hello_recording_3" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::GENRES_CAPABILITY, Notice::RECORDING_CAPABILITY]).ok_or(BAD)?,
                     "hello_recap" => Hello::new(version, backend, SPEAKS, &["accounts", Notice::RECORDING_CAPABILITY, events::recap::CAPABILITY, events::recap::NOTICE_CAPABILITY]).ok_or(BAD)?,
@@ -198,8 +238,30 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                 Refusal::TooManyTries(account::Wait::new(12).ok_or(BAD)?),
             ))),
             "password_changed" => reply!((|| Some(Reply::Done { result: PasswordChanged {}, receipt: receipt(&given, count)? }))()),
-            "overview" | "overview_empty" | "overview_genres" => reply!((|| {
-                let mut result = if given.kind != "overview_empty" {
+            "overview" | "overview_empty" | "overview_genres" | "overview_custom" => reply!((|| {
+                let mut result = if given.kind == "overview_custom" {
+                    let custom = given.overview.as_ref()?;
+                    let map_ranks = |rows: &[CustomRankIn]| rows.iter().map(|r| events::stats::Rank {
+                        key: r.key.clone(),
+                        name: r.name.clone(),
+                        detail: r.detail.clone(),
+                        album: r.album.clone(),
+                        starts: r.starts,
+                    }).collect();
+                    events::stats::Overview {
+                        starts: custom.starts,
+                        first_ms: custom.first_ms,
+                        unique_songs: custom.unique_songs,
+                        unique_artists: custom.unique_artists,
+                        heard_ms: custom.heard_ms,
+                        partial: custom.partial,
+                        songs: map_ranks(&custom.songs),
+                        artists: map_ranks(&custom.artists),
+                        albums: map_ranks(&custom.albums),
+                        playlists: map_ranks(&custom.playlists),
+                        genres: map_ranks(&custom.genres),
+                    }
+                } else if given.kind != "overview_empty" {
                     events::stats::Overview {
                         starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 76_000,
                         ..Default::default()
@@ -210,6 +272,78 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStandIn<'l>(env:
                         name: "Fixture genre".into(), starts: 2, key: String::new(), detail: String::new(), album: String::new(),
                     });
                 }
+                Some(Reply::Done { result, receipt: receipt(&given, count)? })
+            })()),
+            "lookback" | "lookback_first_heard" | "lookback_empty" => reply!((|| {
+                use events::lookback::{CountRule, DayTotal, FirstPlay, LocalDate, Lookback, Rank};
+                let rule = if given.kind == "lookback_first_heard" { CountRule::Heard30s } else { CountRule::AllStarts };
+                let empty = given.kind == "lookback_empty";
+                let date = given.day.as_deref().and_then(LocalDate::parse)
+                    .unwrap_or_else(|| LocalDate::from_ymd(2026, 12, 20).unwrap());
+                let starts = if empty { 0 } else { 4 };
+                let mut by_hour = [0u64; 24];
+                let mut by_weekday = [0u64; 7];
+                if !empty {
+                    by_hour[7] = starts;
+                    by_weekday[6] = starts;
+                }
+                let result = Lookback {
+                    first_ms: (!empty).then_some(1_796_074_920_000),
+                    rule,
+                    starts,
+                    plays: starts,
+                    heard_ms: starts * 180_000,
+                    short_heard: 0,
+                    unknown_heard: 0,
+                    unreadable_rows_scanned: 0,
+                    fallback_local_plays: 0,
+                    estimated_offset_min: None,
+                    unique_songs: if empty { 0 } else { 2 },
+                    unique_artists: if empty { 0 } else { 1 },
+                    unique_albums: if empty { 0 } else { 1 },
+                    unique_playlists: if empty { 0 } else { 1 },
+                    unique_genres: if empty { 0 } else { 1 },
+                    songs: if empty { Vec::new() } else {
+                        vec![Rank {
+                            key: "song-1".into(), name: "Harbour Fog".into(), detail: "Lantern Crew".into(),
+                            album: "Harbour Lights".into(), plays: 4, heard_ms: 720_000,
+                        }]
+                    },
+                    artists: if empty { Vec::new() } else {
+                        vec![Rank {
+                            key: String::new(), name: "Lantern Crew".into(), detail: String::new(),
+                            album: String::new(), plays: 4, heard_ms: 720_000,
+                        }]
+                    },
+                    albums: if empty { Vec::new() } else {
+                        vec![Rank {
+                            key: String::new(), name: "Harbour Lights".into(), detail: "Lantern Crew".into(),
+                            album: String::new(), plays: 4, heard_ms: 720_000,
+                        }]
+                    },
+                    playlists: if empty { Vec::new() } else {
+                        vec![Rank {
+                            key: "pl-1".into(), name: "Night Drive".into(), detail: String::new(),
+                            album: String::new(), plays: 4, heard_ms: 720_000,
+                        }]
+                    },
+                    genres: if empty { Vec::new() } else {
+                        vec![Rank {
+                            key: String::new(), name: "Chamber Pop".into(), detail: String::new(),
+                            album: String::new(), plays: 4, heard_ms: 720_000,
+                        }]
+                    },
+                    first_play: (!empty && rule == CountRule::Heard30s).then(|| FirstPlay {
+                        song_id: "song-1".into(), title: "Harbour Fog".into(), artist: "Lantern Crew".into(),
+                        album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
+                        local_date: date, local_hour: 7, local_minute: 42, local_estimated: false,
+                    }),
+                    days: if empty { Vec::new() } else { vec![DayTotal { date, plays: 4, heard_ms: 720_000 }] },
+                    by_hour_plays: by_hour,
+                    by_hour_heard_ms: [0; 24],
+                    by_weekday_plays: by_weekday,
+                    by_weekday_heard_ms: [0; 7],
+                };
                 Some(Reply::Done { result, receipt: receipt(&given, count)? })
             })()),
             "stats" => reply!((|| {

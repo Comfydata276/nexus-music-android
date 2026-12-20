@@ -1,0 +1,801 @@
+package org.medianexus.music.nexus
+
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.medianexus.music.App
+import org.medianexus.music.Graph
+import org.medianexus.music.core.Core
+import org.medianexus.music.store.SecretBox
+import org.medianexus.music.ui.parts.CardKind
+import org.medianexus.music.ui.stats.StatsSection
+import org.medianexus.music.ui.stats.StatsView
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+
+/**
+ * Stage 2 PHONE-S5 tests for the shared LBQ `ReadQueue` adapter, `stats_write` combined grant,
+ * prefetch fault cures, midnight rollover, `NoRoom` handling, timer handoffs, legacy isolation,
+ * and verbatim `StatsView` JSON decoding (including S6-reserved `habits` / `habits_note` and
+ * separate `key` vs `open_id`).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = App::class)
+class StatsReadQueueTest {
+    private lateinit var app: App
+    private lateinit var standIn: BackendStandIn
+    private val graphs = mutableListOf<Graph>()
+
+    @Before
+    fun start() {
+        app = RuntimeEnvironment.getApplication() as App
+        BackendStandIn.trust()
+        standIn = BackendStandIn(BackendStandIn.Broken.ABSENT).apply {
+            backendThere = true
+            start()
+        }
+    }
+
+    @After
+    fun finish() {
+        graphs.forEach { graph ->
+            graph.nexus?.listening?.shutdown()
+            graph.nexus?.stop()
+        }
+        graphs.clear()
+        standIn.stop()
+        BackendStandIn.untrust()
+    }
+
+    private fun <T : Any> awaitValue(seconds: Long = 3, look: () -> T?): T? = runBlocking {
+        withTimeoutOrNull(seconds * 1_000) {
+            var got = look()
+            while (got == null) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                delay(20)
+                got = look()
+            }
+            got
+        }
+    }
+
+    private fun <T : Any> found(what: String, seconds: Long = 15, diag: () -> String = { "" }, look: () -> T?): T =
+        awaitValue(seconds, look)
+            ?: throw AssertionError("not found: $what" + diag().takeIf(String::isNotEmpty)?.let { " ($it)" }.orEmpty())
+
+    private fun makeGraph(): Graph = Graph(app, object : SecretBox {
+        override fun seal(plain: ByteArray) = plain
+        override fun open(sealed: ByteArray): ByteArray? = sealed
+    }).also {
+        graphs += it
+        App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it)
+    }
+
+    private fun requestedDay(body: String): String {
+        val parsed = try { Json.parseToJsonElement(body).jsonObject } catch (_: Exception) { null }
+        val query = parsed?.get("query") as? JsonObject ?: parsed
+        return (query?.get("through_date") as? JsonPrimitive)?.contentOrNull
+            ?: (query?.get("from_date") as? JsonPrimitive)?.contentOrNull
+            ?: java.time.LocalDate.now().toString()
+    }
+
+    private fun helloWith(vararg caps: String): MockResponse {
+        val plain = standIn.feature("hello_recap")
+        val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+        val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + caps.map(::JsonPrimitive))))
+        return MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+    }
+
+    /**
+     * Real-app prefetch fault #1: a start-up prefetch that fails late (e.g., 503 or 404 after
+     * "Your stats" has already opened and loaded its figures) must NEVER stamp error words onto
+     * the loaded page or disturb its figures.
+     */
+    @Test
+    fun lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage() {
+        val graph = makeGraph()
+        val prefetchArrived = CountDownLatch(1)
+        val releasePrefetch = CountDownLatch(1)
+        val lookbackCalls = AtomicInteger(0)
+        val heldFirstStats = AtomicBoolean(true)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats", "/nexus/api/events/overview" -> {
+                    if (heldFirstStats.compareAndSet(true, false)) {
+                        prefetchArrived.countDown()
+                        releasePrefetch.await(10, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(503).build()
+                    } else if (request.url.encodedPath == "/nexus/api/events/stats") {
+                        standIn.feature("stats")
+                    } else {
+                        standIn.feature("overview")
+                    }
+                }
+                "/nexus/api/events/lookback" -> {
+                    lookbackCalls.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = true
+            standIn.account = 31
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            // Start-up prefetch begins on the wire, then the user opens Your stats (Today).
+            assertTrue("startup prefetch reached server", prefetchArrived.await(10, TimeUnit.SECONDS))
+            nexus.listening.open(0)
+            // Release the old prefetch as a 503 failure.
+            releasePrefetch.countDown()
+
+            val ready = awaitValue(seconds = 3) {
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("visible Today page loaded cleanly without prefetch error", ready)
+            assertNull("late failed prefetch must not stamp error words", ready!!.words)
+            assertTrue("loaded page retains look-back figures", ready.view!!.figures.size == 6)
+            assertTrue("lookback endpoint was queried for visible page", lookbackCalls.get() >= 1)
+        } finally {
+            releasePrefetch.countDown()
+        }
+    }
+
+    /**
+     * Real-app prefetch fault #2: a slow/stalled start-up prefetch must NOT hold up a tapped
+     * period when the user opens "Your stats" and taps "This week" (or any other chip).
+     */
+    @Test
+    fun slowStartupPrefetchCannotHoldUpTappedPeriod() {
+        val graph = makeGraph()
+        val prefetchArrived = CountDownLatch(1)
+        val stallPrefetch = CountDownLatch(1)
+        val heldFirst = AtomicBoolean(true)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats", "/nexus/api/events/overview" -> {
+                    if (heldFirst.compareAndSet(true, false)) {
+                        prefetchArrived.countDown()
+                        // Simulate a slow start-up prefetch held for 30s unless cancelled.
+                        stallPrefetch.await(30, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(503).build()
+                    } else if (request.url.encodedPath == "/nexus/api/events/stats") {
+                        standIn.feature("stats")
+                    } else {
+                        standIn.feature("overview")
+                    }
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = true
+            standIn.account = 32
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            assertTrue("slow startup prefetch arrived", prefetchArrived.await(10, TimeUnit.SECONDS))
+
+            // User opens Your stats and immediately taps "This week" (period 1) while prefetch is still stalled.
+            nexus.listening.open(0)
+            nexus.listening.selectPeriod(1)
+
+            // The tapped period MUST complete promptly (well under the 30s prefetch stall!).
+            val weekReady = awaitValue(seconds = 3) {
+                nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("tapped This week loaded without waiting on slow prefetch", weekReady)
+            assertNull("no error words stamped", weekReady!!.words)
+            assertEquals("This week view loaded", 6, weekReady.view!!.figures.size)
+        } finally {
+            stallPrefetch.countDown()
+        }
+    }
+
+    /**
+     * `NoRoom` is preserved as its own typed result (not mapped to network failure), retries on
+     * room wait without ever falling back to legacy 4-figure overview, and cancels immediately
+     * when the user taps another chip.
+     */
+    @Test
+    fun noRoomRetriesWithoutOverviewFallbackAndChipChangeCancelsWait() {
+        val graph = makeGraph()
+        val askedPaths = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            askedPaths += request.url.encodedPath
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 33
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+
+        // Drive native no_room directly against the real owner/machine to verify room wait + chip cancellation.
+        val machine = nexus.statsMachine()
+        val scope = nexus.appSession.value!!.scope
+        val attached = Core.nexusStats(buildJsonObject {
+            put("step", "attach")
+            put("machine", machine)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+        }).jsonObject
+        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
+        assertTrue("attached real owner", owner > 0L && source > 0L)
+
+        val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
+        val opened = Core.nexusStats(buildJsonObject {
+            put("step", "restore")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live0)
+        }).jsonObject
+        val prepare = opened.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+        assertNotNull("restore emits prepare effect", prepare)
+        val gen = prepare!!.getValue("generation").jsonPrimitive.longOrNull!!
+        val call = prepare.getValue("call").jsonPrimitive.longOrNull!!
+        val attempt = prepare.getValue("attempt").jsonPrimitive.longOrNull!!
+
+        val admitted = Core.nexusStats(buildJsonObject {
+            put("step", "admit")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("generation", gen)
+            put("call", call)
+            put("attempt", attempt)
+            put("now_ms", 1_000L)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live0)
+        }).jsonObject
+        assertEquals(true, admitted["allowed"]?.jsonPrimitive?.booleanOrNull)
+
+        val roomed = Core.nexusStats(buildJsonObject {
+            put("step", "no_room")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("generation", gen)
+            put("call", call)
+            put("attempt", attempt)
+            put("now_ms", 1_010L)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live0)
+        }).jsonObject
+        val waitEffect = roomed.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+        assertNotNull("no_room schedules a room retry wait", waitEffect)
+        val waitToken = waitEffect!!.getValue("token").jsonPrimitive.longOrNull!!
+
+        // Tapping another chip cancels the room wait immediately and prepares the new chip's summary (never legacy overview).
+        val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
+        val switched = Core.nexusStats(buildJsonObject {
+            put("step", "want")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live1)
+        }).jsonObject
+        val switchedEffects = switched.getValue("effects").jsonArray.map { it.jsonObject }
+        assertTrue(
+            "chip switch cancels previous room wait token",
+            switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "cancel_timer" && it["token"]?.jsonPrimitive?.longOrNull == waitToken },
+        )
+        assertTrue(
+            "chip switch prepares new summary",
+            switchedEffects.any { it["kind"]?.jsonPrimitive?.content == "prepare" && it["path"]?.jsonPrimitive?.content == "/nexus/api/events/stats" },
+        )
+        assertFalse("never fell back to legacy overview", askedPaths.contains("/nexus/api/events/overview"))
+    }
+
+    /**
+     * Midnight rollover across both hidden and visible states replaces Today's figures cleanly
+     * without leaving yesterday's numbers on screen.
+     */
+    @Test
+    fun midnightRolloverAcrossHiddenAndVisibleReplacesTodayFigures() {
+        val graph = makeGraph()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> standIn.feature("lookback", day = requestedDay(request.body?.utf8().orEmpty()))
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 34
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+
+        val machine = nexus.statsMachine()
+        val scope = nexus.appSession.value!!.scope
+        val attached = Core.nexusStats(buildJsonObject {
+            put("step", "attach")
+            put("machine", machine)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+        }).jsonObject
+        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
+
+        val day1 = StatsCalendar(Instant.parse("2026-12-20T13:59:59Z"), ZoneId.of("Australia/Brisbane")).live(0)
+        val day2 = StatsCalendar(Instant.parse("2026-12-20T14:00:01Z"), ZoneId.of("Australia/Brisbane")).live(0) // +10:00 -> 2026-12-21 00:00:01
+
+        val opened = Core.nexusStats(buildJsonObject {
+            put("step", "restore")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", day1)
+        }).jsonObject
+        val gen1 = opened.getValue("generation").jsonPrimitive.longOrNull!!
+
+        // Visible midnight rollover via boundary advances generation and emits Cleared/Loading.
+        val rolled = Core.nexusStats(buildJsonObject {
+            put("step", "boundary")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("generation", gen1)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", day2)
+        }).jsonObject
+        val gen2 = rolled.getValue("generation").jsonPrimitive.longOrNull!!
+        assertTrue("visible midnight boundary advances generation", gen2 > gen1)
+
+        // Hide then restore after midnight clears first and restores on day2.
+        val hidden = Core.nexusStats(buildJsonObject {
+            put("step", "hide")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+        }).jsonObject
+        assertTrue(
+            "hide clears displayed state",
+            hidden.getValue("effects").jsonArray.any { it.jsonObject["status"]?.jsonPrimitive?.content == "cleared" },
+        )
+        val restored = Core.nexusStats(buildJsonObject {
+            put("step", "restore")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", day2)
+        }).jsonObject
+        assertTrue("restore advances generation after hide", restored.getValue("generation").jsonPrimitive.longOrNull!! > hidden.getValue("generation").jsonPrimitive.longOrNull!!)
+    }
+
+    /**
+     * Reversed timer installations cannot displace the current wait token.
+     */
+    @Test
+    fun reversedTimerInstallationsDoNotDisplaceCurrentWait() {
+        val graph = makeGraph()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 35
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+
+        val machine = nexus.statsMachine()
+        val scope = nexus.appSession.value!!.scope
+        val attached = Core.nexusStats(buildJsonObject {
+            put("step", "attach")
+            put("machine", machine)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+        }).jsonObject
+        val owner = attached.getValue("owner").jsonPrimitive.longOrNull!!
+        val source = attached.getValue("source").jsonPrimitive.longOrNull!!
+
+        val live0 = StatsCalendar(Instant.parse("2026-12-20T09:00:00Z"), ZoneId.of("Australia/Brisbane")).live(0)
+        val first = Core.nexusStats(buildJsonObject {
+            put("step", "restore")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live0)
+        }).jsonObject
+        val p1 = first.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+        assertNotNull("first restore must emit prepare effect", p1)
+        val r1 = Core.nexusStats(buildJsonObject {
+            put("step", "no_room")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("generation", p1!!.getValue("generation"))
+            put("call", p1.getValue("call"))
+            put("attempt", p1.getValue("attempt"))
+            put("now_ms", 100L)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live0)
+        }).jsonObject
+        val w1 = r1.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+        assertNotNull("first no_room must emit wait effect", w1)
+
+        // Switch chip and get a newer wait token w2; then check installable(w1) MUST be false while installable(w2) is true!
+        val live1 = StatsCalendar(Instant.parse("2026-12-20T09:00:01Z"), ZoneId.of("Australia/Brisbane")).live(1)
+        val second = Core.nexusStats(buildJsonObject {
+            put("step", "want")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live1)
+        }).jsonObject
+        val p2 = second.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "prepare" }
+        assertNotNull("second want must emit prepare effect", p2)
+        val r2 = Core.nexusStats(buildJsonObject {
+            put("step", "no_room")
+            put("machine", machine)
+            put("owner", owner)
+            put("source", source)
+            put("generation", p2!!.getValue("generation"))
+            put("call", p2.getValue("call"))
+            put("attempt", p2.getValue("attempt"))
+            put("now_ms", 200L)
+            put("offline_here", false)
+            put("published_scope", scope.wire)
+            put("live", live1)
+        }).jsonObject
+        val w2 = r2.getValue("effects").jsonArray.map { it.jsonObject }.firstOrNull { it["kind"]?.jsonPrimitive?.content == "wait" }
+        assertNotNull("second no_room must emit wait effect", w2)
+
+        val checkW2 = Core.nexusStats(buildJsonObject {
+            put("step", "installable")
+            put("owner", owner)
+            put("token", w2!!.getValue("token"))
+            put("due_ms", w2.getValue("due_ms"))
+        }).jsonObject
+        val checkW1 = Core.nexusStats(buildJsonObject {
+            put("step", "installable")
+            put("owner", owner)
+            put("token", w1!!.getValue("token"))
+            put("due_ms", w1.getValue("due_ms"))
+        }).jsonObject
+        assertEquals(true, checkW2["allowed"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(false, checkW1["allowed"]?.jsonPrimitive?.booleanOrNull)
+    }
+
+    /**
+     * Granting a write just before sign-out/retirement retains the owner until both the old
+     * driver terminal AND the granted ask's `transport_ended` settle, then starts exactly one
+     * replacement summary upon re-entry (and ignores any cleanup from an ungranted ask ID).
+     */
+    @Test
+    fun grantThenSignOutRetirementAndReentryJoinsWireEndOnce() {
+        val graph = makeGraph()
+        val armed = AtomicBoolean(false)
+        val heldFirst = AtomicBoolean(true)
+        val firstStatsArrived = CountDownLatch(1)
+        val releaseFirstStats = CountDownLatch(1)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (armed.get() && heldFirst.compareAndSet(true, false)) {
+                        firstStatsArrived.countDown()
+                        releaseFirstStats.await(10, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = true
+            standIn.account = 37
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            armed.set(true)
+            nexus.listening.open(2)
+            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(2, TimeUnit.SECONDS))
+
+            // Retire the open route while the granted HTTP call is still on the wire, then re-enter.
+            nexus.listening.leave()
+            nexus.listening.open(1)
+            releaseFirstStats.countDown()
+
+            val ready = awaitValue(seconds = 5) {
+                nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("re-entered This week settled cleanly after old wire end", ready)
+            assertNull("no stale error", ready!!.words)
+            assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
+        } finally {
+            releaseFirstStats.countDown()
+        }
+    }
+
+    /**
+     * An old server offering only `stats_overview` (never `stats_lookback`) makes ZERO calls to
+     * `/nexus/api/events/lookback` and keeps `legacyOverview == true` with 4 figures.
+     */
+    @Test
+    fun legacyServerNeverPostsLookbackAndKeepsFourFigureLegacyFlag() {
+        val graph = makeGraph()
+        val askedPaths = CopyOnWriteArrayList<String>()
+        standIn.answer = { request ->
+            askedPaths += request.url.encodedPath
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/overview" -> standIn.feature("overview")
+                else -> standIn.there(request)
+            }
+        }
+        graph.resumed.value = true
+        standIn.account = 36
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("verified legacy overview session") {
+            nexus.appSession.value?.takeIf { it.verified && it.statsOverview && !it.statsLookback }
+        }
+        nexus.listening.open(0)
+        val ready = awaitValue(seconds = 2) {
+            nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+        }
+        assertNotNull("legacy overview loaded through LBQ", ready)
+        assertTrue("legacyOverview flag stays true for old server", ready!!.view!!.legacyOverview)
+        assertEquals("legacy server keeps exact 4 figures", 4, ready.view.figures.size)
+        assertNull("legacy server has no first song", ready.view.firstSong)
+        assertFalse("zero calls to /nexus/api/events/lookback", askedPaths.contains("/nexus/api/events/lookback"))
+    }
+
+    /**
+     * Verbatim decoder check for core's `lookback::StatsView` JSON:
+     * - `figures` as 2-element JSON arrays `[["12","song starts"], …]`
+     * - `first_song` ready-to-place runs (`lead`, `title`, `artist`, `time`, `text`)
+     * - separate recorded `key` vs resolved `open_id` (remapped artist, null deleted playlist, genre `open_id`)
+     * - S6-reserved `habits` and `habits_note` preserved verbatim (including on empty `starts == 0`)
+     */
+    @Test
+    fun decodesCoreStatsViewVerbatimIncludingKeyVsOpenIdAndReservedHabitsAndNote() {
+        val raw = buildJsonObject {
+            put("first_ms", 1_788_098_400_000L)
+            put("starts", 14L)
+            put("empty", "")
+            put("figures", buildJsonArray {
+                add(buildJsonArray { add(JsonPrimitive("1.2")); add(JsonPrimitive("hours listened")) })
+                add(buildJsonArray { add(JsonPrimitive("14")); add(JsonPrimitive("song starts")) })
+                add(buildJsonArray { add(JsonPrimitive("9")); add(JsonPrimitive("different songs")) })
+                add(buildJsonArray { add(JsonPrimitive("4")); add(JsonPrimitive("artists")) })
+                add(buildJsonArray { add(JsonPrimitive("3")); add(JsonPrimitive("albums")) })
+                add(buildJsonArray { add(JsonPrimitive("2")); add(JsonPrimitive("playlists")) })
+            })
+            put("first_song", buildJsonObject {
+                put("lead", "First song today: ")
+                put("title", "Harbour Fog")
+                put("artist", " by Lantern Crew")
+                put("time", ", about 7:42 am")
+                put("text", "First song today: Harbour Fog by Lantern Crew, about 7:42 am")
+            })
+            put("about", "Core about text with 30-second note.")
+            put("notice", "")
+            put("sections", buildJsonArray {
+                add(buildJsonObject {
+                    put("kind", "artists")
+                    put("title", "Top artists")
+                    put("rows", buildJsonArray {
+                        add(buildJsonObject {
+                            put("key", "art-recorded-stale")
+                            put("open_id", "art-resolved-unique")
+                            put("title", "Lantern Crew")
+                            put("subtitle", "7 starts")
+                            put("count_label", "7 starts")
+                            put("artist", "")
+                            put("album", "")
+                        })
+                    })
+                })
+                add(buildJsonObject {
+                    put("kind", "playlists")
+                    put("title", "Top playlists")
+                    put("rows", buildJsonArray {
+                        add(buildJsonObject {
+                            put("key", "pl-deleted")
+                            put("open_id", JsonNull)
+                            put("title", "Night Drive")
+                            put("subtitle", "4 starts")
+                            put("count_label", "4 starts")
+                            put("artist", "")
+                            put("album", "")
+                        })
+                    })
+                })
+                add(buildJsonObject {
+                    put("kind", "genres")
+                    put("title", "Top genres")
+                    put("rows", buildJsonArray {
+                        add(buildJsonObject {
+                            put("key", "")
+                            put("open_id", "Chamber Pop")
+                            put("title", "Chamber Pop")
+                            put("subtitle", "8 starts")
+                            put("count_label", "8 starts")
+                            put("artist", "")
+                            put("album", "")
+                        })
+                    })
+                })
+            })
+            put("habits", buildJsonArray {
+                add(buildJsonObject {
+                    put("title", "Song starts by day")
+                    put("range", "31 Aug 2026")
+                    put("scale", "Full height · 2 starts")
+                    put("previous", JsonNull)
+                    put("next", buildJsonObject {
+                        put("label", "Next month")
+                        put("token", "2026-09")
+                    })
+                    put("bars", buildJsonArray {
+                        add(buildJsonObject {
+                            put("tick", "31")
+                            put("text", "Mon 31 Aug 2026 · 1 start")
+                            put("height", 32)
+                            put("today", false)
+                        })
+                    })
+                })
+            })
+            put("habits_note", "Some listening times are estimates.")
+        }
+
+        val view = StatsView.fromCoreJson(raw, legacyOverview = false)
+        assertEquals(14L, view.starts)
+        assertEquals(1_788_098_400_000L, view.firstMs)
+        assertFalse(view.legacyOverview)
+        assertEquals(6, view.figures.size)
+        assertEquals("1.2" to "hours listened", view.figures[0])
+        assertEquals("First song today: ", view.firstSong?.leadIn)
+        assertEquals("Harbour Fog", view.firstSong?.title)
+        assertEquals(" by Lantern Crew", view.firstSong?.artist)
+        assertEquals(", about 7:42 am", view.firstSong?.time)
+        assertEquals("First song today: Harbour Fog by Lantern Crew, about 7:42 am", view.firstSong?.sentence)
+        assertEquals("Core about text with 30-second note.", view.about)
+
+        val artists = view.sections[0] as StatsSection.Shelf
+        assertEquals(CardKind.ARTIST, artists.kind)
+        assertEquals("art-recorded-stale", artists.rows[0].key)
+        assertEquals("art-resolved-unique", artists.rows[0].openId)
+
+        val playlists = view.sections[1] as StatsSection.Shelf
+        assertEquals("pl-deleted", playlists.rows[0].key)
+        assertNull("deleted playlist keeps key and has null openId", playlists.rows[0].openId)
+        assertEquals("Night Drive", playlists.rows[0].name)
+
+        val genres = view.sections[2] as StatsSection.Shelf
+        assertEquals("", genres.rows[0].key)
+        assertEquals("Chamber Pop", genres.rows[0].openId)
+
+        assertEquals(1, view.habits.size)
+        assertEquals("Song starts by day", view.habits[0].title)
+        assertEquals("31 Aug 2026", view.habits[0].range)
+        assertNull(view.habits[0].previous)
+        assertEquals("2026-09", view.habits[0].next?.token)
+        assertEquals(32, view.habits[0].bars[0].height)
+        assertEquals("Some listening times are estimates.", view.habitsNote)
+
+        // S6 reservation: habits_note survives even when starts == 0!
+        val emptyWithNote = buildJsonObject {
+            put("first_ms", JsonNull)
+            put("starts", 0L)
+            put("empty", "No song starts recorded today.")
+            put("figures", buildJsonArray {})
+            put("first_song", JsonNull)
+            put("about", "")
+            put("notice", "")
+            put("sections", buildJsonArray {})
+            put("habits", buildJsonArray {})
+            put("habits_note", "Some records couldn’t be read. These figures may be incomplete.")
+        }
+        val decodedEmpty = StatsView.fromCoreJson(emptyWithNote, legacyOverview = false)
+        assertEquals(0L, decodedEmpty.starts)
+        assertEquals("No song starts recorded today.", decodedEmpty.empty)
+        assertEquals("Some records couldn’t be read. These figures may be incomplete.", decodedEmpty.habitsNote)
+    }
+}

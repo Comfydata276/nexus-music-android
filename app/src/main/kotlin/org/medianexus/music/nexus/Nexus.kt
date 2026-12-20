@@ -170,6 +170,9 @@ class Nexus internal constructor(
     /** The machine's number in the core; 0 until it is made. Set on [worker]. */
     @Volatile private var machine = 0L
 
+    /** The core machine handle, for the shared stats read-queue adapter and tests. */
+    internal fun statsMachine(): Long = machine
+
     /** What is kept, as last put in place. Only touched on [worker]. */
     private var parts = NexusKept.Parts.NONE
     private var noticesSeen = JsonArray(emptyList())

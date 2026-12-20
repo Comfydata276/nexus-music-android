@@ -29,6 +29,30 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import org.medianexus.music.core.Core
+import org.medianexus.music.ui.stats.StatsView
+
+internal data class StatsCandidates(
+    val artists: List<Pair<String, String>> = emptyList(),
+    val albums: List<Triple<String, String, String>> = emptyList(),
+    val playlists: List<Pair<String, String>> = emptyList(),
+)
+
+internal data class StatsScreenState(
+    val owner: Long = 0L,
+    val source: Long = 0L,
+    val generation: Long = 0L,
+    val sequence: Long = 0L,
+    val revision: Long = 0L,
+    val browse: Long = 0L,
+    val scope: AppScope? = null,
+    val period: Int? = null,
+    val status: String = "cleared",
+    val words: String? = null,
+    val view: StatsView? = null,
+    val filters: List<Pair<String, Int>> = emptyList(),
+    val firstMs: Long? = null,
+    val range: JsonObject? = null,
+)
 
 @Serializable
 internal data class ListeningOverview(
@@ -86,6 +110,15 @@ internal class StatsCalendar(
         })
     }
 
+    fun live(period: Int): JsonObject = buildJsonObject {
+        val zoned = now.atZone(zone)
+        put("page", "stats")
+        put("period", period)
+        put("utc_ms", now.toEpochMilli())
+        put("offset_min", zoned.offset.totalSeconds / 60)
+        put("span", span(period))
+    }
+
     fun filters(firstMs: Long?): List<Pair<String, Int>> = Json.decodeFromJsonElement(
         Core.nexusStats(buildJsonObject {
             put("step", "filters")
@@ -137,8 +170,24 @@ internal class AccountListening(
 
     private val kept = MutableStateFlow<Map<Int, Page>>(emptyMap())
     val pages: StateFlow<Map<Int, Page>> = kept
+    private val screenState = MutableStateFlow(StatsScreenState())
+    val state: StateFlow<StatsScreenState> = screenState.asStateFlow()
     private val sent = MutableStateFlow(0L)
     val uploads = sent.asStateFlow()
+
+    fun open(period: Int, candidates: StatsCandidates = StatsCandidates()) {}
+    fun selectPeriod(period: Int) {}
+    fun hide() {}
+    fun restore(period: Int, candidates: StatsCandidates = StatsCandidates()) {}
+    fun leave() {}
+    fun boundary() {}
+    fun refresh(force: Boolean) {}
+    fun updateCandidates(candidates: StatsCandidates) {}
+    fun calendarChanged() {}
+    fun appBackgrounded() {}
+    fun appForegrounded() {}
+    fun accessChanged() {}
+    fun shutdown() {}
 
     fun eventsSent() { sent.update { it + 1 } }
     private val reading = Mutex()

@@ -305,13 +305,23 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
         return call?.get("ask") == JsonPrimitive("status")
     }
 
-    internal fun feature(kind: String, life: Long = 1, ids: List<String> = emptyList()): MockResponse =
+    internal fun feature(
+        kind: String,
+        life: Long = 1,
+        ids: List<String> = emptyList(),
+        change: Long? = null,
+        day: String? = null,
+        overview: JsonObject? = null,
+    ): MockResponse =
         answered(org.medianexus.music.core.Core.nexusStandIn(buildJsonObject {
             put("backend", BACKEND_ID)
             put("account", account)
             put("ids", JsonArray(ids.map(::JsonPrimitive)))
             put("count", musicCount)
             put("life", life)
+            change?.let { put("change", it) }
+            day?.let { put("day", it) }
+            overview?.let { put("overview", it) }
             put("kind", kind)
         }))
 

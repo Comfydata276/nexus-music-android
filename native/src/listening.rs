@@ -130,12 +130,19 @@ enum StatsDisplay {
     Filters { first_local_ms: Option<u64>, local_ms: i64 },
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
-    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
-) -> jbyteArray {
+pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
     use StatsDisplay::*;
-    call_private(env, input, |given: StatsDisplay| Ok(match given {
+    let Ok(given) = serde_json::from_value::<StatsDisplay>(input) else {
+        return Ok(json!({
+            "owner": 0,
+            "source": 0,
+            "generation": 0,
+            "allowed": false,
+            "effects": [],
+            "projection": null,
+        }));
+    };
+    Ok(match given {
         Words => json!({
             "title": stats::TITLE, "periods": stats::PERIODS, "all": stats::ALL,
             "empty": (0..=stats::ALL + 1).map(stats::empty).collect::<Vec<_>>(),
@@ -156,7 +163,14 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
             let now = DateTime::from_timestamp_millis(local_ms).ok_or(stats::UNAVAILABLE)?;
             json!(stats::filters(first_local_ms, &now).into_iter().map(|(first, second)| json!({"first": first, "second": second})).collect::<Vec<_>>())
         }
-    }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_nexusStats<'l>(
+    env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>,
+) -> jbyteArray {
+    call_private(env, input, stats_step_json)
 }
 
 fn words(error: HistoryDeleteError) -> String {
@@ -321,5 +335,348 @@ mod tests {
         }
         let refused = ask(json!({"kind": "not_done", "words": "Busy."}), true);
         assert_eq!(refused["words"], "Busy.");
+    }
+
+    struct MachineGuard(u64);
+    impl Drop for MachineGuard {
+        fn drop(&mut self) {
+            crate::client::test_remove_machine(self.0);
+        }
+    }
+
+    fn signed_in_machine(account_id: u64, lookback_cap: bool) -> (MachineGuard, nexus_core::nexus::proto::BackendId, nexus_core::nexus::account::AccountId) {
+        use nexus_core::nexus::account::{AccountId, Session, SessionId};
+        use nexus_core::nexus::client::{App, Client, Given, Kept, Random, Saved};
+        use nexus_core::nexus::events::lookback;
+        use nexus_core::nexus::proto::{BackendId, Hello, SPEAKS, Version as ProtoVersion};
+
+        let backend = BackendId::from_bytes([7; 16]);
+        let account = AccountId::new(account_id).unwrap();
+        let mut client = Client::default();
+        let given = Given { now_ms: 1_796_074_920_000, local_offset_minutes: 600, random: Some(Random::new([3; 32])) };
+        let app = App {
+            version: ProtoVersion::parse("0.9.25").unwrap(),
+            device_name: account::Name::new("Phone").unwrap(),
+            kind: account::DeviceKind::Phone,
+        };
+        let saved = Saved {
+            nexus: "https://nexus.example.org".into(),
+            backend_id: backend.to_hex(),
+            account,
+            email: "a@example.org".into(),
+            name: "Ada".into(),
+            device: 1,
+            restore: 1,
+            life: 1,
+            change: 1,
+            session: Some(Session::from_bytes([9; 32])),
+            sign_out: Some(account::SignOutNote {
+                session: SessionId::new(11).unwrap(),
+                secret: account::SignOutSecret::from_bytes([5; 32]),
+            }),
+            music: None,
+            notice: None,
+            notice_version: 0,
+            prior_notice_version: 0,
+        };
+        let things = client.start(app, Kept { saved: Some(saved), ..Default::default() }, &given);
+        let hello_ask = things.iter().find_map(|d| match d {
+            nexus_core::nexus::client::Do::Ask(ask) if ask.url.ends_with("/nexus/api/hello") => Some(ask.id),
+            _ => None,
+        }).unwrap();
+        let mut caps = vec!["accounts", stats::CAPABILITY];
+        if lookback_cap {
+            caps.push(lookback::CAPABILITY);
+        }
+        let hello = Hello::new(ProtoVersion::parse("0.2.0").unwrap(), backend, SPEAKS, &caps).unwrap();
+        let _ = client.happened(
+            nexus_core::nexus::client::Happened::Answered {
+                ask: hello_ask,
+                status: 200,
+                body: nexus_core::nexus::client::AnswerBody::new(hello.to_json().into_bytes()).with_backend(Some(backend)),
+            },
+            &given,
+        );
+        assert!(client.stats_overview_supported());
+        assert_eq!(client.stats_lookback_supported(), lookback_cap);
+        let machine = crate::client::test_insert_machine(client);
+        (MachineGuard(machine), backend, account)
+    }
+
+    fn live_day(period: usize, utc_ms: i64, offset_min: i32) -> Value {
+        let offset = chrono::FixedOffset::east_opt(offset_min * 60).unwrap();
+        let now = DateTime::from_timestamp_millis(utc_ms).unwrap().with_timezone(&offset);
+        let span = stats::span(period, &now);
+        json!({
+            "page": "stats",
+            "period": period,
+            "utc_ms": utc_ms,
+            "offset_min": offset_min,
+            "span": {"from_ms": span.from_ms, "before_ms": span.before_ms},
+        })
+    }
+
+    fn done_reply<T: serde::Serialize>(
+        backend: nexus_core::nexus::proto::BackendId,
+        account: nexus_core::nexus::account::AccountId,
+        change: u64,
+        result: T,
+    ) -> (u16, String) {
+        use nexus_core::nexus::account::{Receipt, StampTag};
+        let reply = Reply::Done {
+            result,
+            receipt: Receipt {
+                stamp: Stamp { backend, account, restore: 1, life: 1, change, tag: StampTag::from_bytes([1; 32]) },
+                music_login_count: 1,
+            },
+        };
+        let bytes = account::encode(&reply).unwrap();
+        (reply.status(), std::str::from_utf8(bytes.bytes()).unwrap().to_owned())
+    }
+
+    fn sample_lookback(rule: nexus_core::nexus::events::lookback::CountRule, day: &str, starts: u64) -> nexus_core::nexus::events::lookback::Lookback {
+        use nexus_core::nexus::events::lookback;
+        let date = lookback::LocalDate::parse(day).unwrap();
+        let mut by_hour = [0u64; 24];
+        by_hour[7] = starts;
+        let mut by_weekday = [0u64; 7];
+        by_weekday[6] = starts;
+        lookback::Lookback {
+            first_ms: Some(1_796_074_920_000),
+            rule,
+            starts,
+            plays: starts,
+            heard_ms: starts * 180_000,
+            short_heard: 0,
+            unknown_heard: 0,
+            unreadable_rows_scanned: 0,
+            fallback_local_plays: if starts == 0 { 1 } else { 0 },
+            estimated_offset_min: None,
+            unique_songs: if starts > 0 { 1 } else { 0 },
+            unique_artists: if starts > 0 { 1 } else { 0 },
+            unique_albums: if starts > 0 { 1 } else { 0 },
+            unique_playlists: if starts > 0 { 1 } else { 0 },
+            unique_genres: if starts > 0 { 1 } else { 0 },
+            songs: if starts > 0 {
+                vec![lookback::Rank {
+                    key: "song-1".into(), name: "Harbour Fog".into(), detail: "Lantern Crew".into(),
+                    album: "Harbour Lights".into(), plays: starts, heard_ms: starts * 180_000,
+                }]
+            } else { Vec::new() },
+            artists: if starts > 0 {
+                vec![lookback::Rank {
+                    key: "art-stale".into(), name: "Lantern Crew".into(), detail: String::new(),
+                    album: String::new(), plays: starts, heard_ms: starts * 180_000,
+                }]
+            } else { Vec::new() },
+            albums: Vec::new(),
+            playlists: if starts > 0 {
+                vec![lookback::Rank {
+                    key: "pl-gone".into(), name: "Night Drive".into(), detail: String::new(),
+                    album: String::new(), plays: starts, heard_ms: starts * 180_000,
+                }]
+            } else { Vec::new() },
+            genres: if starts > 0 {
+                vec![lookback::Rank {
+                    key: String::new(), name: "Chamber Pop".into(), detail: String::new(),
+                    album: String::new(), plays: starts, heard_ms: starts * 180_000,
+                }]
+            } else { Vec::new() },
+            first_play: (starts > 0 && rule == lookback::CountRule::Heard30s).then(|| lookback::FirstPlay {
+                song_id: "song-1".into(), title: "Harbour Fog".into(), artist: "Lantern Crew".into(),
+                album: "Harbour Lights".into(), started_at_ms: 1_796_074_920_000,
+                local_date: date, local_hour: 7, local_minute: 42, local_estimated: false,
+            }),
+            days: if starts > 0 { vec![lookback::DayTotal { date, plays: starts, heard_ms: starts * 180_000 }] } else { Vec::new() },
+            by_hour_plays: by_hour,
+            by_hour_heard_ms: [0; 24],
+            by_weekday_plays: by_weekday,
+            by_weekday_heard_ms: [0; 7],
+        }
+    }
+
+    #[test]
+    fn prefetch_faults_cured_revokes_slow_prefetch_and_blocks_late_error_and_delayed_prefetch() {
+        use nexus_core::nexus::events::lookback;
+        let (guard, backend, account) = signed_in_machine(401, true);
+        let machine = guard.0;
+        let t0 = 1_797_724_800_000i64; // 2026-12-20 10:00 +10:00
+        let live0 = live_day(0, t0, 600);
+
+        // Start-up prefetch starts Today.
+        let pre = stats_step_json(json!({"step": "prefetch", "machine": machine, "live": live0})).unwrap();
+        assert_eq!(pre["allowed"], true);
+        let owner = pre["owner"].as_u64().unwrap();
+        let pre_src = pre["source"].as_u64().unwrap();
+        let pre_prep = pre["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+
+        // Visible attach revokes the prefetch call immediately (even if slow/in-flight) and blocks later prefetch.
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        assert_eq!(att["owner"], owner);
+        let vis_src = att["source"].as_u64().unwrap();
+        assert!(att["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "revoke" && e["call"] == pre_prep["call"]));
+
+        // Delayed prefetch after route event is refused.
+        let delayed = stats_step_json(json!({"step": "prefetch", "machine": machine, "live": live0})).unwrap();
+        assert_eq!(delayed["allowed"], false);
+
+        // Visible restore opens This week (period 1); old prefetch fails late with unreachable -> cannot stamp error!
+        let live1 = live_day(1, t0, 600);
+        let opened = stats_step_json(json!({"step": "restore", "machine": machine, "owner": owner, "source": vis_src, "live": live1})).unwrap();
+        let vis_gen = opened["generation"].as_u64().unwrap();
+        let late_fail = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": pre_src,
+            "generation": pre_prep["generation"], "call": pre_prep["call"], "attempt": pre_prep["attempt"],
+            "now_ms": 500, "transport": "unreachable", "live": live1,
+        })).unwrap();
+        assert_eq!(late_fail["generation"], vis_gen);
+        // Late prefetch failure settles the old slot and prepares the visible summary (never stamps error!).
+        assert!(late_fail["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "prepare"));
+        assert!(late_fail["effects"].as_array().unwrap().iter().all(|e| e["status"] != "error"));
+
+        // Finish summary + lookback for visible route and project: 4-arg calendar + open_id + habits!
+        let p_sum = late_fail["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st, bd) = done_reply(backend, account, 5, StatsPage { starts: 4, recent: vec![], next: None, account_revision: None });
+        let after_sum = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
+            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
+            "now_ms": 600, "status": st, "body": bd, "live": live1,
+        })).unwrap();
+        let p_lb = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_lb["path"], lookback::PATH);
+        let (st2, bd2) = done_reply(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-20", 4));
+        let after_lb = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": vis_src,
+            "generation": p_lb["generation"], "call": p_lb["call"], "attempt": p_lb["attempt"],
+            "now_ms": 700, "status": st2, "body": bd2, "live": live1,
+        })).unwrap();
+        let show = after_lb["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let projected = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": vis_src,
+            "generation": show["generation"], "sequence": show["sequence"], "revision": 0, "browse": 0,
+            "artists": [{"id": "art-resolved", "name": "Lantern Crew"}],
+            "albums": [],
+            "playlists": [],
+            "live": live1,
+        })).unwrap();
+        let proj = &projected["projection"];
+        assert_eq!(proj["legacy_overview"], false);
+        let view = &proj["view"];
+        assert_eq!(view["figures"].as_array().unwrap().len(), 6);
+        assert!(view["habits"].as_array().unwrap().len() >= 2, "4-arg calendar populated S6 habits");
+        // Verify key vs open_id separation: stale artist key remapped to art-resolved, deleted playlist has null open_id.
+        let artists = view["sections"].as_array().unwrap().iter().find(|s| s["kind"] == "artists").unwrap();
+        assert_eq!(artists["rows"][0]["key"], "art-stale");
+        assert_eq!(artists["rows"][0]["open_id"], "art-resolved");
+        let playlists = view["sections"].as_array().unwrap().iter().find(|s| s["kind"] == "playlists").unwrap();
+        assert_eq!(playlists["rows"][0]["key"], "pl-gone");
+        assert_eq!(playlists["rows"][0]["open_id"], Value::Null);
+        assert_eq!(playlists["rows"][0]["title"], "Night Drive");
+    }
+
+    #[test]
+    fn legacy_server_uses_overview_sets_legacy_flag_and_never_requests_lookback() {
+        let (guard, backend, account) = signed_in_machine(402, false);
+        let machine = guard.0;
+        let t0 = 1_797_724_800_000i64;
+        let live0 = live_day(0, t0, 600);
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        assert!(owner > 0, "attach must return a live owner id");
+        let src = att["source"].as_u64().unwrap();
+        let opened = stats_step_json(json!({"step": "want", "machine": machine, "owner": owner, "source": src, "live": live0})).unwrap();
+        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st, bd) = done_reply(backend, account, 3, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let after_sum = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
+            "now_ms": 100, "status": st, "body": bd, "live": live0,
+        })).unwrap();
+        let p_ov = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        assert_eq!(p_ov["path"], stats::PATH, "legacy server must request overview, never lookback");
+        let (st2, bd2) = done_reply(backend, account, 3, stats::Overview { starts: 2, unique_songs: 2, unique_artists: 1, heard_ms: 60_000, ..Default::default() });
+        let after_ov = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_ov["generation"], "call": p_ov["call"], "attempt": p_ov["attempt"],
+            "now_ms": 200, "status": st2, "body": bd2, "live": live0,
+        })).unwrap();
+        let show = after_ov["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "show").unwrap().clone();
+        let projected = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": show["generation"], "sequence": show["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live0,
+        })).unwrap();
+        assert_eq!(projected["projection"]["legacy_overview"], true);
+        assert_eq!(projected["projection"]["view"]["figures"].as_array().unwrap().len(), 4);
+        assert_eq!(projected["projection"]["view"]["habits"], json!([]));
+    }
+
+    #[test]
+    fn same_mark_recovery_and_midnight_before_grant_and_ask_correlation() {
+        use nexus_core::nexus::events::lookback;
+        let (guard, backend, account) = signed_in_machine(403, true);
+        let machine = guard.0;
+        let day1 = live_day(0, 1_797_775_199_000, 600); // 2026-12-20 23:59:59 +10:00
+        let day2 = live_day(0, 1_797_775_201_000, 600); // 2026-12-21 00:00:01 +10:00
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        assert!(owner > 0, "attach must return a live owner id");
+        let src = att["source"].as_u64().unwrap();
+        let opened = stats_step_json(json!({"step": "restore", "machine": machine, "owner": owner, "source": src, "live": day1})).unwrap();
+        let p_sum = opened["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+
+        // Midnight rolls over before admission/grant: admit denies and reselects day2!
+        let denied = stats_step_json(json!({
+            "step": "admit", "machine": machine, "owner": owner, "source": src,
+            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
+            "now_ms": 100, "live": day2,
+        })).unwrap();
+        assert_eq!(denied["allowed"], false);
+        assert!(denied["generation"].as_u64().unwrap() > p_sum["generation"].as_u64().unwrap());
+
+        // Settle the ungranted day1 call; day2 summary prepares immediately.
+        let settled = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_sum["generation"], "call": p_sum["call"], "attempt": p_sum["attempt"],
+            "now_ms": 110, "transport": "stopped", "live": day2,
+        })).unwrap();
+        let p2 = settled["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        // Summary succeeds at change=5, all_starts succeeds, heard_30s fails -> same mark 5 MUST retry!
+        let (st, bd) = done_reply(backend, account, 5, StatsPage { starts: 3, recent: vec![], next: None, account_revision: None });
+        let after_sum = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p2["generation"], "call": p2["call"], "attempt": p2["attempt"],
+            "now_ms": 120, "status": st, "body": bd, "live": day2,
+        })).unwrap();
+        let p_all = after_sum["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let (st_all, bd_all) = done_reply(backend, account, 5, sample_lookback(lookback::CountRule::AllStarts, "2026-12-21", 3));
+        let after_all = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_all["generation"], "call": p_all["call"], "attempt": p_all["attempt"],
+            "now_ms": 130, "status": st_all, "body": bd_all, "live": day2,
+        })).unwrap();
+        let p_first = after_all["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        // Fail heard_30s with unreachable.
+        let _after_first_fail = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_first["generation"], "call": p_first["call"], "attempt": p_first["attempt"],
+            "now_ms": 140, "transport": "unreachable", "live": day2,
+        })).unwrap();
+        // Refresh at the same change mark 5 must still request lookback to recover first song!
+        let gen2 = p2["generation"].as_u64().unwrap();
+        let ref_out = stats_step_json(json!({
+            "step": "refresh", "machine": machine, "owner": owner, "source": src,
+            "generation": gen2, "force": false, "live": day2,
+        })).unwrap();
+        let p_ref = ref_out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "prepare").unwrap().clone();
+        let after_ref = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": p_ref["generation"], "call": p_ref["call"], "attempt": p_ref["attempt"],
+            "now_ms": 200, "status": st, "body": bd, "live": day2,
+        })).unwrap();
+        assert!(
+            after_ref["effects"].as_array().unwrap().iter().any(|e| e["kind"] == "prepare" && e["path"] == lookback::PATH),
+            "same-mark refresh after failed first_heard must retry lookback",
+        );
     }
 }

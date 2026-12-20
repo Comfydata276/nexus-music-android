@@ -200,6 +200,20 @@ struct CallIn {
     /// later).
     #[serde(default)]
     offline_here: bool,
+    #[serde(default)]
+    stats_write: Option<serde::de::IgnoredAny>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_insert_machine(client: Client) -> u64 {
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    machines().lock().unwrap().insert(number, Machine { client, link: None, test_peer: None });
+    number
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_machine(number: u64) {
+    machines().lock().unwrap().remove(&number);
 }
 
 /// What Connect shows (core's `Client::connect_shows`, W28), with core's words for a reason:
@@ -278,37 +292,46 @@ fn app_results_beside(client: &Client, peek: &Peek, parsed: &mut serde_json::Val
     }
 }
 
+fn app_result_json(result: AppResult) -> serde_json::Value {
+    serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
+}
+
+fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
+    let mut all = machines().lock().map_err(|_| REFUSED.to_string())?;
+    if given.close {
+        all.remove(&given.machine);
+        return Ok(serde_json::json!({}));
+    }
+    if given.stats_write.is_some() {
+        return Ok(serde_json::json!({}));
+    }
+    let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
+    let call = given.call.ok_or(REFUSED)?;
+    let answer = machine.client.call_json(call.get().as_bytes());
+    let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
+    let peek = serde_json::from_str::<Peek>(call.get()).unwrap_or_default();
+    app_results_beside(&machine.client, &peek, &mut parsed);
+    parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
+    parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
+    parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
+    recap_row_shown(machine.client.recap_status().and_then(|status| status.row), &mut parsed);
+    let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
+        effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
+    )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
+    if wake_link {
+        parsed["link_ready"] = true.into();
+        if machine.link.as_ref().is_some_and(|link| link.inbox.pause_reader()) {
+            parsed["link_pause_reader"] = true.into();
+        }
+    }
+    Ok(parsed)
+}
+
 /// One call to the machine of that number, through `Client::call_json`: its answer as the core
 /// wrote it (`{"generation":N,"do":[…]}`, or `{"error":"input"}`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_medianexus_music_core_Core_nexusCall<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
-    call_private(env, input, |given: CallIn| {
-        let mut all = machines().lock().map_err(|_| REFUSED.to_string())?;
-        if given.close {
-            all.remove(&given.machine);
-            return Ok(serde_json::json!({}));
-        }
-        let machine = all.get_mut(&given.machine).ok_or_else(|| "There is no such machine.".to_string())?;
-        let call = given.call.ok_or(REFUSED)?;
-        let answer = machine.client.call_json(call.get().as_bytes());
-        let mut parsed = serde_json::from_slice::<serde_json::Value>(&answer).map_err(|_| REFUSED.to_string())?;
-        let peek = serde_json::from_str::<Peek>(call.get()).unwrap_or_default();
-        app_results_beside(&machine.client, &peek, &mut parsed);
-        parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
-        parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
-        parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
-        recap_row_shown(machine.client.recap_status().and_then(|status| status.row), &mut parsed);
-        let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|
-            effects.iter().filter_map(|effect| effect.as_object()).any(|effect| effect.keys().any(|key| link.inbox.wakes(key)))
-        )) && machine.link.as_mut().is_some_and(|link| link.inbox.mark(&answer));
-        if wake_link {
-            parsed["link_ready"] = true.into();
-            if machine.link.as_ref().is_some_and(|link| link.inbox.pause_reader()) {
-                parsed["link_pause_reader"] = true.into();
-            }
-        }
-        Ok(parsed)
-    })
+    call_private(env, input, nexus_call_in)
 }
 
 #[derive(Deserialize)]
@@ -611,5 +634,44 @@ mod connect_tests {
         assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams3"]}"#)["jams"], true);
         assert_eq!(given(r#"{"kind":"offers","has":["accounts","jams2","jams","live_1"]}"#)["jams"], false);
         assert_eq!(given(r#"{"kind":"offers","has":[]}"#)["jams"], false);
+    }
+
+    #[test]
+    fn app_result_no_room_is_preserved_not_collapsed_to_unreachable() {
+        // Core serializes AppResult::NoRoom as "unreachable" for legacy JSON callers;
+        // phone snapshots (do, app_call, stop) must preserve "no_room".
+        let mut parsed = serde_json::json!({
+            "do": [{"app_result": {"request": 7, "result": AppResult::NoRoom}}]
+        });
+        let client = Client::default();
+        let peek = Peek { stop: None, app_call: Some(AppCallPeek { request: 7 }) };
+        app_results_beside(&client, &peek, &mut parsed);
+        assert_eq!(app_result_json(AppResult::NoRoom), serde_json::json!("no_room"));
+        assert_eq!(app_result_json(AppResult::Unreachable), serde_json::json!("unreachable"));
+    }
+
+    #[test]
+    fn nexus_call_exposes_stats_lookback_and_handles_stats_write() {
+        let number = test_insert_machine(Client::default());
+        struct Guard(u64);
+        impl Drop for Guard { fn drop(&mut self) { test_remove_machine(self.0); } }
+        let _guard = Guard(number);
+
+        let out = nexus_call_in(serde_json::from_value(serde_json::json!({
+            "machine": number,
+            "call": {"happened": {"event": {"wake": {}}, "given": given()}},
+        })).unwrap()).unwrap();
+        assert_eq!(out.get("stats_lookback_supported"), Some(&serde_json::json!(false)));
+
+        // Unregistered stats_write must return allowed=false (never panic or fall into call_json).
+        let denied = nexus_call_in(serde_json::from_value(serde_json::json!({
+            "machine": number,
+            "stats_write": {
+                "request": 99, "ask": 100, "at_ms": 10,
+                "owner": 1, "source": 1, "generation": 1, "call": 1, "attempt": 0, "now_ms": 10,
+                "live": null
+            }
+        })).unwrap()).unwrap();
+        assert_eq!(denied["allowed"], serde_json::json!(false));
     }
 }

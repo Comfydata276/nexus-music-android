@@ -1058,4 +1058,193 @@ class StatsLookbackTest {
             ui.navigator.backPressed()
         }
     }
+
+    /**
+     * R-PS5 §7 weakest-test upgrade:
+     * - Reversed section order proves Kotlin renders sections in core's order (never hardcoded).
+     * - Remapped `openId != key` opens the resolved library ID while keeping stable rank key.
+     * - Deleted playlist (`openId = null` with copied name) stays inert; live playlist shows live
+     *   name and opens live ID; second duplicate artist/album (`openId = null`) stays inert.
+     */
+    @Test
+    @Config(qualifiers = "w360dp-h2200dp-mdpi")
+    fun rendersCoreSectionOrderEvenWhenReversedAndResolvesOpenIdSeparatelyFromKey() {
+        val (ui, route) = signedIn(overview = sampleLegacyOverview())
+        val livePlaylists = mapOf(
+            "pl-live" to Playlist(id = "pl-live", name = "Live Renamed Playlist", songCount = 5, duration = 600),
+        )
+        val reversedView = StatsView(
+            starts = 14,
+            firstMs = 1_796_074_920_000L,
+            figures = listOf(
+                "1.4" to "hours listened",
+                "14" to "song starts",
+                "9" to "different songs",
+                "4" to "artists",
+                "3" to "albums",
+                "2" to "playlists",
+            ),
+            firstSong = runsOf("First song today: ", "Harbour Fog", " by Juniper Static", ", 7:42 am"),
+            about = LOOKBACK_ABOUT,
+            sections = listOf(
+                // Deliberately reversed order: Genres -> Playlists -> Albums -> Songs -> Artists.
+                StatsSection.Shelf(
+                    id = "genres",
+                    title = StatsWords["top_genres"],
+                    kind = CardKind.GENRE,
+                    rows = listOf(StatsView.Rank(key = "", openId = "Chamber Pop", name = "Chamber Pop", subtitle = "8 starts", starts = "8 starts")),
+                ),
+                StatsSection.Shelf(
+                    id = "playlists",
+                    title = StatsWords.groups[3],
+                    kind = CardKind.PLAYLIST,
+                    rows = listOf(
+                        StatsView.Rank(key = "pl-live", openId = "pl-live", name = "Live Renamed Playlist", subtitle = "6 starts", starts = "6 starts"),
+                        StatsView.Rank(key = "pl-deleted", openId = null, name = "Copied Gone Playlist", subtitle = "2 starts", starts = "2 starts"),
+                    ),
+                ),
+                StatsSection.Shelf(
+                    id = "albums",
+                    title = StatsWords.groups[2],
+                    kind = CardKind.ALBUM,
+                    rows = listOf(
+                        // Stale recorded key remapped by core to resolved openId "alb-copper"!
+                        StatsView.Rank(key = "alb-stale-key", openId = "alb-copper", name = "Copper Rooms", subtitle = "4 starts • Marrow Lane Ensemble", starts = "4 starts", detail = "Marrow Lane Ensemble"),
+                    ),
+                ),
+                StatsSection.Songs(
+                    id = "songs",
+                    title = StatsWords.groups[0],
+                    rows = listOf(
+                        StatsView.Rank(key = "song-1", openId = "song-1", name = "Harbour Fog", subtitle = "Juniper Static • Glasswork", starts = "5 starts"),
+                    ),
+                ),
+                StatsSection.Shelf(
+                    id = "artists",
+                    title = StatsWords.groups[1],
+                    kind = CardKind.ARTIST,
+                    rows = listOf(
+                        // Stale recorded key remapped by core to resolved openId "art-juniper"!
+                        StatsView.Rank(key = "art-stale-key", openId = "art-juniper", name = "Juniper Static", subtitle = "7 starts", starts = "7 starts"),
+                        // Ambiguous duplicate artist (second Pine -> openId = null -> must stay inert!).
+                        StatsView.Rank(key = "art-pine-2", openId = null, name = "Pine", subtitle = "3 starts", starts = "3 starts"),
+                    ),
+                ),
+            ),
+            legacyOverview = false,
+        )
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(2200.dp)) {
+                        StatsPage(route, viewOverride = { reversedView }, playlistsOverride = livePlaylists)
+                    }
+                }
+            }
+        }
+        val all = found("reversed sections and remapped openIds rendered") {
+            settle(controller.get())
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> words(n) == StatsWords.groups[1] } && it.any { n -> "Live Renamed Playlist" in words(n) } }
+        }
+
+        // Verify exact reversed section order from view.
+        val genres = all.first { words(it) == StatsWords["top_genres"] }
+        val playlists = all.first { words(it) == StatsWords.groups[3] }
+        val albums = all.first { words(it) == StatsWords.groups[2] }
+        val songs = all.first { words(it) == StatsWords.groups[0] }
+        val artists = all.first { words(it) == StatsWords.groups[1] }
+        assertTrue("Genres before Playlists", genres.boundsInRoot.top < playlists.boundsInRoot.top)
+        assertTrue("Playlists before Albums", playlists.boundsInRoot.top < albums.boundsInRoot.top)
+        assertTrue("Albums before Songs", albums.boundsInRoot.top < songs.boundsInRoot.top)
+        assertTrue("Songs before Artists", songs.boundsInRoot.top < artists.boundsInRoot.top)
+
+        // Remapped artist (key="art-stale-key", openId="art-juniper") MUST open "art-juniper"!
+        val juniper = all.first { "Juniper Static" in words(it) && "7 starts" in words(it) }
+        assertNotNull("remapped artist is clickable via openId", juniper.config.getOrNull(SemanticsActions.OnClick))
+        juniper.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals("art-juniper", (ui.navigator.visible.last().route as? Route.Artist)?.id)
+        ui.navigator.backPressed()
+
+        // Remapped album (key="alb-stale-key", openId="alb-copper") MUST open "alb-copper"!
+        val copper = all.first { "Copper Rooms" in words(it) && "4 starts • Marrow Lane Ensemble" in words(it) }
+        assertNotNull("remapped album is clickable via openId", copper.config.getOrNull(SemanticsActions.OnClick))
+        copper.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals("alb-copper", (ui.navigator.visible.last().route as? Route.Album)?.id)
+        ui.navigator.backPressed()
+
+        // Duplicate artist with openId=null stays inert even though its key matches an existing artist in library!
+        val pine = all.first { "Pine" in words(it) && "3 starts" in words(it) }
+        assertNull("artist with null openId stays inert", pine.config.getOrNull(SemanticsActions.OnClick))
+
+        // Deleted playlist shows copied title and stays inert; live playlist shows live title and opens pl-live.
+        val deletedPl = all.first { "Copied Gone Playlist" in words(it) }
+        assertNull("deleted playlist with null openId stays inert", deletedPl.config.getOrNull(SemanticsActions.OnClick))
+        val livePl = all.first { "Live Renamed Playlist" in words(it) }
+        livePl.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals("pl-live", (ui.navigator.visible.last().route as? Route.Playlist)?.id)
+    }
+
+    /**
+     * R-PS5 §7 weakest-test upgrade: distinct per-chip figures across
+     * `Today -> All time -> This week -> This month -> Today` so tapping proves real value swaps.
+     */
+    @Test
+    @Config(qualifiers = "w360dp-h1200dp-mdpi")
+    fun tappingEachPeriodChipReplacesFiguresWithDistinctPerChipValues() {
+        val (ui, route) = signedIn(overview = sampleLegacyOverview())
+        fun viewFor(period: Int, minutes: String, starts: String, lead: String) = sampleLookbackView(
+            period = period,
+            firstSong = runsOf(lead, "Song $period", " by Artist $period", ", 8:0$period am"),
+            figures = listOf(
+                minutes to "minutes listened",
+                starts to "song starts",
+                "${period + 2}" to "different songs",
+                "${period + 1}" to "artists",
+                "${period + 1}" to "albums",
+                "1" to "playlist",
+            ),
+        )
+        val views = mapOf(
+            0 to viewFor(0, "11", "101", "First song today: "),
+            1 to viewFor(1, "22", "202", "First song this week: "),
+            2 to viewFor(2, "33", "303", "First song this month: "),
+            StatsWords.all to viewFor(StatsWords.all, "44", "404", "First song recorded: "),
+        )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    Box(Modifier.width(360.dp).height(1200.dp)) {
+                        StatsPage(route, viewOverride = { p -> views[p] ?: views.getValue(0) })
+                    }
+                }
+            }
+        }
+        fun settleWith(expectedStarts: String): List<SemanticsNode> = found("starts '$expectedStarts'") {
+            settle(controller.get())
+            val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+            val list = nodes(root)
+            list.takeIf { it.any { n -> expectedStarts in words(n) && "song starts" in words(n) } }
+        }
+        val n0 = settleWith("101")
+        assertFalse(n0.any { "404" in words(it) })
+        n0.first { words(it) == StatsWords.periods[StatsWords.all] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val nAll = settleWith("404")
+        assertFalse(nAll.any { "101" in words(it) })
+        nAll.first { words(it) == StatsWords.periods[1] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val nWeek = settleWith("202")
+        assertFalse(nWeek.any { "404" in words(it) })
+        nWeek.first { words(it) == StatsWords.periods[2] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val nMonth = settleWith("303")
+        assertFalse(nMonth.any { "202" in words(it) })
+        nMonth.first { words(it) == StatsWords.periods[0] }.config[SemanticsActions.OnClick].action!!.invoke()
+        val nBack = settleWith("101")
+        assertFalse(nBack.any { "303" in words(it) })
+    }
 }

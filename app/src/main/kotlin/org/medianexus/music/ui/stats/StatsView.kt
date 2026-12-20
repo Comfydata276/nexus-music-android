@@ -1,8 +1,25 @@
 package org.medianexus.music.ui.stats
 
+import kotlinx.serialization.json.JsonObject
 import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.parts.CardKind
+
+/** S6-reserved month link for a habit bar chart, decoded verbatim from core's StatsView. */
+internal data class MonthLink(val label: String, val token: String)
+
+/** S6-reserved bar in a habit bar chart, decoded verbatim from core's StatsView. */
+internal data class HabitBar(val tick: String, val text: String, val height: Int, val today: Boolean)
+
+/** S6-reserved habit bar chart, decoded verbatim from core's StatsView. */
+internal data class HabitChart(
+    val title: String,
+    val range: String,
+    val scale: String,
+    val previous: MonthLink?,
+    val next: MonthLink?,
+    val bars: List<HabitBar>,
+)
 
 /**
  * Ready-to-place runs for the "First song …" block under the six look-back figures, supplied by
@@ -61,7 +78,12 @@ internal data class StatsView(
     val firstSong: FirstSongRuns? = null,
     val partial: String? = null,
     val about: String = "",
+    val empty: String = "",
     val sections: List<StatsSection> = emptyList(),
+    /** S6-reserved habit charts decoded verbatim from core (empty on Stage 2 / legacy). */
+    val habits: List<HabitChart> = emptyList(),
+    /** S6-reserved habits note decoded verbatim from core (may be non-empty even when starts == 0). */
+    val habitsNote: String = "",
     /** True only for legacy `/events/overview` responses that carry blank artist/album IDs and
      *  blank playlist names and therefore keep today's existing name-matching and four-figure
      *  sizing untouched. */
@@ -75,6 +97,9 @@ internal data class StatsView(
         /** Kept only for legacy overview matching (album artistLabel). */
         val detail: String = "",
         val album: String = "",
+        /** Core's resolved navigation target ID (or genre name for GENRE), separate from the
+         *  recorded [key]. Null means the item is not openable and must remain inert. */
+        val openId: String? = key.takeIf { it.isNotEmpty() },
     )
 
     val songs: List<Rank>
@@ -85,6 +110,9 @@ internal data class StatsView(
 
     companion object {
         val empty = StatsView(starts = 0, firstMs = null, figures = emptyList(), legacyOverview = true)
+
+        /** Decodes core's `lookback::StatsView` JSON verbatim (Stage 2 implementation replaces stub). */
+        fun fromCoreJson(raw: JsonObject, legacyOverview: Boolean): StatsView = empty
 
         fun fromOverview(
             overview: ListeningOverview,

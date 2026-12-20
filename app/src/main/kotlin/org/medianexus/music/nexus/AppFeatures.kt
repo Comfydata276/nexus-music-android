@@ -54,7 +54,7 @@ internal data class SharingFetch(val scope: AppScope, val number: JsonPrimitive,
  *  screens say "checking" exactly while it is true, "can't reach" otherwise. */
 internal data class AppSession(
     val scope: AppScope, val offline: Boolean, val verified: Boolean, val statsOverview: Boolean = false,
-    val checking: Boolean = false, val lyricsSearch: Boolean = false,
+    val checking: Boolean = false, val lyricsSearch: Boolean = false, val statsLookback: Boolean = false,
 ) {
     companion object {
         fun read(value: JsonObject): AppSession? {
