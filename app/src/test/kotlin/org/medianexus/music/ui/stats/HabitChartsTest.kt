@@ -27,7 +27,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -361,6 +364,7 @@ class HabitChartsTest {
         var wide by mutableStateOf(false)
         var scale by mutableStateOf(1f)
         var direction by mutableStateOf(LayoutDirection.Ltr)
+        var inputOverride by mutableStateOf<InputModeManager?>(null)
         val tokens = mutableListOf<String>()
         val scroll = ScrollState(0)
         private val owner: ViewRootForTest
@@ -371,6 +375,7 @@ class HabitChartsTest {
                 CompositionLocalProvider(
                     LocalDensity provides Density(1f, scale),
                     LocalLayoutDirection provides direction,
+                    LocalInputModeManager provides (inputOverride ?: LocalInputModeManager.current),
                 ) {
                     NexusTheme(themeNamed("")) {
                         Column(Modifier.size(if (wide) 640.dp else 360.dp, if (wide) 360.dp else 640.dp).verticalScroll(scroll)) {
@@ -636,5 +641,52 @@ class HabitChartsTest {
         tapSlot(chart.bars.lastIndex)
         assertWhole(chart.bars.lastIndex)
         assertHighlight(chart.bars.lastIndex)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun rtlMonthOrderFocusAndWholeReadingsAt320dpDoubleType() = withPage(HabitFixtures.aprilWithBothLinksChart) {
+        direction = LayoutDirection.Rtl
+        inputOverride = object : InputModeManager {
+            override val inputMode = InputMode.Keyboard
+            override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
+        }
+        val both = chart
+        // Short labels ensure the first check exercises the two-column layout even at 320 dp.
+        chart = both.copy(previous = both.previous!!.copy(label = "Back"), next = both.next!!.copy(label = "Next"))
+        settle()
+        // RED checkpoint line 659 Previous left of Next
+        assertTrue("Previous left of Next", named("Back").boundsInRoot.right <= named("Next").boundsInRoot.left)
+        chart = both
+        scale = 2f
+        settle()
+        val previous = both.previous!!.label
+        val next = both.next!!.label
+        assertTrue(named(previous).boundsInRoot.bottom <= named(next).boundsInRoot.top)
+        assertTrue(named(previous).config[SemanticsActions.RequestFocus].action!!.invoke())
+        settle()
+        chart = HabitFixtures.twoOutOfThreeChart
+        settle()
+        assertTrue(named(next).config[SemanticsProperties.Focused])
+        chart = both
+        settle()
+        assertTrue(named(next).config[SemanticsProperties.Focused])
+        chart = HabitFixtures.lastMonthChart
+        settle()
+        assertTrue(named(previous).config[SemanticsProperties.Focused])
+        for (model in listOf(HabitFixtures.quietMonthChart, HabitFixtures.hourChart(), HabitFixtures.weekdayChart())) {
+            chart = model
+            settle()
+            scroll.dispatchRawDelta(scroll.maxValue.toFloat())
+            settle()
+            assertTrue(row().size.width <= 320)
+            for (i in model.bars.indices) {
+                if (i > 0) {
+                    assertTrue(row().config[SemanticsActions.ScrollToIndex].action!!.invoke(i))
+                    settle()
+                }
+                assertWhole(i)
+            }
+        }
     }
 }

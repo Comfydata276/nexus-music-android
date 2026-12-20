@@ -1789,4 +1789,20 @@ class StatsReadQueueTest {
             adapter?.shutdown()
         }
     }
+
+    @Test
+    fun missingBarsAreRejectedRatherThanInventingAnEmptyChart() {
+        val missing = Json.parseToJsonElement(
+            """{"starts":4,"habits":[{"title":"Days","range":"April","scale":"4 starts"}]}""",
+        ).jsonObject
+        val error = runCatching { StatsView.fromCoreJson(missing) }.exceptionOrNull()
+        // RED checkpoint line 1800 missing bars rejected
+        assertTrue("missing bars rejected", error is kotlinx.serialization.SerializationException)
+        val legacy = StatsView.fromCoreJson(buildJsonObject {}, legacyOverview = true)
+        assertTrue(legacy.habits.isEmpty())
+        assertEquals("", legacy.habitsNote)
+        val note = StatsView.fromCoreJson(buildJsonObject { put("habits_note", "Incomplete") })
+        assertEquals(0L, note.starts)
+        assertEquals("Incomplete", note.habitsNote)
+    }
 }

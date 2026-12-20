@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.ViewRootForTest
@@ -25,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
 import java.time.Duration
+import java.time.LocalDate
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -282,6 +285,7 @@ class StatsLookbackTest {
         artists: List<Artist> = defaultArtists(),
         albums: List<Album> = defaultAlbums(),
         songs: List<Song> = defaultSongs(),
+        statsRequests: MutableList<String>? = null,
     ): Pair<Ui, Route.Stats> {
         retire(app.graph)
         val graph = Graph(app, object : SecretBox {
@@ -291,15 +295,26 @@ class StatsLookbackTest {
 
         val wireOverview = overview?.let(::overviewWire)
         standIn.answer = { request ->
-            when (request.url.encodedPath) {
+            val path = request.url.encodedPath
+            if (path in listOf("/nexus/api/events/stats", "/nexus/api/events/overview", "/nexus/api/events/lookback")) {
+                statsRequests?.add(path)
+            }
+            when (path) {
                 "/nexus/api/hello" -> {
                     val plain = standIn.feature("hello_recap")
                     val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
-                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    val caps = body.getValue("has").jsonArray + JsonPrimitive("stats_overview")
+                    val more = JsonObject(body + ("has" to JsonArray(
+                        if (statsRequests == null) caps else caps + JsonPrimitive("stats_lookback"),
+                    )))
                     MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
                 }
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
                 "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> if (statsRequests == null) standIn.there(request) else {
+                    val heard = "heard_30s" in request.body?.utf8().orEmpty()
+                    standIn.feature(if (heard) "lookback_first_heard" else "lookback", day = LocalDate.now().toString())
+                }
                 "/nexus/api/events/overview" -> if (wireOverview != null) standIn.feature("overview_custom", overview = wireOverview)
                     else standIn.feature("overview")
                 else -> standIn.there(request)
@@ -336,7 +351,7 @@ class StatsLookbackTest {
 
         val ui = Ui(graph, Navigator.fresh())
         ui.account = account
-        ui.navigator.open(Route.Stats())
+        ui.navigator.open(Route.Stats(if (statsRequests == null) 0 else 4))
         val route = ui.navigator.visible.last().route as Route.Stats
         return ui to route
     }
@@ -1266,5 +1281,168 @@ class StatsLookbackTest {
         nMonth.first { words(it) == StatsWords.periods[0] }.config[SemanticsActions.OnClick].action!!.invoke()
         val nBack = settleWith("101")
         assertFalse(nBack.any { "303" in words(it) })
+    }
+
+    private inner class HabitPage(initial: StatsView?, requests: MutableList<String>? = null) {
+        val model = mutableStateOf(initial)
+        val width = mutableStateOf(360)
+        val height = mutableStateOf(2200)
+        private val signed = signedIn(statsRequests = requests)
+        private val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        private val activity = controller.get()
+        val listening = signed.first.graph.nexus!!.listening
+
+        init {
+            controllers += controller
+            activity.setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides signed.first) {
+                        Box(Modifier.width(width.value.dp).height(height.value.dp)) {
+                            val shown = model.value
+                            StatsPage(signed.second, viewOverride = shown?.let { fixed -> { _: Int -> fixed } },
+                                playlistsOverride = emptyMap())
+                        }
+                    }
+                }
+            }
+        }
+
+        fun all(): List<SemanticsNode> {
+            settle(activity, 200)
+            return nodes(checkNotNull(composeRoot(activity.window.decorView)).semanticsOwner.rootSemanticsNode)
+        }
+
+        fun named(label: String) = all().first { words(it) == label }
+
+        fun select(chart: HabitChart, index: Int) {
+            val row = all().single { n ->
+                n.config.contains(SemanticsActions.ScrollToIndex) &&
+                    n.config.contains(SemanticsProperties.HorizontalScrollAxisRange) &&
+                    nodes(n).any { words(it) == chart.bars.first().text }
+            }
+            assertTrue(row.config[SemanticsActions.ScrollToIndex].action!!.invoke(index))
+        }
+
+        fun selected(chart: HabitChart, index: Int) = all().any {
+            words(it) == chart.bars[index].text && it.config.getOrNull(SemanticsProperties.Selected) == true
+        }
+
+        fun scrollTo(index: Int) {
+            val list = all().single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            assertTrue(list.config[SemanticsActions.ScrollToIndex].action!!.invoke(index))
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun chartOrderFollowsCoreWithOrWithoutFirstSongAndFallback() {
+        val hour = HabitFixtures.hourChart()
+        val partial = sampleLookbackView(firstSong = null).copy(habits = listOf(hour))
+        val page = HabitPage(partial)
+        val initial = page.all()
+        val bottom = initial.first { "3" in words(it) && "playlists" in words(it) }.boundsInRoot.bottom
+        // RED checkpoint line 1345 hour after figures
+        assertTrue("hour after figures", initial.any { words(it) == hour.title && it.boundsInRoot.top >= bottom })
+        val charts = listOf(HabitFixtures.thisMonthDayChart, hour, HabitFixtures.weekdayChart())
+        val complete = sampleLookbackView().copy(habits = charts, habitsNote = HabitFixtures.BOTH_NOTES)
+        page.model.value = complete
+        val first = page.all().first { descriptions(it) == complete.firstSong!!.sentence }
+        val order = listOf(first) + (charts.map { it.title } + HabitFixtures.BOTH_NOTES + StatsWords.groups[1]).map(page::named)
+        assertTrue(order.zipWithNext().all { (a, b) -> a.boundsInRoot.bottom <= b.boundsInRoot.top + 1f })
+        assertEquals(1, page.all().count { words(it) == HabitFixtures.BOTH_NOTES })
+        page.model.value = partial.copy(habits = listOf(HabitFixtures.weekCrossingNewYearChart, hour))
+        assertEquals(listOf(charts.first().title, hour.title), page.all().map(::words).filter { it.startsWith("Song starts by") })
+        page.model.value = StatsView.empty.copy(starts = 4, figures = partial.figures.take(4))
+        assertFalse(page.all().any { words(it).startsWith("Song starts by") || words(it) == HabitFixtures.BOTH_NOTES })
+    }
+
+    @Test
+    fun emptyWarningSurvivesWithoutFiguresOrCharts() {
+        val view = StatsView.empty.copy(legacyOverview = false, empty = "Quiet week", habitsNote = HabitFixtures.UNREADABLE_NOTE)
+        val page = HabitPage(view)
+        val all = page.all()
+        // RED checkpoint line 1365 warning once
+        assertEquals("warning once", 1, all.count { words(it) == view.habitsNote })
+        assertTrue(page.named(view.empty).boundsInRoot.bottom <= page.named(view.habitsNote).boundsInRoot.top)
+        assertFalse(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" })
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h2400dp-mdpi")
+    fun retainedReadingsSurviveLazyDisposalResizeAndLateSongButResetOnNewRead() {
+        val april = HabitFixtures.aprilWithBothLinksChart
+        val hour = HabitFixtures.hourChart()
+        val weekday = HabitFixtures.weekdayChart()
+        val partial = sampleLookbackView(firstSong = null).copy(habits = listOf(april, hour, weekday))
+        val page = HabitPage(partial)
+        // RED checkpoint line 1379 selected reading visible
+        assertTrue("selected reading visible", page.selected(hour, 0))
+        page.select(april, 3)
+        page.select(hour, 7)
+        page.select(weekday, 5)
+        assertTrue(page.selected(hour, 7))
+        page.height.value = 360
+        page.width.value = 640
+        page.scrollTo(8)
+        assertFalse(page.all().any { words(it) == hour.title })
+        page.model.value = partial.copy(firstSong = sampleLookbackView().firstSong)
+        page.scrollTo(0)
+        page.height.value = 2200
+        page.width.value = 360
+        assertTrue(page.selected(april, 3))
+        assertTrue(page.selected(hour, 7))
+        assertTrue(page.selected(weekday, 5))
+        val march = HabitFixtures.quietMonthChart
+        page.model.value = page.model.value!!.copy(habits = listOf(march, hour.copy(), weekday.copy()))
+        assertTrue(page.selected(march, 0))
+        assertTrue(page.selected(hour, 7))
+        assertTrue(page.selected(weekday, 5))
+        page.named(StatsWords.periods[2]).config[SemanticsActions.OnClick].action!!.invoke()
+        assertTrue(page.selected(hour, 0))
+        assertTrue(page.selected(weekday, 0))
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun monthNeverPostsWithRealQueueAndStandIn() {
+        val requests = CopyOnWriteArrayList<String>()
+        val page = HabitPage(null, requests)
+        val shown = found("ready three-month read", diag = { requests.toString() }) {
+            page.all()
+            page.listening.state.value.takeIf { it.period == 4 && it.status == "ready" && it.view != null }
+        }
+        val charts = shown.view!!.habits
+        val previous = charts.first().previous!!
+        val button = page.all().firstOrNull { words(it) == previous.label }
+        // RED checkpoint line 1418 previous month offered
+        assertNotNull("previous month offered", button)
+        val before = requests.toList()
+        assertTrue(before.any { it.endsWith("/stats") } && before.any { it.endsWith("/lookback") })
+        assertFalse(before.any { it.endsWith("/overview") })
+        val tap = button!!.config[SemanticsActions.OnClick].action!!
+        tap()
+        tap()
+        val turned = found("one local month turn") {
+            page.all()
+            page.listening.state.value.takeIf { it.browse == 1L }
+        }
+        assertEquals(shown.sequence, turned.sequence)
+        assertEquals(shown.generation, turned.generation)
+        val after = turned.view!!.habits
+        assertEquals(charts.drop(1), after.drop(1))
+        val quiet = after.first()
+        assertNotEquals(charts.first().range, quiet.range)
+        assertTrue(quiet.bars.all { it.height == 0 })
+        page.named(quiet.next!!.label).config[SemanticsActions.OnClick].action!!.invoke()
+        found("original month") {
+            page.all()
+            page.listening.state.value.takeIf { it.browse == 2L && it.view?.habits == charts }
+        }
+        assertEquals(before, requests.toList())
+        page.listening.hide()
+        assertFalse(page.all().any { words(it) == charts.first().title })
+        tap()
+        assertNull(page.listening.state.value.view)
+        assertEquals(before, requests.toList())
     }
 }

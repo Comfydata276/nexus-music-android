@@ -2168,4 +2168,149 @@ mod tests {
             "same-mark refresh after failed first_heard must retry lookback: {after_ref}",
         );
     }
+
+    #[test]
+    fn month_turn_consumes_only_displayed_links_and_rejects_late_paints() {
+        use nexus_core::nexus::events::lookback::CountRule;
+
+        fn effect(out: &Value, kind: &str) -> Value {
+            out["effects"].as_array().unwrap().iter().find(|e| e["kind"] == kind)
+                .unwrap_or_else(|| panic!("missing {kind}: {out}")).clone()
+        }
+
+        let now = 1_797_724_800_000;
+        for (index, period) in [4, 5, 6, 2026, stats::ALL].into_iter().enumerate() {
+            let (guard, backend, account) = signed_in_machine(461 + index as u64, true);
+            let machine = guard.0;
+            let live = live_day(period, now, 600);
+            let attached = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+            let owner = attached["owner"].as_u64().unwrap();
+            let source = attached["source"].as_u64().unwrap();
+            let open = stats_step_json(json!({
+                "step": "restore", "machine": machine, "owner": owner, "source": source, "live": live,
+            })).unwrap();
+            let send = |out: &Value, id, reply| {
+                deliver_granted_reply(machine, owner, source, &effect(out, "prepare"), id, id, reply, &live)
+            };
+            let summary = done_reply!(backend, account, 5, StatsPage {
+                starts: 4, recent: vec![], next: None, account_revision: None,
+            });
+            let mut answer = sample_lookback(CountRule::AllStarts, "2026-12-20", 4);
+            if period == stats::ALL {
+                // Everything has no lower bound, so give it a real earlier month.
+                answer.days[0].plays -= 1;
+                answer.days[0].heard_ms -= 180_000;
+                answer.days.insert(0, lookback::DayTotal {
+                    date: lookback::LocalDate::parse("2026-10-18").unwrap(), plays: 1, heard_ms: 180_000,
+                });
+            }
+            let starts = done_reply!(backend, account, 5, answer);
+            let after_summary = send(&open, 8010, Ok(summary.clone()));
+            let partial = send(&after_summary, 8020, Ok(starts.clone()));
+            let stamp = |step: &str, out: &Value, revision: u64, browse: u64| {
+                let show = effect(out, "show");
+                json!({
+                    "step": step, "machine": machine, "owner": owner, "source": source,
+                    "generation": show["generation"], "sequence": show["sequence"],
+                    "revision": revision, "browse": browse, "live": live,
+                })
+            };
+            let project = |out: &Value, revision, browse| {
+                stats_step_json(stamp("project", out, revision, browse)).unwrap()["projection"].clone()
+            };
+            let current = |out: &Value, revision, browse| {
+                stats_step_json(stamp("current", out, revision, browse)).unwrap()["allowed"] == true
+            };
+            let original = project(&partial, 0, 0);
+            assert!(current(&partial, 0, 0));
+            let mut tap = stamp("month", &partial, 0, 0);
+            tap["token"] = original["view"]["habits"][0]["previous"]["token"].clone();
+            let turned = stats_step_json(tap.clone());
+            // RED checkpoint line 2230 previous month accepted
+            assert!(turned.as_ref().is_ok_and(|v| v["allowed"] == true), "previous month accepted");
+            let turned = turned.unwrap();
+            assert_eq!(turned["effects"].as_array().unwrap().len(), 1, "only a local show");
+            assert_eq!(effect(&turned, "show")["browse"], 1);
+            assert!(!current(&partial, 0, 0));
+            assert!(project(&partial, 0, 0).is_null());
+            assert_eq!(stats_step_json(tap.clone()).unwrap()["allowed"], false);
+            let quiet = project(&turned, 0, 1);
+            assert!(current(&turned, 0, 1));
+            let days = &quiet["view"]["habits"][0];
+            assert_eq!(days["range"], "1–30 Nov 2026");
+            assert!(days["bars"].as_array().unwrap().iter().all(|bar| bar["height"] == 0));
+            for i in [1usize, 2] {
+                assert_eq!(quiet["view"]["habits"][i], original["view"]["habits"][i]);
+            }
+            let mut next = stamp("month", &turned, 0, 1);
+            for bad in ["2026-1", "2026-09", "2026-11", "2027-01", ""] {
+                next["token"] = json!(bad);
+                assert_eq!(stats_step_json(next.clone()).unwrap()["allowed"], false);
+            }
+            next["token"] = days["next"]["token"].clone();
+            for field in ["sequence", "revision", "generation", "source", "owner"] {
+                let mut stale = next.clone();
+                stale[field] = json!(999999);
+                assert_eq!(stats_step_json(stale).unwrap()["allowed"], false, "{field}");
+            }
+
+            // The supplementary failure and candidate change are queued but not yet displayed.
+            let failed = send(&partial, 8030, Err("unreachable"));
+            assert_eq!(effect(&failed, "show")["browse"], 1);
+            let rematch = stats_step_json(json!({
+                "step": "candidates", "owner": owner, "source": source, "revision": 1,
+            })).unwrap();
+            assert_eq!(effect(&rematch, "show")["browse"], 1);
+            assert_eq!(project(&rematch, 1, 1)["view"]["habits"][0], *days);
+            let back = stats_step_json(next.clone()).unwrap();
+            assert_eq!(back["allowed"], true);
+            assert_eq!(back["effects"].as_array().unwrap().len(), 1);
+            assert!(!current(&rematch, 1, 1));
+            assert!(!current(&back, 0, 2));
+            assert_eq!(project(&back, 1, 2)["view"]["habits"], original["view"]["habits"]);
+            assert!(current(&back, 1, 2));
+
+            let refresh = stats_step_json(json!({
+                "step": "refresh", "owner": owner, "source": source, "machine": machine,
+                "generation": open["generation"], "force": false, "live": live,
+            })).unwrap();
+            let retried = send(&send(&refresh, 8040, Ok(summary)), 8050, Ok(starts));
+            let mut again = stamp("month", &back, 1, 2);
+            again["token"] = tap["token"].clone();
+            assert_eq!(stats_step_json(again).unwrap()["allowed"], true);
+            let heard = done_reply!(backend, account, 5, sample_lookback(CountRule::Heard30s, "2026-12-20", 4));
+            let ready = send(&retried, 8060, Ok(heard));
+            assert_eq!(effect(&ready, "show")["browse"], 3);
+            let final_view = project(&ready, 1, 3);
+            assert_eq!(final_view["view"]["habits"][0], *days);
+            assert!(final_view["view"]["first_song"].is_object());
+            assert!(current(&ready, 1, 3));
+            let mut boundary = stamp("month", &ready, 1, 3);
+            boundary["token"] = next["token"].clone();
+            if period == stats::ALL {
+                let (other, _, _) = signed_in_machine(480, true);
+                let mut switched = boundary.clone();
+                switched["machine"] = json!(other.0);
+                assert_eq!(stats_step_json(switched).unwrap()["allowed"], false);
+                let restored = stats_step_json(json!({
+                    "step": "restore", "machine": machine, "owner": owner, "source": source, "live": live,
+                })).unwrap();
+                assert_ne!(restored["generation"], open["generation"]);
+                assert_eq!(effect(&restored, "show")["browse"], 0);
+            }
+            match index {
+                0 => boundary["live"] = live_day(period, now + 86_400_000, 600),
+                1 => boundary["live"] = live_day(period, now, 540),
+                2 => boundary["offline_here"] = json!(true),
+                3 => {
+                    stats_step_json(json!({"step": "hide", "owner": owner, "source": source})).unwrap();
+                }
+                _ => {} // A → B → A has already invalidated the displayed links.
+            }
+            let rejected = stats_step_json(boundary).unwrap();
+            assert_eq!(rejected["allowed"], false);
+            assert_ne!(rejected["generation"], open["generation"]);
+            assert!(!current(&ready, 1, 3));
+        }
+    }
 }
