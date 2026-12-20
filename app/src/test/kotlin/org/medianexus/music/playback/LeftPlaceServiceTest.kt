@@ -927,9 +927,10 @@ class LeftPlaceServiceTest {
         val lock = ReflectionHelpers.getField<Mutex>(profile, "transition")
         turnUntil("profile lock") { lock.tryLock() }
         val phase = ReflectionHelpers.getField<Any>(profile, "phase")
-        ReflectionHelpers.setField(profile, "phase", phase.javaClass.enumConstants.single { it.toString() == "UNOPENED" })
+        ReflectionHelpers.setField(profile, "phase", checkNotNull(phase.javaClass.enumConstants).single { it.toString() == "UNOPENED" })
         val era = ReflectionHelpers.getField<Any>(svc, "era")
         val at = SystemClock.elapsedRealtime()
+        var locked = true
         try {
             if (unattached) ReflectionHelpers.setField(svc, "era", null)
             val request = try { requestPlay(inside) } finally { ReflectionHelpers.setField(svc, "era", era) }
@@ -939,6 +940,7 @@ class LeftPlaceServiceTest {
             ShadowSystemClock.advanceBy(Duration.ofMillis(100))
             if (!before) playAnswer(inside, request.get())
             lock.unlock()
+            locked = false
             runBlocking { profile.open() }
             assertTrue(profile.cutOver)
             if (before) playAnswer(inside, request.get())
@@ -946,7 +948,7 @@ class LeftPlaceServiceTest {
             assertNotNull("a startup press must survive profile opening", currentPress())
             assertPublished(svc, at)
         } finally {
-            if (!profile.cutOver && lock.isLocked) lock.unlock()
+            if (locked) lock.unlock()
         }
     }
 
@@ -977,6 +979,55 @@ class LeftPlaceServiceTest {
             sending.unlock()
         }
         assertPublished(svc, at)
+    }
+
+    @Test
+    fun roundRefusedForegroundLeavesThePcInCharge() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        var refusals = 0
+        svc.foreground = object : PlaybackService.Foreground {
+            override fun isIn() = false
+            override fun enter(notification: android.app.Notification) {
+                refusals++
+                throw IllegalStateException("no foreground")
+            }
+            override fun leave() = Unit
+        }
+        val inside = svc.inside()
+        val request = requestPlay(inside)
+        held.complete(Unit)
+        turnUntil("resumption answer") { request.isDone }
+        val answer = request.get()
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        val before = refusals
+        androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+        assertTrue(refusals > before)
+        assertFalse(inside.exo.playWhenReady)
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(currentPress())
+    }
+
+    @Test
+    fun roundHandbackCreditsOneLinkPressAndOneClaim() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val link = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val minted = AtomicLong()
+        ReflectionHelpers.setField(account.sharingQueue, "random", object : java.security.SecureRandom() {
+            override fun nextLong() = minted.incrementAndGet()
+        })
+        val at = SystemClock.elapsedRealtime()
+        val request = requestPlay(inside)
+        val observed = checkNotNull(link.capture().gate.press)
+        held.complete(Unit)
+        turnUntil("resumption answer") { request.isDone }
+        playAnswer(inside, request.get())
+        assertEquals("one link press", observed, link.capture().gate.press)
+        assertPublished(svc, at)
+        assertEquals(1L, minted.get())
+        assertEquals(1uL, olderRead(data).sharingClaim?.choice)
     }
 
     private companion object {
