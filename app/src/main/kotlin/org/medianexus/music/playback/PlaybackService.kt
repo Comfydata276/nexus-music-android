@@ -1143,10 +1143,14 @@ class PlaybackService : MediaLibraryService() {
     private fun passTo(place: Int) {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
             journalFault ?: DiagnosticFault(DiagnosticPlace.MUSIC_SERVER, DiagnosticShape.UNAVAILABLE))
+        val beforeCursor = player.queue.cursor
+        val meantToPlay = exo.playWhenReady
         player.passTo(place)
         if (graph.sleep.songEnded()) {
             player.pause()
             graph.toasts.show(getString(R.string.sleep_paused))
+        } else if (player.queue.cursor != beforeCursor && meantToPlay && linkRouting?.steering != true) {
+            era?.account?.sharingQueue?.songMovedOn()
         }
     }
 
