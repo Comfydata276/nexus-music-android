@@ -1478,4 +1478,32 @@ class StatsLookbackTest {
         val labels = nodes(root).filter { it.config.contains(SemanticsProperties.Disabled) }.map(::words)
         assertEquals("both disabled labels match core", listOf(back.label, forward.label), labels)
     }
+
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun newGenerationResetsHourOnTheSamePeriodWithRealQueue() {
+        val page = HabitPage(null, CopyOnWriteArrayList())
+        val listening = page.listening
+        val shown = found("first three-month read") {
+            page.all()
+            listening.state.value.takeIf { it.period == 4 && it.status == "ready" && it.view != null }
+        }
+        val hour = shown.view!!.habits[1]
+        page.select(hour, 7)
+        assertTrue(page.selected(hour, 7))
+
+        // Keep the chart composed. A frame with no data would forget the
+        // selection even if the readings key omitted the new generation.
+        listening.hide()
+        assertNull(listening.state.value.view)
+        listening.open(4)
+        val reopened = found("new generation with the same hours") {
+            listening.state.value.takeIf {
+                it.generation != shown.generation && it.status == "ready" && it.view?.habits?.getOrNull(1) == hour
+            }
+        }
+        assertEquals(shown.period, reopened.period)
+        assertEquals(shown.scope, reopened.scope)
+        assertTrue("new generation starts at hour zero", page.selected(hour, 0))
+    }
 }
