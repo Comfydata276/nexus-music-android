@@ -222,6 +222,7 @@ class DecemberRouteTest {
     }
 
     private fun layoutWindow(activity: ComponentActivity, wDp: Int, hDp: Int) {
+        shadowOf(Looper.getMainLooper()).idle()
         val w = (wDp * activity.resources.displayMetrics.density).toInt()
         val h = (hDp * activity.resources.displayMetrics.density).toInt()
         val root = activity.window.decorView
