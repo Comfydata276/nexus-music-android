@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -168,33 +169,28 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Real-app prefetch fault #1: a start-up prefetch that fails late (e.g., 503 or 404 after
-     * "Your stats" has already opened and loaded its figures) must NEVER stamp error words onto
-     * the loaded page or disturb its figures.
+     * Real-app prefetch fault #1: a start-up prefetch whose 503 failure is delivered into
+     * `driver_done` inside the app AFTER "Your stats" has attached (via a custom `postStats`
+     * override that holds the prefetch reply past `open(0)` without OkHttp cancellation) must
+     * NEVER stamp error words onto the visible page — verified both at the held point after the
+     * late 503 settles (while visible Today is still held in Loading) and across every collected
+     * state emission through Ready.
      */
     @Test
     fun lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage() {
         val graph = makeGraph()
-        val prefetchArrived = CountDownLatch(1)
+        val prefetchEntered = CountDownLatch(1)
         val releasePrefetch = CountDownLatch(1)
+        val visibleSummaryEntered = CountDownLatch(1)
+        val releaseVisibleSummary = CountDownLatch(1)
         val lookbackCalls = AtomicInteger(0)
-        val heldFirstStats = AtomicBoolean(true)
+        val statsCallNum = AtomicInteger(0)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                "/nexus/api/events/stats", "/nexus/api/events/overview" -> {
-                    if (heldFirstStats.compareAndSet(true, false)) {
-                        prefetchArrived.countDown()
-                        releasePrefetch.await(10, TimeUnit.SECONDS)
-                        MockResponse.Builder().code(503).build()
-                    } else if (request.url.encodedPath == "/nexus/api/events/stats") {
-                        standIn.feature("stats")
-                    } else {
-                        standIn.feature("overview")
-                    }
-                }
+                "/nexus/api/events/stats" -> standIn.feature("stats")
                 "/nexus/api/events/lookback" -> {
                     lookbackCalls.incrementAndGet()
                     val body = request.body?.utf8().orEmpty()
@@ -205,29 +201,149 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
+        var adapter: AccountListening? = null
+        val badStates = CopyOnWriteArrayList<Pair<String, String?>>()
+        var collectorJob: kotlinx.coroutines.Job? = null
         try {
-            graph.resumed.value = true
+            graph.resumed.value = false
             standIn.account = 31
             standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
             val nexus = graph.nexus!!
-            found("verified session") {
-                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            val session = found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
             }
-            // Start-up prefetch begins on the wire, then the user opens Your stats (Today).
-            assertTrue("startup prefetch reached server", prefetchArrived.await(10, TimeUnit.SECONDS))
-            nexus.listening.open(0)
-            // Release the old prefetch as a 503 failure.
-            releasePrefetch.countDown()
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt ->
+                    if (req.path == "/nexus/api/events/stats") {
+                        when (statsCallNum.incrementAndGet()) {
+                            1 -> {
+                                // Call 1: startup prefetch summary — hold past open(0), then return 503.
+                                prefetchEntered.countDown()
+                                releasePrefetch.await(10, TimeUnit.SECONDS)
+                                FeatureResult.Checked(503, "")
+                            }
+                            2 -> {
+                                // Call 2: visible Today summary — hold here so we can assert state
+                                // directly at the held point AFTER call 1's late 503 has settled.
+                                visibleSummaryEntered.countDown()
+                                releaseVisibleSummary.await(10, TimeUnit.SECONDS)
+                                nexus.postFeature(scope, req, stats = attempt)
+                            }
+                            else -> nexus.postFeature(scope, req, stats = attempt)
+                        }
+                    } else {
+                        nexus.postFeature(scope, req, stats = attempt)
+                    }
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
 
-            val ready = awaitValue(seconds = 3) {
-                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            // Collect every state emission from before open(0) through Ready.
+            val collectorScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+            collectorJob = collectorScope.launch {
+                adapter.state.collect { st ->
+                    val allowedLoadingWords = st.status == "loading" && st.words == StatsWords["checking"]
+                    if (st.status == "error" || (st.words != null && !allowedLoadingWords)) {
+                        badStates += st.status to st.words
+                    }
+                }
             }
-            assertNotNull("visible Today page loaded cleanly without prefetch error", ready)
-            assertNull("late failed prefetch must not stamp error words", ready!!.words)
-            assertTrue("loaded page retains look-back figures", ready.view!!.figures.size == 6)
+
+            // Start-up prefetch enters postStats and holds inside the app while the user opens Your stats.
+            adapter.prefetch(session.scope)
+            assertTrue("startup prefetch entered postStats", prefetchEntered.await(5, TimeUnit.SECONDS))
+            adapter.open(0)
+
+            // Release the held prefetch so its 503 enters native driver_done strictly AFTER open(0)
+            // advanced the generation. Once call 2 enters postStats, call 1's late 503 has settled.
+            releasePrefetch.countDown()
+            assertTrue("visible Today summary entered postStats after late prefetch 503 settled", visibleSummaryEntered.await(5, TimeUnit.SECONDS))
+
+            // HELD-POINT ASSERTION: while visible Today is still held and after the late 503 has
+            // settled, state must be Loading with checking words (never Error / error words).
+            val atHeldPoint = awaitValue(seconds = 3) {
+                adapter.state.value.takeIf { it.status == "loading" && it.words == StatsWords["checking"] }
+            }
+            assertNotNull("state at held point must be loading with checking words; saw ${adapter.state.value}", atHeldPoint)
+            Thread.sleep(150)
+            val stillAtHeldPoint = adapter.state.value
+            assertEquals("held point status must remain loading after late 503 settled", "loading", stillAtHeldPoint.status)
+            assertEquals("held point words must remain checking after late 503 settled", StatsWords["checking"], stillAtHeldPoint.words)
+            assertNull("held point has no view yet", stillAtHeldPoint.view)
+
+            // Release visible Today summary and verify clean transition to Ready with words == null.
+            releaseVisibleSummary.countDown()
+            val ready = awaitValue(seconds = 5) {
+                adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("visible Today page loaded cleanly after late prefetch 503", ready)
+            assertTrue("late prefetch 503 stamped unexpected error/words: $badStates", badStates.isEmpty())
+            assertNull("ready page has no error words", ready!!.words)
+            assertEquals("loaded page retains all 6 look-back figures", 6, ready.view!!.figures.size)
             assertTrue("lookback endpoint was queried for visible page", lookbackCalls.get() >= 1)
         } finally {
             releasePrefetch.countDown()
+            releaseVisibleSummary.countDown()
+            collectorJob?.cancel()
+            adapter?.shutdown()
+        }
+    }
+
+    /**
+     * Control for `lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage` in the exact same
+     * custom `postStats` harness: delivering `FeatureResult.Checked(503, "")` to the CURRENT
+     * visible generation (since a non-visible prefetch can never publish to `screenState` on its
+     * own; see `AccountListening.kt:671-677`, `isVisibleRoute`) MUST surface `status == "error"`
+     * and error words.
+     */
+    @Test
+    fun currentGenerationSummary503StampsErrorInSameHarnessControl() {
+        val graph = makeGraph()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                else -> standIn.there(request)
+            }
+        }
+        var adapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 54
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
+            }
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { _, req, _ ->
+                    if (req.path == "/nexus/api/events/stats") FeatureResult.Checked(503, "")
+                    else FeatureResult.Stopped
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+
+            adapter.open(0)
+            val errored = awaitValue(seconds = 5) {
+                adapter.state.value.takeIf { it.period == 0 && it.status == "error" && it.words != null }
+            }
+            assertNotNull("control 503 on current generation must surface status=error; saw ${adapter.state.value}", errored)
+            assertEquals("error", errored!!.status)
+            assertEquals(StatsWords["unreachable"], errored.words)
+        } finally {
+            adapter?.shutdown()
         }
     }
 
@@ -630,23 +746,112 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Granting a write just before sign-out/retirement retains the owner until both the old
-     * driver terminal AND the granted ask's `transport_ended` settle, then starts exactly one
-     * replacement summary upon re-entry (and ignores any cleanup from an ungranted ask ID).
+     * Fresh re-entry after a real sign-out sends exactly one summary for the reopened period.
      */
     @Test
-    fun grantThenSignOutRetirementAndReentryJoinsWireEndOnce() {
+    fun freshReentryAfterSignOutSendsOneSummary() {
         val graph = makeGraph()
         val armed = AtomicBoolean(false)
         val heldFirst = AtomicBoolean(true)
         val firstStatsArrived = CountDownLatch(1)
         val releaseFirstStats = CountDownLatch(1)
+        val firstStatsReturned = CountDownLatch(1)
+        val summaryCount = AtomicInteger(0)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
                 "/nexus/api/events/stats" -> {
+                    summaryCount.incrementAndGet()
+                    if (armed.get() && heldFirst.compareAndSet(true, false)) {
+                        firstStatsArrived.countDown()
+                        releaseFirstStats.await(10, TimeUnit.SECONDS)
+                        firstStatsReturned.countDown()
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            // Disable foreground startup prefetch so the summary latch can only catch open(2).
+            graph.resumed.value = false
+            standIn.account = 37
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            assertEquals("no startup prefetch summary before open", 0, summaryCount.get())
+
+            armed.set(true)
+            nexus.listening.open(2)
+            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(5, TimeUnit.SECONDS))
+            assertEquals("exactly one granted summary on wire", 1, summaryCount.get())
+
+            // Perform an actual sign-out while the granted HTTP call is still on the wire.
+            nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            found("signed out while granted summary in flight") {
+                Unit.takeIf { nexus.appSession.value == null && nexus.shown.value?.screen == "sign_in" }
+            }
+            nexus.listening.leave()
+
+            // Release the old wire call so driver_done + transport_ended join and drain the owner.
+            releaseFirstStats.countDown()
+            assertTrue("old granted summary returned", firstStatsReturned.await(5, TimeUnit.SECONDS))
+
+            // Sign back in to the same account (still no startup prefetch) and open This week.
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            found("re-signed-in verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            val summariesBeforeReentry = summaryCount.get()
+            nexus.listening.open(1)
+
+            val ready = awaitValue(seconds = 5) {
+                nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("re-entered This week settled cleanly after sign-out wire end", ready)
+            assertNull("no stale error", ready!!.words)
+            assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
+            Thread.sleep(200)
+            assertEquals(
+                "fresh re-entry after sign-out must issue exactly one summary",
+                1,
+                summaryCount.get() - summariesBeforeReentry,
+            )
+        } finally {
+            releaseFirstStats.countDown()
+        }
+    }
+
+    /**
+     * R-PS5F S3: leaving while a granted summary is still on the wire and immediately re-entering
+     * (`leave() -> open(1) -> release`) retains the slot until the old wire end joins, then issues
+     * exactly one replacement summary for the re-entered period.
+     */
+    @Test
+    fun grantThenLeaveAndImmediateReentryJoinsWireEndOnce() {
+        val graph = makeGraph()
+        val armed = AtomicBoolean(false)
+        val heldFirst = AtomicBoolean(true)
+        val firstStatsArrived = CountDownLatch(1)
+        val releaseFirstStats = CountDownLatch(1)
+        val summaryCount = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    summaryCount.incrementAndGet()
                     if (armed.get() && heldFirst.compareAndSet(true, false)) {
                         firstStatsArrived.countDown()
                         releaseFirstStats.await(10, TimeUnit.SECONDS)
@@ -663,28 +868,41 @@ class StatsReadQueueTest {
             }
         }
         try {
-            graph.resumed.value = true
-            standIn.account = 37
+            graph.resumed.value = false
+            standIn.account = 53
             standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
             val nexus = graph.nexus!!
             found("verified session") {
                 nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
             }
+            assertEquals("no startup prefetch summary before open", 0, summaryCount.get())
+
             armed.set(true)
             nexus.listening.open(2)
-            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(2, TimeUnit.SECONDS))
+            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(5, TimeUnit.SECONDS))
+            assertEquals("exactly one granted summary on wire", 1, summaryCount.get())
 
-            // Retire the open route while the granted HTTP call is still on the wire, then re-enter.
+            // Leave and immediately re-enter This week while the granted HTTP call is still held.
             nexus.listening.leave()
             nexus.listening.open(1)
-            releaseFirstStats.countDown()
+            Thread.sleep(150)
+            val summariesBeforeRelease = summaryCount.get()
+            assertEquals("slot stays held by old wire call until release", 1, summariesBeforeRelease)
 
+            // Release old wire call so driver_done + transport_ended join and start the replacement.
+            releaseFirstStats.countDown()
             val ready = awaitValue(seconds = 5) {
                 nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
             }
-            assertNotNull("re-entered This week settled cleanly after old wire end", ready)
+            assertNotNull("re-entered This week settled cleanly after old wire end joined", ready)
             assertNull("no stale error", ready!!.words)
             assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
+            Thread.sleep(200)
+            assertEquals(
+                "immediate leave -> open(1) -> release must issue exactly one replacement summary",
+                1,
+                summaryCount.get() - summariesBeforeRelease,
+            )
         } finally {
             releaseFirstStats.countDown()
         }
@@ -1198,7 +1416,13 @@ class StatsReadQueueTest {
             }
         }
         val zone = ZoneId.of("Australia/Brisbane")
-        val clock = AtomicReference(Instant.parse("2026-12-20T13:59:59Z")) // 2026-12-20 23:59:59 +10:00
+        // Start at noon (+10:00) so armMidnight() schedules a 12-hour delay and CANNOT fire during
+        // the 5-second wait to rescue the worker-led boundary advance.
+        val clock = AtomicReference(Instant.parse("2026-12-20T02:00:00Z")) // 2026-12-20 12:00:00 +10:00
+        assertTrue(
+            "midnight delay must be hours away so timer cannot rescue worker-led advance",
+            StatsCalendar(clock.get(), zone).nextMidnightDelayMs() > 10_000_000L,
+        )
         var customListening: AccountListening? = null
         try {
             graph.resumed.value = false
@@ -1296,19 +1520,15 @@ class StatsReadQueueTest {
                 workerDispatcher = pausedDispatcher,
             )
             firstAdapter.open(0)
-            assertTrue("prepare coroutine was queued before shutdown", queued.isNotEmpty())
+            assertTrue("both midnight and prepare runnables were queued before shutdown (size=${queued.size})", queued.size >= 2)
 
-            // Shut down before any queued worker runnable has entered its body, then drain the
-            // queue: without C2, CoroutineStart.DEFAULT skips the body and leaves the native slot
-            // stuck; with C2, shutdown() retires the attempt once and draining is a no-op.
+            // Shut down synchronously WITHOUT draining `queued`: this isolates shutdown()'s
+            // synchronous retirement from the CoroutineStart.ATOMIC worker finally fallback.
             firstAdapter.shutdown()
             firstAdapter = null
-            while (true) {
-                val task = queued.poll() ?: break
-                task.run()
-            }
 
-            // A fresh adapter on the same account must find the native ReadQueue slot drained and load cleanly.
+            // A fresh adapter on the same account MUST load cleanly while firstAdapter's queued
+            // worker runnables have still NEVER executed.
             secondAdapter = AccountListening(
                 currentScope = { nexus.appSession.value?.scope },
                 post = { scope, req -> nexus.postFeature(scope, req) },
@@ -1323,9 +1543,20 @@ class StatsReadQueueTest {
             val ready = awaitValue(seconds = 5) {
                 secondAdapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
             }
-            assertNotNull("re-entry adapter after shutdown must load cleanly", ready)
+            assertNotNull("re-entry adapter must load cleanly BEFORE queued worker runnables drain", ready)
             assertEquals("re-entry loaded 6 figures", 6, ready!!.view!!.figures.size)
             assertNull("no error words stamped", ready.words)
+
+            // Now drain the cancelled queued runnables and verify they are no-ops and do not disturb secondAdapter.
+            while (true) {
+                val task = queued.poll() ?: break
+                task.run()
+            }
+            Thread.sleep(150)
+            val afterDrain = secondAdapter.state.value
+            assertEquals("secondAdapter stays ready after draining cancelled runnables", "ready", afterDrain.status)
+            assertEquals("secondAdapter keeps 6 figures after drain", 6, afterDrain.view?.figures?.size)
+            assertNull("secondAdapter has no error after drain", afterDrain.words)
         } finally {
             firstAdapter?.shutdown()
             secondAdapter?.shutdown()
@@ -1788,6 +2019,132 @@ class StatsReadQueueTest {
         } finally {
             adapter?.shutdown()
         }
+    }
+
+    /**
+     * PHONE-S5-FOLLOW Item B(i) (R-PS5 round 2): backgrounding straight after a foreground sign-in
+     * must retire the prefetch-only owner so an in-flight Summary cannot trigger follow-on stats
+     * reads (/events/lookback or /events/overview) while paused.
+     */
+    @Test
+    fun backgroundAfterForegroundSignInRetiresPrefetchAndSendsNoFollowOnReadsWhilePaused() {
+        val graph = makeGraph()
+        val summaryArrived = CountDownLatch(1)
+        val releaseSummary = CountDownLatch(1)
+        val heldFirstSummary = AtomicBoolean(true)
+        val followOnReads = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (heldFirstSummary.compareAndSet(true, false)) {
+                        summaryArrived.countDown()
+                        releaseSummary.await(10, TimeUnit.SECONDS)
+                    }
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback", "/nexus/api/events/overview" -> {
+                    followOnReads.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if (request.url.encodedPath == "/nexus/api/events/lookback") {
+                        if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                        else standIn.feature("lookback", day = day)
+                    } else {
+                        standIn.feature("overview")
+                    }
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = true
+            standIn.account = 51
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            // Foreground sign-in starts Today prefetch Summary; before it answers, user backgrounds.
+            assertTrue("startup prefetch summary reached wire", summaryArrived.await(10, TimeUnit.SECONDS))
+            graph.resumed.value = false
+            // Allow Graph.resumed collector to call appBackgrounded() before releasing Summary.
+            Thread.sleep(150)
+            releaseSummary.countDown()
+
+            // Wait while paused: completing the Summary must NOT launch follow-on lookback/overview reads.
+            Thread.sleep(500)
+            assertEquals(
+                "Backgrounding after foreground sign-in must send no follow-on prefetch reads while paused",
+                0,
+                followOnReads.get(),
+            )
+        } finally {
+            releaseSummary.countDown()
+        }
+    }
+
+    /**
+     * PHONE-S5-FOLLOW Item B(ii) (R-PS5 round 2): signing out and back in to the same account
+     * without ever opening Your stats must retire the prefetch-only owner on sign-out so the
+     * second foreground sign-in still gets its warm-up prefetch.
+     */
+    @Test
+    fun signOutAndBackInWithoutOpeningStatsStillGetsNextWarmUpPrefetch() {
+        val graph = makeGraph()
+        val statsSummaryCalls = AtomicInteger(0)
+        val lookbackCalls = AtomicInteger(0)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsSummaryCalls.incrementAndGet()
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    lookbackCalls.incrementAndGet()
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        graph.resumed.value = true
+        standIn.account = 52
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        val nexus = graph.nexus!!
+        found("first verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+        // First foreground sign-in completes warm-up prefetch without ever opening Your stats.
+        found("first warm-up prefetch completed") {
+            Unit.takeIf { statsSummaryCalls.get() >= 1 && lookbackCalls.get() >= 2 }
+        }
+        val summaryAfterFirst = statsSummaryCalls.get()
+        val lookbackAfterFirst = lookbackCalls.get()
+
+        // Sign out without opening Your stats.
+        nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        found("signed out") { Unit.takeIf { nexus.appSession.value == null && nexus.shown.value?.screen == "sign_in" } }
+        Thread.sleep(150)
+
+        // Sign back in to the same account in the foreground: must get a fresh warm-up prefetch.
+        standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        found("second verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+        val secondPrefetchRan = awaitValue(seconds = 5) {
+            Unit.takeIf { statsSummaryCalls.get() > summaryAfterFirst && lookbackCalls.get() > lookbackAfterFirst }
+        }
+        assertNotNull(
+            "Second foreground sign-in after sign-out without opening Your stats must still run warm-up prefetch " +
+                "(summary $summaryAfterFirst -> ${statsSummaryCalls.get()}, lookback $lookbackAfterFirst -> ${lookbackCalls.get()})",
+            secondPrefetchRan,
+        )
     }
 
     @Test

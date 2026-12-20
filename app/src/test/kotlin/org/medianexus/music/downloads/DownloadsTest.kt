@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadRequest
 import java.io.File
+import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -44,7 +45,10 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -3004,6 +3008,81 @@ class DownloadsTest {
     }
 
     @Test
+    fun aTimedOutLargeRemovalThenKeptRowResumesBelowOneMegabyteAndFinishesInCatalogue() {
+        val songs = (1..64).map { song("row-${"%02d".format(it)}") }
+        val first = songs[0]
+        val second = songs[1]
+        val kept = songs.last()
+        val original = DownloadedList("playlist:big", songs = songs.map { it.id })
+        val later = DownloadedList("album:kept", songs = listOf(kept.id))
+        val index = DefaultDownloadIndex(database, "acct")
+        val secondGate = gate(second.id, after = 1_000)
+        val gate33 = gate(songs[32].id, after = 1_000)
+        val gate34 = gate(songs[33].id, after = 1_000)
+        val placed = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cutAtBytes = 150_000
+        val keptRequests = java.util.concurrent.atomic.AtomicInteger()
+        val meta = File(catalogue.dir, SongFetch.metaName("${kept.id}.flac"))
+        val metaExistsAtResume = java.util.concurrent.atomic.AtomicBoolean()
+        val metaTextAtResume = java.util.concurrent.atomic.AtomicReference("")
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        CrashPoints.at = { point ->
+            if (point == "placed") {
+                placed.countDown()
+                throughUninterrupted(release)
+            }
+        }
+        answerFor = { id, from ->
+            if (id != kept.id) null else when (keptRequests.incrementAndGet()) {
+                1 -> cutAt(kept.id, from, cutAtBytes)
+                2 -> {
+                    metaExistsAtResume.set(meta.isFile)
+                    metaTextAtResume.set(if (meta.isFile) meta.readText() else "")
+                    null
+                }
+                else -> null
+            }
+        }
+        try {
+            run { engine.download(songs, original) }
+            until("first writer placed and all 64 rows live") { placed.count == 0L && engine.pendingIds().size == 64 }
+            val removing = scope.async { engine.removeGroup(original.key, original.songs) }
+            until("first batch retiring") { first.id !in engine.pendingIds() }
+            shadowOf(Looper.getMainLooper()).idleFor(10_001, TimeUnit.MILLISECONDS)
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { removing.await() })
+            assertTrue(kept.id in engine.pendingIds())
+            CrashPoints.at = null
+            release.countDown()
+            secondGate.letThrough()
+            until("first batch retired") { index.getDownload(first.id) == null }
+
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(kept), later) })
+            assertNull(catalogue.collection(original.key))
+            until("kept song settled after resume") { !engine.state.value.busy && keptRequests.get() >= 2 }
+        } finally {
+            CrashPoints.at = null
+            answerFor = null
+            release.countDown()
+            secondGate.letThrough()
+            gate33.letThrough()
+            gate34.letThrough()
+        }
+
+        val ranges = synchronized(asked) {
+            asked.filter { it.url.queryParameter("id") == kept.id && it.url.encodedPath.contains("stream") }
+                .map { it.headers["Range"] }
+        }
+        assertFalse(catalogue.has(first.id))
+        assertTrue("resume record must exist after drop below 1 MiB", metaExistsAtResume.get())
+        assertTrue("resume record must hold $cutAtBytes synced bytes: ${metaTextAtResume.get()}", "\"synced\":$cutAtBytes" in metaTextAtResume.get())
+        assertEquals(listOf(null, "bytes=$cutAtBytes-"), ranges)
+        assertTrue("retained song must finish in the catalogue", catalogue.has(kept.id))
+        assertArrayEquals(files.getValue(kept.id), catalogue.fileOf(kept.id)!!.readBytes())
+    }
+
+    @Test
     fun aPlaylistWithAnUnplayableMemberCanBeRemoved() {
         val saved = savedForRemoval("song-1")
         val list = DownloadedList("playlist:two", songs = listOf(saved.id, "♪"))
@@ -3597,7 +3676,7 @@ class DownloadsTest {
     fun aSmallPlaylistRemovalSweepsTheTerminalFailedSongsParts() {
         val saved = savedForRemoval("s1")
         val failed = song("s2")
-        catalogue.failed(Failed(failed, "Network went away.", network = true))
+        catalogue.failed(Failed(failed, "The server refused it (HTTP 404).", network = false))
         val group = list("playlist:p1", listOf(saved, failed))
         catalogue.keep(group)
         val index = DefaultDownloadIndex(database, "acct")
@@ -3613,6 +3692,103 @@ class DownloadsTest {
 
         assertFalse("the terminal song's partial was left on disk", part.exists())
         assertFalse("the terminal song's resume record was left on disk", meta.exists())
+        assertFalse(catalogue.has(saved.id))
+        index.getDownloads().use { assertEquals(0, it.count) }
+    }
+
+    @Test
+    fun aSmallPlaylistRemovalWhileARetryIsInFlightLeavesNothingBehindOnceMedia3Finishes() {
+        val saved = savedForRemoval("s1")
+        val failed = song("s2")
+        catalogue.failed(Failed(failed, "Network went away.", network = true))
+        val group = list("playlist:p1", listOf(saved, failed))
+        catalogue.keep(group)
+        val index = DefaultDownloadIndex(database, "acct")
+        val request = indexed(failed, Download.STATE_QUEUED).request
+        index.putDownload(Download(request, Download.STATE_FAILED, 1L, 1L, failed.size,
+            Download.STOP_REASON_NONE, Download.FAILURE_REASON_UNKNOWN))
+
+        // Hold the startup retry's response after 150 KB (under SYNC_EVERY), and hold its
+        // cancellation IOException until after Catalogue.removeParts has swept the folder,
+        // forcing SongFetch.mark() to recreate .part.meta after removeParts so only Media3's
+        // RemoveTask can clear it.
+        val transfer = gate(failed.id)
+        val enteredBlockedRead = CountDownLatch(1)
+        val sawCancelIo = CountDownLatch(1)
+        val partsRemoved = CountDownLatch(1)
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (chain.request().url.queryParameter("id") != failed.id) return@addInterceptor response
+            val body = response.body
+            val source = object : ForwardingSource(body.source()) {
+                private var readSoFar = 0L
+
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    if (readSoFar >= transfer.after) enteredBlockedRead.countDown()
+                    return try {
+                        super.read(sink, byteCount).also { if (it > 0) readSoFar += it }
+                    } catch (e: IOException) {
+                        sawCancelIo.countDown()
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                        while (true) {
+                            val remaining = deadline - System.nanoTime()
+                            if (remaining <= 0) break
+                            try {
+                                partsRemoved.await(remaining, TimeUnit.NANOSECONDS)
+                                break
+                            } catch (_: InterruptedException) {
+                                // Keep waiting until removeParts finishes.
+                            }
+                        }
+                        throw e
+                    }
+                }
+            }
+            response.newBuilder().body(source.buffer().asResponseBody(body.contentType(), body.contentLength())).build()
+        }.build()
+
+        val engine = downloads(http = http)
+        val manager = Downloads::class.java.getDeclaredField("manager").apply { isAccessible = true }.get(engine) as DownloadManager
+        var removedByMedia3 = false
+        manager.addListener(object : DownloadManager.Listener {
+            override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
+                if (download.request.id == failed.id) removedByMedia3 = true
+            }
+        })
+        val part = File(catalogue.dir, SongFetch.partName("s2.flac"))
+        val meta = File(catalogue.dir, SongFetch.metaName("s2.flac"))
+
+        var partExistedAtSweep = true
+        var metaExistedAtSweep = true
+        var sawCancelBeforeRelease = false
+        try {
+            run { engine.download(emptyList()) }
+            until("startup retry read the first chunk and blocked on the server") { enteredBlockedRead.count == 0L }
+            assertTrue("expected partial on disk before removal", part.exists())
+            assertTrue("expected resume record on disk before removal", meta.exists())
+
+            CrashPoints.at = { point ->
+                if (point == "playlist-files-removed") {
+                    partExistedAtSweep = part.exists()
+                    metaExistedAtSweep = meta.exists()
+                    sawCancelBeforeRelease = sawCancelIo.await(5, TimeUnit.SECONDS)
+                    partsRemoved.countDown()
+                }
+            }
+
+            assertEquals(Downloads.Toggled.Removed, run { engine.removeGroup(group.key, group.songs, membersCaptured = true) })
+            until("Media3 finished removing the retried song") { removedByMedia3 && manager.isIdle }
+        } finally {
+            CrashPoints.at = null
+            partsRemoved.countDown()
+            transfer.letThrough()
+        }
+
+        assertFalse("removeParts did not sweep the partial", partExistedAtSweep)
+        assertFalse("removeParts did not sweep the resume record", metaExistedAtSweep)
+        assertTrue("the retry's cancellation did not race after removeParts", sawCancelBeforeRelease)
+        assertFalse("the retried song's partial was left on disk", part.exists())
+        assertFalse("the retried song's resume record was left on disk", meta.exists())
         assertFalse(catalogue.has(saved.id))
         index.getDownloads().use { assertEquals(0, it.count) }
     }

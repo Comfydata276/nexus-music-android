@@ -829,11 +829,28 @@ fn read_events(root: &Path, scope: &Scope, from: u64, limit: usize, bytes: usize
     to_value(batch)
 }
 
-fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
+pub(super) fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
     let state = load(root)?;
     if state.accounts.get(&scope.account.key()?).map(|a| a.life) != Some(scope.life) {
         return Ok(json!([]));
     }
+    to_value(nexus_core::nexus::record::recent_starts(starts(root, scope, through, &state)?.iter().map(Placed::record)))
+}
+
+/// RECENT-OFFLINE-OFF: the Starts `recent` reads, for the recap journal's read while Off.
+/// `None` when this journal has the account in another life (a stale request); none when it
+/// does not have the account yet. Reads only, as `recent` does.
+pub(super) fn visible_starts(root: &Path, scope: &Scope, through: u64) -> io::Result<Option<Vec<Placed>>> {
+    let state = load(root)?;
+    match state.accounts.get(&scope.account.key()?) {
+        Some(account) if account.life != scope.life => Ok(None),
+        Some(_) => starts(root, scope, through, &state).map(Some),
+        None => Ok(Some(Vec::new())),
+    }
+}
+
+/// The Starts of this life's segments as far as `through`, leaving out segments queued for removal.
+fn starts(root: &Path, scope: &Scope, through: u64, state: &State) -> io::Result<Vec<Placed>> {
     let mut records = Vec::new();
     for first in segment_numbers(&scope.folder(root)?, "events")? {
         if first > through
@@ -851,7 +868,7 @@ fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
             placed.sequence() <= through && matches!(placed.record().kind(), Kind::Start { .. })
         }));
     }
-    to_value(nexus_core::nexus::record::recent_starts(records.iter().map(Placed::record)))
+    Ok(records)
 }
 
 thread_local! { static WRITERS: RefCell<HashMap<PathBuf, Writer>> = RefCell::new(HashMap::new()); }

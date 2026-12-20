@@ -1570,9 +1570,8 @@ class SignInTest {
 
     @Test
     fun todayIsPrefetchedOnlyForAForegroundSignIn() {
-        val graph = plainGraph()
-        graph.resumed.value = true
         val reads = AtomicInteger()
+        val summaryCalls = AtomicInteger()
         val summaryAtLife2 = AtomicInteger()
         val life = AtomicInteger(1)
         standIn.answer = { request ->
@@ -1587,6 +1586,7 @@ class SignInTest {
                     standIn.feature("overview", life = life.get().toLong())
                 }
                 "/nexus/api/events/stats" -> {
+                    summaryCalls.incrementAndGet()
                     val currentLife = life.get().toLong()
                     if (currentLife == 2L) summaryAtLife2.incrementAndGet()
                     standIn.feature("stats", life = currentLife)
@@ -1599,6 +1599,36 @@ class SignInTest {
                 else -> standIn.there(request)
             }
         }
+
+        // Negative case 1: a fresh background sign-in (resumed == false) must NOT prefetch Today.
+        val bgGraph = plainGraph()
+        bgGraph.resumed.value = false
+        standIn.account = 71
+        standIn.signIn(app)
+        val bgDriver = bgGraph.nexus!!
+        clockRunning { until { bgDriver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope } }
+        accountNetworkTurn(bgDriver)
+        until { Unit.takeIf { bgGraph.http.dispatcher.runningCallsCount() == 0 && bgGraph.http.dispatcher.queuedCallsCount() == 0 } }
+        Thread.sleep(250)
+        assertEquals("Background sign-in must not prefetch overview", 0, reads.get())
+        assertEquals("Background sign-in must not prefetch summary", 0, summaryCalls.get())
+        bgDriver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        shown(bgDriver) { it.screen == "sign_in" }
+        until { Unit.takeIf { bgGraph.session.state.value == SessionState.SignedOut } }
+        var nextNoteTurn = System.nanoTime()
+        until {
+            val retired = bgGraph.nexusKept.load()?.notes?.isEmpty() == true
+            if (!retired && System.nanoTime() >= nextNoteTurn) {
+                nextNoteTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200)
+                accountNetworkTurn(bgDriver)
+            }
+            Unit.takeIf { retired }
+        }
+
+        // Positive case: a fresh foreground sign-in (resumed == true) DOES prefetch Today.
+        val graph = plainGraph()
+        graph.resumed.value = true
+        standIn.account = 72
         standIn.signIn(app)
         val driver = graph.nexus!!
         // Core's own check of the answer's origin runs on the line clock (921a9fd), which a test
@@ -1611,20 +1641,81 @@ class SignInTest {
         accountNetworkTurn(driver)
         val deletion = runBlocking { driver.listening.delete(original, PASSWORD) }
         assertTrue("Could not finish the fixture's deletion: $deletion", deletion is ListeningResult.Done)
+
+        // Negative case 2: restoring an existing session (even with resumed == true and no retained
+        // prefetch owner, since retiring `graph` retired its prefetch-only owner) must NOT prefetch.
         val restored = plainGraph()
         restored.resumed.value = true
         val restoredDriver = nexus(restored)
         val newScope = until { restoredDriver.appSession.value?.takeIf { it.statsOverview && it.verified }?.scope }
-        Thread.sleep(400)
-        assertEquals(1, reads.get())
-        assertEquals(JsonPrimitive(2), newScope.life)
         accountNetworkTurn(restoredDriver)
+        until { Unit.takeIf { restored.http.dispatcher.runningCallsCount() == 0 && restored.http.dispatcher.queuedCallsCount() == 0 } }
+        Thread.sleep(250)
+        assertEquals("Session restore must not prefetch overview", 1, reads.get())
+        assertEquals("Session restore must not prefetch summary at life 2", 0, summaryAtLife2.get())
+        assertEquals(JsonPrimitive(2), newScope.life)
+
+        // Opening Your stats explicitly after restore fetches Summary at life 2 and Today's overview.
         val summaryBeforeOpen = summaryAtLife2.get()
         restoredDriver.listening.open(0)
         val afterRestore = clockRunning { withTimeout(30_000) { restoredDriver.listening.state.first { it.period == 0 && it.status == "ready" && it.view != null } } }
         assertNotNull("Could not read today's overview after the restore", afterRestore.view)
         assertTrue("Expected Summary (/nexus/api/events/stats) at life 2 after restore", summaryAtLife2.get() > summaryBeforeOpen)
         assertEquals(2, reads.get())
+    }
+
+    @Test
+    fun signInPressedWhileSignOutNoteIsWaitingCompletesOnceClockRuns() {
+        val first = plainGraph()
+        standIn.account = 73
+        standIn.signIn(app)
+        val firstDriver = first.nexus!!
+        // Sign out while the backend is unreachable so the durable sign-out note stays waiting on disk.
+        standIn.backendThere = false
+        firstDriver.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+        shown(firstDriver) { it.screen == "sign_in" }
+        until { Unit.takeIf { first.session.state.value == SessionState.SignedOut } }
+        assertTrue(
+            "Sign-out note must remain waiting on disk before restart",
+            first.nexusKept.load()?.notes?.isNotEmpty() == true,
+        )
+
+        // Hold POST /nexus/api/signout at the stand-in until AFTER sign-in is pressed, so the
+        // durable sign-out note is guaranteed to still be waiting at the moment of the press.
+        val signOutHeld = CountDownLatch(1)
+        val releaseSignOut = CountDownLatch(1)
+        val holdOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/signout" && holdOnce.compareAndSet(true, false)) {
+                signOutHeld.countDown()
+                releaseSignOut.await(10, TimeUnit.SECONDS)
+            }
+            standIn.there(request)
+        }
+        try {
+            val before = standIn.asked.size
+            val second = plainGraph()
+            standIn.account = 74
+            val secondDriver = nexus(second)
+            assertTrue("Waiting sign-out note must arrive and hold on wire before sign-in press", signOutHeld.await(10, TimeUnit.SECONDS))
+
+            // Press sign-in while POST /nexus/api/signout is still held on the wire.
+            press(secondDriver)
+            shown(secondDriver) { it.screen == "sign_in" && it.signIn.state == "working" }
+
+            // Release the waiting sign-out note and advance the clock so the sign-in completes.
+            releaseSignOut.countDown()
+            val signedIn = clockRunning {
+                until { second.session.state.value as? SessionState.SignedIn }
+            }
+            assertNotNull("Second sign-in must reach SignedIn once clock runs", signedIn)
+            val sent = standIn.asked.drop(before)
+            val signOutAt = sent.indexOf("POST /nexus/api/signout")
+            val signInAt = sent.indexOf("POST /nexus/api/signin")
+            assertTrue("Expected POST /nexus/api/signout before POST /nexus/api/signin; saw $sent", signOutAt >= 0 && signInAt > signOutAt)
+        } finally {
+            releaseSignOut.countDown()
+        }
     }
 
     @Test

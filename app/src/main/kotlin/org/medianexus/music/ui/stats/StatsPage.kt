@@ -214,6 +214,7 @@ internal fun StatsPage(
     val session = nexus?.appSession?.collectAsStateWithLifecycle()?.value
     val scope = session?.scope
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
+    val resumeCount by ui.graph.resumeCount.collectAsStateWithLifecycle()
     val visible = front && ui.navigator.visible.lastOrNull()?.route === route && !ui.nowPlaying
     var period by rememberSaveable { mutableIntStateOf(route.period) }
     val screen = nexus?.listening?.state?.collectAsStateWithLifecycle()?.value
@@ -260,6 +261,16 @@ internal fun StatsPage(
         }
         DisposableEffect(nexus, route) {
             onDispose { nexus?.listening?.leave() }
+        }
+        // Restores a visible stats page after pause -> resume even if Compose missed the paused
+        // edge (e.g. quick lock/unlock); when covered by Now Playing, hide() is a no-op (R-PS5F S1).
+        LaunchedEffect(resumeCount, visible) {
+            if (nexus == null || resumeCount == 0L) return@LaunchedEffect
+            if (!visible) {
+                nexus.listening.hide()
+            } else if (scope != null && capable && online && !held) {
+                nexus.listening.open(period, candidates)
+            }
         }
         // (Keyed on the session without `checking`: a flip of it redraws the words, and does not
         // start the timed read again. M3.)
