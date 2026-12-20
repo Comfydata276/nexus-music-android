@@ -369,6 +369,32 @@ class RecapChoiceTest {
         assertTrue("Later and Accept, as today", "Later" in texts() && "Accept" in texts())
     }
 
+    /** R-A2P round 2, item 3: as below, for a server without choices: the old Later / Accept
+     *  notice, opened by itself, is not made again in the car by a recreation; it comes back only
+     *  through the wait once the car is gone. */
+    @Test
+    fun aRecreationWithTheCarConnectedMakesNoWindowForTheOldNotice() {
+        val before = app(RecreatingActivity::class.java, settings = false)
+        status.value = RecapStatus(scope, confirmed = false, notice = "What is recorded\n\nYour plays.", accepting = false, accountFull = false,
+            row = "offered", rowWords = "Row: offered", readable = true)
+        frames(2_000)
+        assertNotNull("opened by itself", dialog())
+        carConnected.value = true
+        before.get().recreating = true
+        before.pause().stop().destroy()
+        frames()
+        app()
+        frames(3_000)
+        assertNull("no window made while the car is connected", dialog())
+        assertNull("the ownership is let go", offer.open)
+        carConnected.value = false
+        frames(100)
+        assertNull("not at once: through the wait", dialog())
+        frames(2_000)
+        assertNotNull("back through the wait", dialog())
+        assertTrue("Later and Accept, as before", "Later" in texts() && "Accept" in texts())
+    }
+
     /** R-A2P must fix 1: notice up, Android Auto connects, the text size changes: the new screen
      *  finds the notice still owned in Graph, and must not make its window in the car. It tells
      *  nothing (the press out stays out) and comes back only through the wait. */
