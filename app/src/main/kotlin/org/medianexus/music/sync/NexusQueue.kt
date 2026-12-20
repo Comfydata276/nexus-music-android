@@ -53,7 +53,7 @@ internal class NexusQueue(
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
-    internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive)
+    internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive, val generation: Long)
     /** `fence`: one-host mode's writer fence as it stood at the choice ([HostFence]). */
     private class LocalChoice(val press: Press?, val fence: Long = HostFence.mark())
     private class LeavingAttempt(
@@ -105,11 +105,12 @@ internal class NexusQueue(
     }
 
     /** At the press. Numeric scope and claim bytes are attached on the worker. */
-    fun atPress(action: PlaybackPress): Press? {
-        if (!action.origin.local || !profile.cutOver || !enabled()) return null
+    fun atPress(action: PlaybackPress, resuming: Boolean = false, at: Long = now(), tick: Long = elapsed()): Press? {
+        // Opening the saved profile can finish after Play. Only a cut-over worker can use the press.
+        if (!action.origin.local || !(resuming && profile.opening || profile.cutOver) || !enabled()) return null
         val session = nexus.sharingSession.value?.scope
         val revision = seen?.takeIf { it.scope == session }?.revision ?: ZERO
-        return Press(action, now(), elapsed(), revision)
+        return Press(action, at, tick, revision, sharingGeneration())
     }
 
     fun claimed(choice: Press?, keepOffer: Boolean = false) {
@@ -408,7 +409,7 @@ internal class NexusQueue(
         }
         val claim = if (latest != null && savedPress !== latest) {
             if (leavingAttempt != null && !stillValid(leavingAttempt)) return
-            if (state == null || localChoice !== choiceOfQueue || !HostFence.allows(choiceOfQueue.fence)) return
+            if (latest.generation != generation || state == null || localChoice !== choiceOfQueue || !HostFence.allows(choiceOfQueue.fence)) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending, generation)

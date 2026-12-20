@@ -48,6 +48,7 @@ internal class SharingProfile(private val file: File) {
 
     val capturesDates get() = phase == Phase.DRAINING || phase == Phase.CUT_OVER
 
+    val opening get() = phase == Phase.UNOPENED
     val cutOver get() = phase == Phase.CUT_OVER
 
     /** May schedule work before the file has been opened. Every worker checks [admitLegacy]. */

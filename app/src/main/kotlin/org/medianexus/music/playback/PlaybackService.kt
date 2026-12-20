@@ -1920,8 +1920,8 @@ class PlaybackService : MediaLibraryService() {
         private val at = System.currentTimeMillis() / 1000
         private val elapsed = android.os.SystemClock.elapsedRealtime()
         private val attached = shared != null
-        private val press = shared?.atPress(action)
-        fun forQueue(queue: NexusQueue) = if (attached) press else queue.atPress(action)?.let { NexusQueue.Press(action, at, elapsed, it.seen) }
+        private val press = shared?.atPress(action, resuming = true)
+        fun forQueue(queue: NexusQueue) = if (attached) press else queue.atPress(action, resuming = true, at = at, tick = elapsed)
     }
     private var pendingResume: ResumePress? = null
     private var readyPress: ResumePress? = null
