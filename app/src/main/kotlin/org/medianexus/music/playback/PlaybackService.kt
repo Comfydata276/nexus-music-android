@@ -1149,7 +1149,8 @@ class PlaybackService : MediaLibraryService() {
         if (graph.sleep.songEnded()) {
             player.pause()
             graph.toasts.show(getString(R.string.sleep_paused))
-        } else if (player.queue.cursor != beforeCursor && meantToPlay && linkRouting?.steering != true) {
+        }
+        if (player.queue.cursor != beforeCursor && meantToPlay && linkRouting?.steering != true) {
             era?.account?.sharingQueue?.songMovedOn()
         }
     }
