@@ -11,22 +11,6 @@ import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsWords
 import org.medianexus.music.ui.parts.CardKind
 
-/** Reserved for PHONE-S6: one month navigation link from core's `habits::MonthLink`. */
-internal data class MonthLink(val label: String, val token: String)
-
-/** Reserved for PHONE-S6: one bar slot from core's `habits::HabitBar`. */
-internal data class HabitBar(val tick: String, val text: String, val height: Int, val today: Boolean)
-
-/** Reserved for PHONE-S6: one distribution/daily chart from core's `habits::HabitChart`. */
-internal data class HabitChart(
-    val title: String,
-    val range: String,
-    val scale: String,
-    val previous: MonthLink?,
-    val next: MonthLink?,
-    val bars: List<HabitBar>,
-)
-
 /**
  * Ready-to-place runs for the "First song …" block under the six look-back figures, supplied by
  * core. Kotlin joins and punctuates nothing: only [title] may be shortened (to at most two lines'
