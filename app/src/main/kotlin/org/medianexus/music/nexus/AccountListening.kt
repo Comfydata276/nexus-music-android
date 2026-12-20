@@ -587,10 +587,16 @@ internal class AccountListening(
         armMidnight()
     }
 
-    /** Route disposed: detaches the subscriber synchronously while retaining driver terminals. */
+    /** Route disposed: detaches the subscriber synchronously while retaining driver terminals.
+     *  When [expectedPage] is set, ignores disposal of an outgoing route that has already been
+     *  replaced by another page during a navigation transition. */
     fun leave(expectedPage: String? = null) {
-        disarmMidnight()
+        var detached = false
         val out = synchronized(routeLock) {
+            if (expectedPage != null && activePage != null && activePage != expectedPage) {
+                return@synchronized null
+            }
+            detached = true
             val owner = activeOwner
             val source = activeSource
             activeOwner = 0L
@@ -617,6 +623,7 @@ internal class AccountListening(
                 }
             }
         }
+        if (detached) disarmMidnight()
         out?.let { dispatchEffects(it) }
     }
 

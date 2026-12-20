@@ -119,8 +119,12 @@ class Navigator private constructor(saved: Saved?) {
     private val stacks: Map<Tab, SnapshotStateList<Place>> = Tab.entries.associateWith { tab ->
         mutableStateListOf<Place>().apply {
             // (A history saved by a build with pages this one doesn't have, requests' or jams',
-            // comes back without them: never a blank page in their place.)
-            addAll(saved?.stacks?.get(tab)?.takeIf { it.isNotEmpty() } ?: listOf(Place(tab.root, next++)))
+            // comes back without them: never a blank page in their place. Cold restore also strips
+            // December so a fresh launch never wakes on a stale child route.)
+            addAll(
+                saved?.stacks?.get(tab)?.filterNot { it.route == Route.December }?.takeIf { it.isNotEmpty() }
+                    ?: listOf(Place(tab.root, next++))
+            )
         }
     }
 
@@ -185,7 +189,12 @@ class Navigator private constructor(saved: Saved?) {
     }
 
     /** Pop withdrawn December routes from every tab without calling [pressed]. */
-    fun removeDecember(): Boolean = false
+    fun removeDecember(): Boolean {
+        val moved = visible.lastOrNull()?.route == Route.December
+        if (moved) motion = Motion.POP
+        stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December } }
+        return moved
+    }
 
     private fun isRequests(route: Route): Boolean =
         route == Route.Requests || route is Route.OutsideAlbum || route is Route.OutsideArtist

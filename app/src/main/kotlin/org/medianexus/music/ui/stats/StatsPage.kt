@@ -66,6 +66,7 @@ import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.HeldWords
+import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.StatsCalendar
 import org.medianexus.music.nexus.StatsCandidates
 import org.medianexus.music.nexus.StatsScreenState
@@ -254,13 +255,18 @@ internal fun StatsPage(
         )
     }
 
+    val decemberEntry = if (viewOverride == null) nexus?.listening?.decemberEntry?.collectAsStateWithLifecycle()?.value else null
+
     if (viewOverride == null) {
-        LaunchedEffect(candidates) {
-            nexus?.listening?.updateCandidates(candidates)
+        LaunchedEffect(candidates) { nexus?.listening?.updateCandidates(candidates) }
+        DisposableEffect(nexus, visible) {
+            if (nexus != null && visible) { nexus.recapWanted(Nexus.RecapDemand.STATS); onDispose { nexus.recapUnwanted(Nexus.RecapDemand.STATS) } }
+            else onDispose {}
         }
-        DisposableEffect(nexus, route) {
-            onDispose { nexus?.listening?.leave() }
+        LaunchedEffect(nexus, scope, visible, held) {
+            if (nexus != null && visible && scope != null && !held) nexus.listening.refreshDecemberEntry()
         }
+        DisposableEffect(nexus, route) { onDispose { nexus?.listening?.leave("stats") } }
         // Restores a visible stats page after pause -> resume even if Compose missed the paused
         // edge (e.g. quick lock/unlock); when covered by Now Playing, hide() is a no-op (R-PS5F S1).
         LaunchedEffect(resumeCount, visible) {
@@ -328,16 +334,20 @@ internal fun StatsPage(
         // new play; drop immediately when switching account or period.
         value = keepStatsMatches(value, scope, period)
         value = withContext(matchDispatcher) {
-            val songsByKey = HashMap<String, Song>()
-            if (view.songs.isNotEmpty()) {
-                val ids = view.songs.mapNotNullTo(HashSet()) { (it.openId ?: it.key).takeIf(String::isNotEmpty) }
-                val table = library.songs
-                for (i in 0 until table.size) {
-                    val id = table.id(i)
-                    if (ids.remove(id)) songsByKey[id] = table.song(i)
-                    if (ids.isEmpty()) break
-                }
-            }
+            val songIds = view.songs.mapNotNullTo(HashSet()) { (it.openId ?: it.key).takeIf(String::isNotEmpty) }
+            val artistRows = view.sections.filterIsInstance<StatsSection.Shelf>()
+                .filter { it.kind == CardKind.ARTIST }.flatMap { it.rows }
+            val albumRows = view.sections.filterIsInstance<StatsSection.Shelf>()
+                .filter { it.kind == CardKind.ALBUM }.flatMap { it.rows }
+            val fakeLegacy = viewOverride != null && view.legacyOverview
+            val matched = matchStatsLibrary(
+                library = library,
+                playlists = emptyMap(),
+                songIds = songIds,
+                artistIds = if (fakeLegacy) emptySet() else artistRows.mapNotNullTo(HashSet()) { it.openId?.takeIf(String::isNotEmpty) },
+                albumIds = if (fakeLegacy) emptySet() else albumRows.mapNotNullTo(HashSet()) { it.openId?.takeIf(String::isNotEmpty) },
+            )
+            val songsByKey = matched.songs
             val playableTracks = ArrayList<Song>(songsByKey.size)
             val playableIndexByKey = HashMap<String, Int>(songsByKey.size)
             for (row in view.songs) {
@@ -347,14 +357,10 @@ internal fun StatsPage(
                 playableTracks += song
             }
             val artistsByName = HashMap<String, Artist>()
-            val artistsById = HashMap<String, Artist>()
+            val artistsById = HashMap<String, Artist>(matched.artists)
             val albumsByRank = HashMap<Pair<String, String>, Album>()
-            val albumsById = HashMap<String, Album>()
-            val artistRows = view.sections.filterIsInstance<StatsSection.Shelf>()
-                .filter { it.kind == CardKind.ARTIST }.flatMap { it.rows }
-            val albumRows = view.sections.filterIsInstance<StatsSection.Shelf>()
-                .filter { it.kind == CardKind.ALBUM }.flatMap { it.rows }
-            if (viewOverride != null && view.legacyOverview) {
+            val albumsById = HashMap<String, Album>(matched.albums)
+            if (fakeLegacy) {
                 // Stage 1 pure-Compose fake legacy overview with blank openIds.
                 for (row in artistRows) {
                     uniqueMatch(library.artists) { it.name == row.name }?.let {
@@ -367,19 +373,6 @@ internal fun StatsPage(
                         albumsByRank[row.name to row.detail] = album
                         albumsById[album.id] = album
                     }
-                }
-            } else {
-                // Core's `project_stats` resolves `openId` for both legacy and look-back views.
-                // Kotlin matches strictly by resolved `openId` (distinct from recorded `key`).
-                val artistIndex = library.artists.associateBy { it.id }
-                for (row in artistRows) {
-                    val open = row.openId ?: continue
-                    if (open.isNotEmpty()) artistIndex[open]?.let { artistsById[it.id] = it }
-                }
-                val albumIndex = library.albums.associateBy { it.id }
-                for (row in albumRows) {
-                    val open = row.openId ?: continue
-                    if (open.isNotEmpty()) albumIndex[open]?.let { albumsById[it.id] = it }
                 }
             }
             StatsMatches(scope, period, songsByKey, playableTracks, playableIndexByKey, artistsByName, albumsById, albumsByRank, artistsById)
@@ -468,6 +461,9 @@ internal fun StatsPage(
                     item(key = "answer") {
                         TextButton(HeldWords.answer, onClick = { openHeld(ui.graph) }, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp))
                     }
+                }
+                if (viewOverride == null && !held && decemberEntry?.shown == true && !decemberEntry.label.isNullOrBlank()) {
+                    item(key = "december-entry") { DecemberEntryRow(decemberEntry.label, decemberEntry.note) { ui.open(Route.December) } }
                 }
                 if (empty != null) item(key = "empty") { EmptyNote(empty) }
                 if (view != null && view.starts > 0L) {
