@@ -1439,9 +1439,15 @@ class StatsLookbackTest {
             page.listening.state.value.takeIf { it.browse == 2L && it.view?.habits == charts }
         }
         assertEquals(before, requests.toList())
+        // Replay the last visible action just after hide. Settling layout first would
+        // detach the clickable and fail inside Compose before it can call our handler.
+        val lastTap = page.named(previous.label).config[SemanticsActions.OnClick].action!!
         page.listening.hide()
+        val hidden = page.listening.state.value
+        assertNull(hidden.view)
+        assertTrue(lastTap())
         assertFalse(page.all().any { words(it) == charts.first().title })
-        tap()
+        assertEquals(hidden, page.listening.state.value)
         assertNull(page.listening.state.value.view)
         assertEquals(before, requests.toList())
     }
