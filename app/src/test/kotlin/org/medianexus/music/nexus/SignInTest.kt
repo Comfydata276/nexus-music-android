@@ -944,7 +944,7 @@ class SignInTest {
         val rig = DeleteRig()
         rig.answer = held(rig, seconds) { standIn.feature("signed_out", life = 2) }
         try {
-            val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+            val result = clockRunning(after = rig.arrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
             // Late within the read limit, core takes the answer; later, the call ends unsure and
             // core's reconciliation reads the server's stats: the life moved, so it was done.
             val done = result as? ListeningResult.Done ?: throw AssertionError("late by $seconds s: $result")
@@ -971,7 +971,7 @@ class SignInTest {
         try {
             refuseSaved = true
             val started = System.nanoTime()
-            val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+            val result = clockRunning(after = rig.arrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
             val took = (System.nanoTime() - started) / 1_000_000
             val done = result as? ListeningResult.Done ?: throw AssertionError("the verdict was lost: $result after $took ms")
             assertEquals("2", done.value.life.toString())
@@ -1026,7 +1026,7 @@ class SignInTest {
         val rig = DeleteRig()
         rig.doesIt = doesIt
         rig.answer = spoiledAnswers.getValue(how)
-        val result = clockRunning { rig.nexus.listening.delete(rig.scope, PASSWORD) }
+        val result = clockRunning(after = rig.arrived) { rig.nexus.listening.delete(rig.scope, PASSWORD) }
         val case = "$how, ${if (doesIt) "done" else "not done"} at the server: $result; asked ${standIn.asked.takeLast(12)}"
         assertEquals(case, 1, rig.deletes.get())
         if (doesIt) {
@@ -1253,19 +1253,26 @@ class SignInTest {
     }
 
     /** P80: the line's clock runs (ten times real time) while `work` does, as it does on a phone,
-     *  so core's own checks and its reconciliation of a delete come due. */
-    private fun <T> clockRunning(work: suspend () -> T): T {
+     *  so core's own checks and its reconciliation of a delete come due. When `after` is given,
+     *  the 10x clock waits for that latch (e.g. the delete arriving at the server) so pre-flight
+     *  handshakes keep core's real 22 s send budget instead of 2.2 s of wall time. */
+    private fun <T> clockRunning(after: CountDownLatch? = null, work: suspend () -> T): T {
         val running = java.util.concurrent.atomic.AtomicBoolean(true)
         val ticker = Thread {
-            while (running.get()) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(250))
-                Thread.sleep(25)
+            try {
+                after?.await()
+                while (running.get()) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(250))
+                    Thread.sleep(25)
+                }
+            } catch (_: InterruptedException) {
             }
         }.apply { isDaemon = true; start() }
         try {
             return runBlocking { work() }
         } finally {
             running.set(false)
+            ticker.interrupt()
             ticker.join()
         }
     }
@@ -1562,6 +1569,10 @@ class SignInTest {
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> standIn.feature("hello_overview")
+                "/nexus/api/events/send" -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events") as kotlinx.serialization.json.JsonArray
+                    standIn.feature("events_taken", life = life.get().toLong(), ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
                 "/nexus/api/events/overview" -> {
                     reads.incrementAndGet()
                     standIn.feature("overview", life = life.get().toLong())
@@ -1594,7 +1605,7 @@ class SignInTest {
         assertEquals(1, reads.get())
         assertEquals(JsonPrimitive(2), newScope.life)
         accountNetworkTurn(restoredDriver)
-        val read = runBlocking { restoredDriver.listening.read(newScope, 0) }
+        val read = clockRunning { restoredDriver.listening.read(newScope, 0) }
         assertTrue("Could not read today's overview after the restore: $read", read is ListeningResult.Done)
         assertEquals(2, reads.get())
     }

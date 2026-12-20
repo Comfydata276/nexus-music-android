@@ -1671,12 +1671,27 @@ class ServerBatchTest {
             }
         })
         init { if (saved) p98File(dir) else batch.submit(target, (0..fails).joinToString("\n") { "Wren Hollow | | Field Song $it" }, false) }
+        private lateinit var host: kotlinx.coroutines.CoroutineScope
+        private lateinit var page: kotlinx.coroutines.Job
         fun pass(seconds: Long) { wall.addAndGet(seconds * 1000) }
+        suspend fun leave(beforeJoin: suspend () -> Unit = {}) {
+            target.isActive = false
+            beforeJoin()
+            withTimeout(10_000) { page.join() }
+        }
+        fun enter() {
+            target.isActive = true
+            page = host.launch(Dispatchers.IO) { batch.follow(target) }
+        }
         suspend fun visit(on: kotlinx.coroutines.CoroutineScope, during: suspend () -> Unit) {
-            val page = on.launch(Dispatchers.IO) { batch.follow(target) }
-            during()
-            waitUntil(msg = "sent") { sent.isNotEmpty() }
-            page.cancelAndJoin()
+            host = on
+            enter()
+            try {
+                during()
+                waitUntil(msg = "sent") { sent.isNotEmpty() }
+            } finally {
+                page.cancelAndJoin()
+            }
         }
     }
 
@@ -1734,21 +1749,16 @@ class ServerBatchTest {
             return p98bWatched(queued = waiting::get) { given ->
                 if (asked) given.looking.receive() else waitUntil(msg = "the batch is begun, and queued") { given.polls.get() >= 2 }
                 waiting.set(true)
-                lateinit var page: kotlinx.coroutines.Job
                 repeat(2) {
-                    given.target.isActive = false
-                    if (asked && it == 0) given.found.send(Unit)
-                    delay(100)
+                    given.leave { if (asked && it == 0) given.found.send(Unit) }
                     given.pass(300)
-                    given.target.isActive = true
-                    page = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { given.batch.follow(given.target) }
+                    given.enter()
                     val at = given.polls.get(); waitUntil(msg = "the queue read on this visit") { given.polls.get() >= at + 2 }
                 }
                 repeat(3) { given.pass(60); val at = given.polls.get(); waitUntil(msg = "the queue read again") { given.polls.get() >= at + 2 } }
                 waiting.set(false)
                 given.looking.receive(); given.pass(100); given.found.send(Unit)
                 waitUntil(msg = "sent on the last visit") { given.sent.isNotEmpty() }
-                page.cancelAndJoin()
             }
         }
         assertEquals("three minutes in the queue since the return, then a slow look-up", listOf(280L), back(asked = false))
@@ -2292,13 +2302,10 @@ class ServerBatchTest {
         assertEquals("the clock set back", listOf(0L), p98bWatched { given -> given.looking.receive(); given.pass(-5); given.found.send(Unit) })
         assertEquals("the page left and come back to", listOf(0L), p98bWatched { given ->
             given.looking.receive()
-            given.target.isActive = false; given.found.send(Unit)
-            delay(100)
-            given.target.isActive = true
-            val again = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { given.batch.follow(given.target) }
+            given.leave { given.found.send(Unit) }
+            given.enter()
             given.looking.receive(); given.pass(60); given.found.send(Unit)
             waitUntil(msg = "sent on the second visit") { given.sent.isNotEmpty() }
-            again.cancelAndJoin()
         })
     }
 

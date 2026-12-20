@@ -315,6 +315,18 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         state("ready")
     }
 
+    /** Drain any retries already triggered while `refuseOpening` was still true, then return the
+     *  next event (expected: "opened"). */
+    private fun nextAfterRefusals(limitSeconds: Long = 75): String? {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(limitSeconds)
+        while (true) {
+            val left = end - System.nanoTime()
+            if (left <= 0) return null
+            val seen = wire.poll(left, TimeUnit.NANOSECONDS) ?: return null
+            if (seen != "refused") return seen
+        }
+    }
+
     /** The app started with a saved sign-in while the server refuses the line. */
     @Test
     fun anAppStartWithTheServerRefusingTriesAgainOnceItIsBack() {
@@ -326,7 +338,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         assertEquals("closed", wire.poll(10, TimeUnit.SECONDS))
         assertEquals("refused", wire.poll(10, TimeUnit.SECONDS))
         refuseOpening = false
-        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+        assertEquals("opened", nextAfterRefusals())
     }
 
     /** Signed out and in again (the account had a line before) while the server refuses it. */
@@ -350,7 +362,7 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         while (seen == "closed") seen = wire.poll(15, TimeUnit.SECONDS)
         assertEquals("refused", seen)
         refuseOpening = false
-        assertEquals("opened", wire.poll(75, TimeUnit.SECONDS))
+        assertEquals("opened", nextAfterRefusals())
     }
 
     @Test
@@ -397,17 +409,20 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         // (C27: a refused first attempt is asked for again on the back-off: "reopening".)
         state("reopening")
 
-        // (Core's back-off asks again 1000 ms after the refusal reached the driver, so never before
-        // `due`: everything is seen before then, and a loaded machine cannot run into it. Should
-        // the machine be too slow to get here before it, the run shows nothing and says so.)
-        val due = refusedAt.first() + 1_000
+        // (Core's first back-off is 1000 ms less up to 25% jitter = 750..1000 ms after the refusal
+        // reached the driver, so never before `due`: everything is checked before then, and a
+        // loaded machine that ran past `due` skips rather than mistaking the legal retry for a
+        // route-triggered ticket.)
+        val due = refusedAt.first() + 750
         uses.updateAndGet { it.copy(route = 2) }
         driver.liveRouteChanged()
         driver.workers.first().submit {}.get(5, TimeUnit.SECONDS)
-        assertNull(wire.poll((due - 100 - elapsed()).coerceIn(0, 500), TimeUnit.MILLISECONDS))
+        val extra = wire.poll((due - 100 - elapsed()).coerceIn(0, 500), TimeUnit.MILLISECONDS)
         val asked = backend.asked.count { it == "GET /nexus/api/live" }
-        assumeTrue("the back-off was due before the check (${elapsed() - due} ms late)", elapsed() < due)
-        assertEquals(1, asked)
+        val detail = "extra=$extra asked=$asked elapsed=${elapsed()} due=$due backend=${backend.asked}"
+        assumeTrue("the back-off was due before the check (${elapsed() - due} ms late; $detail)", elapsed() < due)
+        assertNull(detail, extra)
+        assertEquals(detail, 1, asked)
     }
 
     @Test
@@ -1456,8 +1471,10 @@ class LiveDriverTest : LiveDriverRig(warp = 1) {
         // What the app's own deadline timer used to hand over afterwards (review MUST 1): a
         // "leaving" state while the phone plays again. It must not keep the line shut.
         driver.hostReport(report(79, sounding = true, leaving = true))
-        assertEquals("closed", next())
-        assertEquals("opened", next())
+        // Core emits Cancel(1) and Open(2) in one turn; LiveDriver cancels socket 1 before
+        // opening socket 2, but MockWebServer's per-socket close and open callbacks run on
+        // separate threads and can arrive in either order on `wire`.
+        assertEquals(setOf("closed", "opened"), setOf(next(), next()))
         val reopened = sound { it.long("act") == 79L }
         assertEquals(2, reopened.first)
         assertEquals(JsonPrimitive(true), reopened.second["sounding"])
