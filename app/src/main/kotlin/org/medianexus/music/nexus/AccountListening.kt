@@ -228,6 +228,7 @@ internal class AccountListening(
     private var activeOwnerPerson: String? = null
     private var prefetchOwner: Long = 0L
     private var prefetchSource: Long = 0L
+    private var prefetchScope: AppScope? = null
     private var rememberedFirstMs: Pair<AppScope, Long>? = null
     @Volatile private var latestCandidates: StatsCandidates = StatsCandidates()
     private var activeCandidatesRev: Long = 0L
@@ -313,6 +314,21 @@ internal class AccountListening(
         midnightJob = null
     }
 
+    private fun retirePrefetchLocked(): JsonObject? {
+        if (activeOwner != 0L || prefetchOwner == 0L || prefetchSource == 0L) return null
+        val owner = prefetchOwner
+        val source = prefetchSource
+        prefetchOwner = 0L
+        prefetchSource = 0L
+        prefetchScope = null
+        return safe {
+            nativeStats("retire_prefetch") {
+                put("owner", owner)
+                put("source", source)
+            }
+        }
+    }
+
     /** Distinct non-visible sign-in prefetch for Today only: refuses if any visible route event
      *  has occurred or an owner is hidden; never touches `screenState`; revoked immediately if a
      *  visible route opens or taps a period. */
@@ -332,6 +348,7 @@ internal class AccountListening(
             if (owner != 0L && source != 0L) {
                 prefetchOwner = owner
                 prefetchSource = source
+                prefetchScope = scope
             }
             res
         } ?: return
@@ -391,6 +408,7 @@ internal class AccountListening(
             activeScope = scope
             prefetchOwner = 0L
             prefetchSource = 0L
+            prefetchScope = null
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             val live = calendar().live(period)
             val stepName = if (shouldRestore) "restore" else "want"
@@ -443,10 +461,13 @@ internal class AccountListening(
     }
 
     /** Background / invisible route: clears figures immediately, suspends midnight timer, retains
-     *  any outstanding drivers for terminal completion. */
+     *  any outstanding drivers for terminal completion. Also retires a prefetch-only owner. */
     fun hide() {
         disarmMidnight()
         val out = synchronized(routeLock) {
+            if (activeOwner == 0L && prefetchOwner != 0L && prefetchSource != 0L) {
+                return@synchronized retirePrefetchLocked()
+            }
             if (!activeVisible && screenState.value.status == "cleared") return@synchronized null
             activeVisible = false
             val owner = activeOwner
@@ -480,11 +501,14 @@ internal class AccountListening(
             activeVisible = false
             activeScope = null
             activeOwnerPerson = null
-            prefetchOwner = 0L
-            prefetchSource = 0L
             rememberedFirstMs = null
             clearDisplayed()
-            if (owner == 0L || source == 0L) return@synchronized null
+            if (owner == 0L || source == 0L) {
+                return@synchronized retirePrefetchLocked()
+            }
+            prefetchOwner = 0L
+            prefetchSource = 0L
+            prefetchScope = null
             safe {
                 nativeStats("close") {
                     put("owner", owner)
@@ -585,7 +609,14 @@ internal class AccountListening(
         val scope = session?.scope
         val out = synchronized(routeLock) {
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
-            if (activeOwner == 0L || activeSource == 0L) return@synchronized null
+            if (activeOwner == 0L || activeSource == 0L) {
+                if (prefetchOwner != 0L && prefetchSource != 0L &&
+                    (scope == null || session.offline || !session.verified || !session.statsOverview || prefetchScope != scope)
+                ) {
+                    return@synchronized retirePrefetchLocked()
+                }
+                return@synchronized null
+            }
             if (scope == null || session.offline || !session.verified || !session.statsOverview || activeScope != scope) {
                 val owner = activeOwner
                 val source = activeSource
