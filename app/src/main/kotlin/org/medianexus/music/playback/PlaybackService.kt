@@ -3647,7 +3647,7 @@ class PlaybackService : MediaLibraryService() {
                 linkSide?.resumeAsked(place)
                 val action = PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), pressOrigin(controller, callerOf(mediaSession, controller)))
                 pendingResume = readyPress?.takeIf { it.from == controller }?.also { it.ticket = place }
-                    ?: ResumePress(place, action, account?.sharingQueue)
+                    ?: if (player.queue.isEmpty) ResumePress(place, action, account?.sharingQueue) else null
                 readyPress = null
             }
             return scope.future {
