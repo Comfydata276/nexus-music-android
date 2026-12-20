@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -1328,6 +1329,464 @@ class StatsReadQueueTest {
         } finally {
             firstAdapter?.shutdown()
             secondAdapter?.shutdown()
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #2a: an older Partial projection paused immediately after native
+     * `current` guard succeeds must not overwrite a newer Ready projection (same generation)
+     * and drop the first-song line.
+     */
+    @Test
+    fun olderPartialProjectionCannotOverwriteNewerReadyWithFirstSong() {
+        val graph = makeGraph()
+        val firstHeardGate = CountDownLatch(1)
+        val partialPassedGuard = CountDownLatch(1)
+        val releasePartial = CountDownLatch(1)
+        val partialFinished = CountDownLatch(1)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) {
+                        firstHeardGate.await(10, TimeUnit.SECONDS)
+                        standIn.feature("lookback_first_heard", day = day)
+                    } else {
+                        standIn.feature("lookback", day = day)
+                    }
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = false
+            standIn.account = 43
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            nexus.listening.aroundPublishForTests = { _, _, _, _, _, status, publish ->
+                if (status == "partial") {
+                    partialPassedGuard.countDown()
+                    firstHeardGate.countDown()
+                    releasePartial.await(10, TimeUnit.SECONDS)
+                    publish()
+                    partialFinished.countDown()
+                } else {
+                    publish()
+                }
+            }
+
+            nexus.listening.open(0)
+            assertTrue("Partial projection passed current guard", partialPassedGuard.await(10, TimeUnit.SECONDS))
+            val ready = awaitValue(seconds = 10) {
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view?.firstSong != null }
+            }
+            assertNotNull("Ready with first-song line published while Partial was paused", ready)
+
+            releasePartial.countDown()
+            assertTrue("Paused Partial projection finished", partialFinished.await(10, TimeUnit.SECONDS))
+
+            val after = nexus.listening.state.value
+            assertEquals("Newer Ready status must stand after stale Partial resumes", "ready", after.status)
+            assertNotNull("First-song line must stand after stale Partial resumes", after.view?.firstSong)
+        } finally {
+            firstHeardGate.countDown()
+            releasePartial.countDown()
+            graph.nexus?.listening?.aroundPublishForTests = null
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #2b: an older candidate-revision projection paused immediately after
+     * native `current` guard succeeds must not overwrite a newer library-match projection at the
+     * same sequence and revert the resolved artist openId.
+     */
+    @Test
+    fun olderCandidateProjectionCannotOverwriteNewerLibraryMatchAtSameSequence() {
+        val graph = makeGraph()
+        val rev0PassedGuard = CountDownLatch(1)
+        val releaseRev0 = CountDownLatch(1)
+        val rev0Finished = CountDownLatch(1)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = false
+            standIn.account = 44
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            nexus.listening.aroundPublishForTests = { _, _, _, _, rev, status, publish ->
+                if (status == "ready" && rev == 0L) {
+                    rev0PassedGuard.countDown()
+                    releaseRev0.await(10, TimeUnit.SECONDS)
+                    publish()
+                    rev0Finished.countDown()
+                } else {
+                    publish()
+                }
+            }
+
+            nexus.listening.open(0, StatsCandidates())
+            assertTrue("rev-0 Ready projection passed current guard", rev0PassedGuard.await(10, TimeUnit.SECONDS))
+
+            // Library loads while rev-0 is paused after guard -> bumps activeCandidatesRev to 1 at same sequence.
+            nexus.listening.updateCandidates(StatsCandidates(artists = listOf("art-lantern" to "Lantern Crew")))
+            val rev1 = awaitValue(seconds = 10) {
+                nexus.listening.state.value.takeIf { s ->
+                    s.period == 0 && s.status == "ready" && s.revision == 1L &&
+                        s.view?.sections?.filterIsInstance<org.medianexus.music.ui.stats.StatsSection.Shelf>()
+                            ?.flatMap { it.rows }?.any { it.openId == "art-lantern" } == true
+                }
+            }
+            assertNotNull("Newer rev-1 projection with resolved artist openId published", rev1)
+
+            releaseRev0.countDown()
+            assertTrue("Paused rev-0 projection finished", rev0Finished.await(10, TimeUnit.SECONDS))
+
+            val after = nexus.listening.state.value
+            assertEquals("Newer candidate revision must stand", 1L, after.revision)
+            val openIds = after.view?.sections.orEmpty()
+                .filterIsInstance<org.medianexus.music.ui.stats.StatsSection.Shelf>()
+                .flatMap { it.rows }.mapNotNull { it.openId }
+            assertTrue("Resolved artist openId must not revert; saw $openIds", "art-lantern" in openIds)
+        } finally {
+            releaseRev0.countDown()
+            graph.nexus?.listening?.aroundPublishForTests = null
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #2c: an older Loading projection paused immediately after native
+     * `current` guard succeeds must not overwrite a newer Ready projection and put Loading back
+     * over figures.
+     */
+    @Test
+    fun olderLoadingProjectionCannotOverwriteNewerReadyFigures() {
+        val graph = makeGraph()
+        val summaryGate = CountDownLatch(1)
+        val loadingPassedGuard = CountDownLatch(1)
+        val releaseLoading = CountDownLatch(1)
+        val loadingFinished = CountDownLatch(1)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    summaryGate.await(10, TimeUnit.SECONDS)
+                    standIn.feature("stats")
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        try {
+            graph.resumed.value = false
+            standIn.account = 45
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            nexus.listening.aroundPublishForTests = { _, _, _, _, _, status, publish ->
+                if (status == "loading") {
+                    loadingPassedGuard.countDown()
+                    summaryGate.countDown()
+                    releaseLoading.await(10, TimeUnit.SECONDS)
+                    publish()
+                    loadingFinished.countDown()
+                } else {
+                    publish()
+                }
+            }
+
+            nexus.listening.open(0)
+            assertTrue("Loading projection passed current guard", loadingPassedGuard.await(10, TimeUnit.SECONDS))
+            val ready = awaitValue(seconds = 10) {
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null && it.view.starts > 0L }
+            }
+            assertNotNull("Ready figures published while Loading was paused", ready)
+
+            releaseLoading.countDown()
+            assertTrue("Paused Loading projection finished", loadingFinished.await(10, TimeUnit.SECONDS))
+
+            val after = nexus.listening.state.value
+            assertEquals("Ready status must stand after stale Loading resumes", "ready", after.status)
+            assertNotNull("Figures must remain visible after stale Loading resumes", after.view)
+        } finally {
+            summaryGate.countDown()
+            releaseLoading.countDown()
+            graph.nexus?.listening?.aroundPublishForTests = null
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #3a: a history-life change while stats is visible must not leave a
+     * queued reopen of the old period that undoes a subsequent chip tap.
+     */
+    @Test
+    fun staleSessionReopenCannotUndoTappedPeriodAfterLifeChange() {
+        val graph = makeGraph()
+        val life = java.util.concurrent.atomic.AtomicLong(1L)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats", life = life.get())
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", life = life.get(), day = day)
+                    else standIn.feature("lookback", life = life.get(), day = day)
+                }
+                "/nexus/api/grant" -> standIn.feature("granted", life = life.get())
+                "/nexus/api/delete-listening-data" -> {
+                    life.set(2L)
+                    standIn.feature("signed_out", life = 2L)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        var adapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 46
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            val scope1 = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback }?.scope }
+
+            val pauseWorkers = AtomicBoolean(false)
+            val queued = ConcurrentLinkedQueue<Runnable>()
+            val toggleDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    if (pauseWorkers.get()) queued.add(block) else Dispatchers.IO.dispatch(context, block)
+                }
+            }
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+                workerDispatcher = toggleDispatcher,
+            )
+
+            // Open Today (period 0) at life 1 and wait until loaded.
+            adapter.open(0)
+            val loadedLife1 = awaitValue(seconds = 10) {
+                adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.scope == scope1 && it.view != null }
+            }
+            assertNotNull("Today loaded at life 1", loadedLife1)
+
+            // Move the session's history life to 2 (as if from another device).
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+            nexus.network(true)
+            val deleted = runBlocking { nexus.listening.delete(scope1, "a password long enough") }
+            assertTrue("fixture delete moved life to 2: $deleted", deleted is ListeningResult.Done)
+            val session2 = found("life-2 session") { nexus.appSession.value?.takeIf { it.scope.life == JsonPrimitive(2) } }
+
+            // Pause worker dispatch across sessionChanged so any queued reopen is captured deterministically.
+            pauseWorkers.set(true)
+            adapter.sessionChanged(session2)
+            val capturedReopens = mutableListOf<Runnable>()
+            while (true) {
+                capturedReopens += queued.poll() ?: break
+            }
+
+            // Person taps This week (period 1) for the new session, then any paused reopen runs.
+            pauseWorkers.set(false)
+            adapter.open(1)
+            capturedReopens.forEach(Runnable::run)
+            assertEquals("Selected period must remain 1, not revert to 0", 1, adapter.state.value.period)
+
+            val loadedWeek = awaitValue(seconds = 10) {
+                adapter.state.value.takeIf { it.period == 1 && it.status == "ready" && it.scope == session2.scope && it.view != null }
+            }
+            assertNotNull("Tapped period 1 must load at life 2; state=${adapter.state.value}", loadedWeek)
+            assertEquals("Selected period must remain 1, not revert to 0", 1, adapter.state.value.period)
+        } finally {
+            adapter?.shutdown()
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #3b: a history-life change followed by leaving the page must not
+     * allow a paused reopen to re-attach a new owner/source or issue requests after leave.
+     */
+    @Test
+    fun staleSessionReopenCannotAttachAfterLeave() {
+        val graph = makeGraph()
+        val life = java.util.concurrent.atomic.AtomicLong(1L)
+        val statsRequests = AtomicInteger(0)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsRequests.incrementAndGet()
+                    standIn.feature("stats", life = life.get())
+                }
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", life = life.get(), day = day)
+                    else standIn.feature("lookback", life = life.get(), day = day)
+                }
+                "/nexus/api/grant" -> standIn.feature("granted", life = life.get())
+                "/nexus/api/delete-listening-data" -> {
+                    life.set(2L)
+                    standIn.feature("signed_out", life = 2L)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        var adapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 47
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            val scope1 = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback }?.scope }
+
+            val pauseWorkers = AtomicBoolean(false)
+            val queued = ConcurrentLinkedQueue<Runnable>()
+            val toggleDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    if (pauseWorkers.get()) queued.add(block) else Dispatchers.IO.dispatch(context, block)
+                }
+            }
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+                workerDispatcher = toggleDispatcher,
+            )
+
+            adapter.open(0)
+            assertNotNull(
+                "Today loaded at life 1",
+                awaitValue(seconds = 10) { adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null } },
+            )
+
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+            nexus.network(true)
+            val deleted = runBlocking { nexus.listening.delete(scope1, "a password long enough") }
+            assertTrue("fixture delete moved life to 2: $deleted", deleted is ListeningResult.Done)
+            val session2 = found("life-2 session") { nexus.appSession.value?.takeIf { it.scope.life == JsonPrimitive(2) } }
+
+            pauseWorkers.set(true)
+            adapter.sessionChanged(session2)
+            val capturedReopens = mutableListOf<Runnable>()
+            while (true) {
+                capturedReopens += queued.poll() ?: break
+            }
+
+            // Person leaves Your stats before any paused reopen runs.
+            adapter.leave()
+            val requestsAfterLeave = statsRequests.get()
+            pauseWorkers.set(false)
+            capturedReopens.forEach(Runnable::run)
+
+            assertEquals("No owner must be attached after leave", 0L, adapter.state.value.owner)
+            assertEquals("No source must be attached after leave", 0L, adapter.state.value.source)
+            assertEquals("No stats request may fire after leave", requestsAfterLeave, statsRequests.get())
+        } finally {
+            adapter?.shutdown()
+        }
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #3c: after `sessionChanged` resets on offline/unverified, recovering
+     * the exact same scope and calling `open(period)` must reselect immediately (invalidating the
+     * `alreadySelected` shortcut) without waiting for a 20-second tick.
+     */
+    @Test
+    fun sameScopeRecoveryAfterResetReopensWithoutWaitingForTick() {
+        val graph = makeGraph()
+        val offline = AtomicBoolean(false)
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats")
+                "/nexus/api/events/lookback" -> {
+                    val body = request.body?.utf8().orEmpty()
+                    val day = requestedDay(body)
+                    if ("\"heard_30s\"" in body) standIn.feature("lookback_first_heard", day = day)
+                    else standIn.feature("lookback", day = day)
+                }
+                else -> standIn.there(request)
+            }
+        }
+        var adapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 48
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            val onlineSession = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt -> nexus.postFeature(scope, req, stats = attempt) },
+                machineId = nexus::statsMachine,
+                offlineFlag = { offline.get() || nexus.statsOffline() },
+                revokeCall = nexus::revokeStats,
+            )
+
+            adapter.open(0)
+            assertNotNull(
+                "Today loaded before offline reset",
+                awaitValue(seconds = 10) { adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null } },
+            )
+
+            // Same scope goes offline -> native reset clears queue selection.
+            offline.set(true)
+            adapter.sessionChanged(onlineSession.copy(offline = true))
+            assertEquals("cleared", adapter.state.value.status)
+
+            // Same scope recovers online -> open(0) must restore immediately (no tick/refresh).
+            offline.set(false)
+            adapter.sessionChanged(onlineSession)
+            adapter.open(0)
+            val recovered = awaitValue(seconds = 5) {
+                adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("Same-scope recovery must reopen without waiting for a tick; state=${adapter.state.value}", recovered)
+        } finally {
+            adapter?.shutdown()
         }
     }
 }

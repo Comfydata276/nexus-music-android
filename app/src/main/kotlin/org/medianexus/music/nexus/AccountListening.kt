@@ -236,6 +236,18 @@ internal class AccountListening(
     @Volatile private var midnightJob: Job? = null
     @Volatile private var stopped: Boolean = false
 
+    /** Test-only barrier hook called immediately after native `current` guard returns `allowed = true`,
+     *  wrapping the final publication block so concurrency tests can pause an older projection deterministically. */
+    @Volatile internal var aroundPublishForTests: ((
+        owner: Long,
+        source: Long,
+        generation: Long,
+        sequence: Long,
+        revision: Long,
+        status: String,
+        publish: () -> Unit,
+    ) -> Unit)? = null
+
     private fun calendar(): StatsCalendar = StatsCalendar(clockNow(), zoneNow())
 
     private fun liveFor(owner: Long, source: Long): JsonObject? {
@@ -970,26 +982,30 @@ internal class AccountListening(
             dispatchEffects(guard)
             if (guard["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
 
-            synchronized(routeLock) {
-                if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation) return@synchronized
-                if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
-                screenState.value = StatsScreenState(
-                    owner = owner,
-                    source = source,
-                    generation = generation,
-                    sequence = sequence,
-                    revision = rev,
-                    browse = browse,
-                    scope = scope,
-                    period = projPeriod,
-                    status = projStatus,
-                    words = projWords,
-                    view = view,
-                    filters = filterChips,
-                    firstMs = firstMs,
-                    range = range,
-                )
+            val publish = {
+                synchronized(routeLock) {
+                    if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation) return@synchronized
+                    if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
+                    screenState.value = StatsScreenState(
+                        owner = owner,
+                        source = source,
+                        generation = generation,
+                        sequence = sequence,
+                        revision = rev,
+                        browse = browse,
+                        scope = scope,
+                        period = projPeriod,
+                        status = projStatus,
+                        words = projWords,
+                        view = view,
+                        filters = filterChips,
+                        firstMs = firstMs,
+                        range = range,
+                    )
+                }
             }
+            val hook = aroundPublishForTests
+            if (hook != null) hook(owner, source, generation, sequence, rev, projStatus, publish) else publish()
         }
     }
 

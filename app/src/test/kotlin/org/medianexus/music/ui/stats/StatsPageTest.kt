@@ -82,6 +82,7 @@ import org.medianexus.music.nexus.AppScope
 import org.medianexus.music.nexus.BackendStandIn
 import org.medianexus.music.nexus.Listening
 import org.medianexus.music.nexus.ListeningOverview
+import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.PlayBegan
 import org.medianexus.music.nexus.PlayOrigin
@@ -927,5 +928,170 @@ class StatsPageTest {
             Played(listOf("song-1", "song-3"), start = 0, context = StatsWords.groups[0], source = statsSourceKey(0)),
             played.last(),
         )
+    }
+
+    /**
+     * R-PS5 round 2 must-fix #1: known years from a loaded period on the same scope must stay
+     * mounted in the All-time filter row while a different period is held in Loading, stay
+     * mounted if that period fails, and disappear once the account's history life changes.
+     */
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun knownYearsStayMountedAcrossHeldAndFailedFilterChangeAndClearOnLifeMove() {
+        retire(app.graph)
+        val graph = Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray): ByteArray? = sealed
+        }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+
+        val first2024Ms = 1_718_452_800_000L // 2024-06-15T12:00:00Z -> known years include 2024, 2025
+        val currentOverview = java.util.concurrent.atomic.AtomicReference(
+            sampleOverview(partial = null).copy(firstMs = first2024Ms),
+        )
+        val currentLife = java.util.concurrent.atomic.AtomicLong(1L)
+        val currentChange = java.util.concurrent.atomic.AtomicLong(1L)
+        val holdNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val failNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val heldArrived = java.util.concurrent.atomic.AtomicReference(java.util.concurrent.CountDownLatch(0))
+        val releaseHeld = java.util.concurrent.atomic.AtomicReference(java.util.concurrent.CountDownLatch(0))
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (holdNext.get()) {
+                        heldArrived.get().countDown()
+                        releaseHeld.get().await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    if (failNext.get()) {
+                        MockResponse.Builder().code(503).build()
+                    } else {
+                        standIn.feature("stats", life = currentLife.get(), change = currentChange.get())
+                    }
+                }
+                "/nexus/api/events/overview" -> {
+                    if (failNext.get()) {
+                        MockResponse.Builder().code(503).build()
+                    } else {
+                        standIn.feature(
+                            "overview_custom",
+                            life = currentLife.get(),
+                            change = currentChange.get(),
+                            overview = overviewWire(currentOverview.get()),
+                        )
+                    }
+                }
+                "/nexus/api/grant" -> standIn.feature("granted", life = currentLife.get())
+                "/nexus/api/delete-listening-data" -> {
+                    currentLife.set(2L)
+                    currentChange.incrementAndGet()
+                    standIn.feature("signed_out", life = 2L)
+                }
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 12
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            val scope1 = found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview }?.scope }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(2400.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            // Phase A: Today loads with firstMs in 2024.
+            found("today ready with 2024 firstMs") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view?.firstMs == first2024Ms }
+            }
+            val todayNodes = found("today rendered") {
+                settle(controller.get(), 50)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                nodes(root).takeIf { list -> list.any { "45" in words(it) } }
+            }
+
+            // Phase B: Hold the All-time fetch in Loading and tap All time.
+            val arrived = java.util.concurrent.CountDownLatch(1)
+            val gate = java.util.concurrent.CountDownLatch(1)
+            heldArrived.set(arrived)
+            releaseHeld.set(gate)
+            holdNext.set(true)
+            todayNodes.first { words(it) == StatsWords.periods[StatsWords.all] }
+                .config[SemanticsActions.OnClick].action!!.invoke()
+
+            assertTrue("All-time summary request arrived and held", arrived.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            found("All-time state is loading") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == StatsWords.all && it.status == "loading" }
+            }
+            settle(controller.get(), 50)
+            val loadingLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
+            assertTrue("Year 2024 must stay mounted while All time is loading; saw $loadingLabels", "2024" in loadingLabels)
+            assertTrue("Year 2025 must stay mounted while All time is loading; saw $loadingLabels", "2025" in loadingLabels)
+
+            // Phase C: Fail the held All-time read; known years must still stay mounted.
+            failNext.set(true)
+            holdNext.set(false)
+            gate.countDown()
+            found("All-time state is error") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == StatsWords.all && it.status == "error" && it.view == null }
+            }
+            settle(controller.get(), 50)
+            val failedLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
+            assertTrue("Year 2024 must stay mounted after All time fails; saw $failedLabels", "2024" in failedLabels)
+            assertTrue("Year 2025 must stay mounted after All time fails; saw $failedLabels", "2025" in failedLabels)
+
+            // Phase D: Move history life to 2 (empty history) -> old years must disappear.
+            failNext.set(false)
+            currentOverview.set(ListeningOverview.empty)
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
+            nexus.network(true)
+            val deleted = kotlinx.coroutines.runBlocking { nexus.listening.delete(scope1, "a password long enough") }
+            assertTrue("delete moved history life to 2: $deleted", deleted is ListeningResult.Done)
+            found("life-2 empty All-time ready") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf {
+                    it.scope?.life == JsonPrimitive(2) && it.period == StatsWords.all && it.status == "ready" && it.view?.starts == 0L
+                }
+            }
+            settle(controller.get(), 50)
+            val afterLifeLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
+            assertFalse("Year 2024 must clear after life change; saw $afterLifeLabels", "2024" in afterLifeLabels)
+            assertFalse("Year 2025 must clear after life change; saw $afterLifeLabels", "2025" in afterLifeLabels)
+        } finally {
+            holdNext.set(false)
+            releaseHeld.get().countDown()
+            uploadHeld.countDown()
+        }
     }
 }
