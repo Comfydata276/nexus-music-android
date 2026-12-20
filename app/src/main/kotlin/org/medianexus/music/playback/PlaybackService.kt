@@ -411,7 +411,7 @@ class PlaybackService : MediaLibraryService() {
             // against whoever's commands are being carried out, until Media3 says they are
             // done (see PlayRequests).
             overtaken = { session.controllerForCurrentRequest?.let(requests::drop) },
-            mayPrepare = { !requests.isDropped(session.controllerForCurrentRequest) },
+            mayPrepare = { !failedResume && !requests.isDropped(session.controllerForCurrentRequest) },
             choosing = ::queueStartAsked,
             chosen = ::queueStartChosen,
             // (Carried on with while it is already playing, nothing starts: the request ends
@@ -421,21 +421,27 @@ class PlaybackService : MediaLibraryService() {
                 if (resume != null) pendingResume = null
                 if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else {
                     linkSide?.startLoaded(ticket)
-                    if (resume != null && Choices.stands(ticket)) {
-                        claimQueue(resume.action, keepOffer = false, resume = resume)
-                        main.removeCallbacks(keepAfterPress)
-                        main.post(keepAfterPress)
-                    }
+                    if (resume != null) readyPress = resume
                 }
             },
         )
         player.observeTransport = ::observeTransport
+        player.routePlayPause = callback::routePlayPause
         player.pressed = { playing ->
-            if (linkSide?.applying != true) journalPeerEntry = null
+            if (linkSide?.applying != true) {
+                journalPeerEntry = null
+                // Play was allowed, either directly after restore or after a successful handback.
+                val resume = readyPress
+                readyPress = null
+                if (playing && resume != null && Choices.stands(resume.ticket) && !exo.playWhenReady) {
+                    claimQueue(resume.action, keepOffer = false, resume = resume)
+                    main.removeCallbacks(keepAfterPress)
+                    main.post(keepAfterPress)
+                }
+            }
             linkSide?.soundPressed(playing)
         }
         graph.phoneLink?.let { link ->
-            player.routePlayPause = callback::routePlayPause
             followVolumeKeys(link)
             val volume = LinkVolume(getSystemService(AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
@@ -1910,7 +1916,7 @@ class PlaybackService : MediaLibraryService() {
 
     private var queueSharingClaim: SavedSharingClaim? = null
     // A cold Play can precede the account itself. Keep its time even in that case.
-    private class ResumePress(val ticket: Long, val action: PlaybackPress, shared: NexusQueue?) {
+    private class ResumePress(var ticket: Long, val action: PlaybackPress, shared: NexusQueue?, val from: MediaSession.ControllerInfo? = null) {
         private val at = System.currentTimeMillis() / 1000
         private val elapsed = android.os.SystemClock.elapsedRealtime()
         private val attached = shared != null
@@ -1918,6 +1924,8 @@ class PlaybackService : MediaLibraryService() {
         fun forQueue(queue: NexusQueue) = if (attached) press else queue.atPress(action)?.let { NexusQueue.Press(action, at, elapsed, it.seen) }
     }
     private var pendingResume: ResumePress? = null
+    private var readyPress: ResumePress? = null
+    private var failedResume = false
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
@@ -1965,7 +1973,7 @@ class PlaybackService : MediaLibraryService() {
         cancelPendingSwipeStop()
         journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
-        linkSide?.localPress(action)
+        if (resume?.from == null) linkSide?.localPress(action)
         queueTaken = null
         if (player.queue.isEmpty) return
         queueStamp = System.currentTimeMillis() / 1000
@@ -3203,6 +3211,11 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkSide?.applying == true) return true
+            if (play && failedResume) return false
+            if (play && readyPress?.let { !Choices.stands(it.ticket) } == true) {
+                readyPress = null
+                return false
+            }
             if (!BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
             if (linkRouting?.steering != true) {
                 if (BuildConfig.NEXUS_ONE_HOST && !play) forgetSteeredPause()
@@ -3248,7 +3261,11 @@ class PlaybackService : MediaLibraryService() {
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
                     journalCarEntry = entryOf(exo.currentMediaItem)
                 }
-                claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(playerCommand), pressOrigin(controller, caller)))
+                val action = PlaybackPress(PlaybackPress.Kind.Transport(playerCommand), pressOrigin(controller, caller))
+                if (playerCommand == Player.COMMAND_PLAY_PAUSE) {
+                    readyPress = if (player.queue.isEmpty) ResumePress(Choices.latest, action, account?.sharingQueue, controller) else null
+                }
+                claimQueue(action)
                 // (After the command itself, which is carried out as this returns.)
                 main.removeCallbacks(keepAfterPress)
                 main.post(keepAfterPress)
@@ -3627,7 +3644,9 @@ class PlaybackService : MediaLibraryService() {
             if (place != null) {
                 linkSide?.resumeAsked(place)
                 val action = PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), pressOrigin(controller, callerOf(mediaSession, controller)))
-                pendingResume = ResumePress(place, action, era?.account?.sharingQueue)
+                pendingResume = readyPress?.takeIf { it.from == controller }?.also { it.ticket = place }
+                    ?: ResumePress(place, action, account?.sharingQueue)
+                readyPress = null
             }
             return scope.future {
                 // (Answered, its ticket ends `loaded` when Media3 hands the saved queue back to
@@ -3636,7 +3655,12 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
-                    if (failed && pendingResume?.ticket == place) pendingResume = null
+                    if (failed && place != null) {
+                        if (pendingResume?.ticket == place) pendingResume = null
+                        // Media3 runs its unattributed prepare/play fallback inline on failure.
+                        failedResume = true
+                        main.postAtFrontOfQueue { failedResume = false }
+                    }
                     place?.let { linkSide?.startEnded(it, failed) }
                     request?.let { requestEnded(it, failed) }
                 }
