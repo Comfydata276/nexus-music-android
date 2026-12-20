@@ -602,8 +602,9 @@ class RecapChoiceTest {
         val decor = app(settings = true).get().window.decorView
         show(state("on"))
         frames()
-        assertTrue("the row is named with core's word", words.read in texts(decor))
-        press("Read", decor)
+        assertTrue("the row is titled with the first line of core's words.recorded",
+            "What this server records" in texts(decor))
+        press(words.read, decor)   // the button beside it: core's words.read
         assertNotNull(dialog())
         assertTrue("the page keeps its own heading", "What this server records" in texts())
         assertTrue("This server records what you play." in texts())

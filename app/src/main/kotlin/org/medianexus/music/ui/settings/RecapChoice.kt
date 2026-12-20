@@ -85,10 +85,10 @@ internal fun RecapChoiceSetting(view: RecapChoiceView, choose: RecapChooser, not
         }
     }
     var reading by remember(scope) { mutableStateOf(false) }
-    // (Named with core's word, as the notice's button is: the page it opens keeps its own heading.
-    // The button is the row's existing "Read".)
-    SettingRow(words.read, "") {
-        TextButton(stringResource(R.string.nexus_records_read), onClick = { reading = true })
+    // Titled as Windows titles it: the first line of core's words.recorded ("What this server
+    // records"), with core's words.read on the button beside it (the lead's ruling of 20 Dec).
+    SettingRow(recordedHeading(words), "") {
+        TextButton(words.read, onClick = { reading = true }, maxLines = 2)
     }
     if (reading) RecapRecorded(words, close = { reading = false })
 }
