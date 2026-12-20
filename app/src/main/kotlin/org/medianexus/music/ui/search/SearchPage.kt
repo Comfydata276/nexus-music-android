@@ -171,7 +171,7 @@ internal fun SearchPage(
     LaunchedEffect(model, box) {
         snapshotFlow { box.text.toString().trim() }.collect { words ->
             val same = words == submittedWords
-            model.type(words, restoredKey = submittedKey.takeIf { same }, restoredOrdinary = false)
+            model.type(words, restoredKey = submittedKey.takeIf { same }, restoredOrdinary = same && submittedOrdinary)
             submittedWords = words
             submittedKey = model.submissionKey
             submittedOrdinary = model.submissionOrdinary
@@ -211,7 +211,7 @@ internal fun SearchPage(
     // "Not in your library" (requests): a look of its own beyond the library, for the words in
     // the box, which the library's own results never wait for.
     val here = org.medianexus.music.ui.requests.requestsHere()
-    val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box)
+    val outside = org.medianexus.music.ui.requests.rememberOutsideSearch(here, box) { words -> submittedOrdinary && words.trim() == submittedWords }
     val stream = outsideAnswer ?: outside?.state ?: NO_LOOK
     val look = key(stream) { stream.collectAsStateWithLifecycle() }
     val asker = here?.let { org.medianexus.music.ui.requests.rememberAsker(it) }

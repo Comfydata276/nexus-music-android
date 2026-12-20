@@ -72,16 +72,22 @@ import org.medianexus.music.ui.theme.Theme
  * or typing again, stops what was being looked for. A confirmed album updates in place.
  */
 @Composable
-fun rememberOutsideSearch(here: RequestsHere?, box: TextFieldState): OutsideSearch? {
+fun rememberOutsideSearch(
+    here: RequestsHere?,
+    box: TextFieldState,
+    /** PHONE-SEARCH-OFF: whether these words were begun while recording was Off (the page's saved words). */
+    ordinary: (String) -> Boolean = { false },
+): OutsideSearch? {
     if (here == null || !here.connected) return null
     val key = here.key
     val pages = here.pages
     val recording = LocalUi.current.graph.recording
+    val begunOrdinary = androidx.compose.runtime.rememberUpdatedState(ordinary)
     val changes = AskedChanges.of(here.account)
     val (model, baselineRevision) = remember(changes, key) {
         val snapshot = changes.snapshotKept(key)
         OutsideSearch({ query, soFar ->
-            val search = recording.search(query, here.account.account.nexusPerson, requests = true)
+            val search = recording.search(query, here.account.account.nexusPerson, requests = true, ordinary = begunOrdinary.value(query))
             var count = 0
             try {
                 pages.searchShowing(query, soFar).also { result ->

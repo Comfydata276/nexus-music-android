@@ -135,7 +135,7 @@ internal class NexusRecording(
         // What counts is when it happened: begun while this account does not record in the recap
         // form here (Off said or on disk, or the form not known yet), it is ordinary for good,
         // whatever the form when it finishes.
-        return SearchObservation(scope, id, words, requests, at, recapTime(at), ordinary = !recaps(scope))
+        return SearchObservation(scope, id, words, requests, at, recapTime(at), ordinary = ordinary || !recaps(scope))
     }
 
     fun found(search: SearchObservation?, count: Int) {

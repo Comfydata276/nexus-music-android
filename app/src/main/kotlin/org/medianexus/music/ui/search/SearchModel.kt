@@ -91,13 +91,14 @@ class SearchModel(
         private var observation: ((Int) -> Unit)? = null
         /** Begun where nothing goes in the recap form, here or before the page was made again:
          *  the saved words carry it, so asking again for them later stays ordinary. */
-        @Volatile var ordinary = false
+        @Volatile var ordinary = restoredOrdinary
             private set
 
         fun begin(query: String, observe: (String, Boolean) -> Observation?): Boolean {
             if (began) return false
             began = true
             val observed = observe(query, ordinary)
+            if (observed?.ordinary == true) ordinary = true
             observation = observed?.finish
             return true
         }
