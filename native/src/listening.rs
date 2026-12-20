@@ -2683,11 +2683,12 @@ mod tests {
         assert_eq!(req_body["query"]["fallback_offset_min"], 600);
 
         // One Busy retry schedules wait timer, then succeeds.
-        let busy_reply = account::encode(&Reply::<lookback::Lookback>::Refused(Refusal::Busy {
+        let busy_msg = Reply::<lookback::Lookback>::Refused(Refusal::Busy {
             retry_after_seconds: Some(account::Wait::new(1).unwrap()),
-        })).unwrap();
+        });
+        let busy_reply = account::encode(&busy_msg).unwrap();
         let busy_body = std::str::from_utf8(busy_reply.bytes()).unwrap().to_owned();
-        let after_busy = deliver_granted_reply(machine, owner, src, &p_lb0, 8002, 600, Ok((503, busy_body)), &live_keep);
+        let after_busy = deliver_granted_reply(machine, owner, src, &p_lb0, 8002, 600, Ok((busy_msg.status(), busy_body)), &live_keep);
         let wait_busy = after_busy["effects"].as_array().unwrap().iter().find(|e| e["kind"] == "wait").unwrap().clone();
         let after_wait = stats_step_json(json!({
             "step": "timer", "machine": machine, "owner": owner, "source": src,

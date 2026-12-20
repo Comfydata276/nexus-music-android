@@ -65,7 +65,8 @@ class DecemberBridgeTest {
         private const val CHOICE = "/nexus/api/events/recap/choice"
         private const val STATS = "/nexus/api/events/stats"
         private const val LOOKBACK = "/nexus/api/events/lookback"
-        private const val OVERVIEW = "/nexus/api/stats/overview"
+        private const val OVERVIEW = "/nexus/api/events/overview"
+        private const val SEND = "/nexus/api/events/send"
         private val NOON_BRISBANE: Instant = Instant.parse("2027-01-02T02:00:00Z") // 12:00:00 +10:00
         private val BRISBANE: ZoneId = ZoneId.of("Australia/Brisbane")
         private val CHOSEN = Regex("\"choice\"\\s*:\\s*(null|\"([a-z_]+)\")")
@@ -163,6 +164,14 @@ class DecemberBridgeTest {
                     overviewCount.incrementAndGet()
                     standIn.feature("overview", life = life, change = 5L)
                 }
+                SEND -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    standIn.feature("events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                "$SEND/recap" -> {
+                    val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
+                    standIn.feature("recap_events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
                 "/nexus/api/grant" -> standIn.feature("granted", life = life)
                 "/nexus/api/delete-listening-data" -> {
                     life += 1
@@ -197,6 +206,7 @@ class DecemberBridgeTest {
         waitFor("recording notice", seconds = 10) { nexus.shown.value?.notice }
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         waitFor("verified lookback session", seconds = 10) { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
+        waitFor("journal scope", seconds = 10) { graph.recording.scope() }
         waitFor("recap choice on", seconds = 10) { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
         val listening = nexus.listening
         listening.clockNowForTests = { clock.get() }
@@ -283,6 +293,26 @@ class DecemberBridgeTest {
         assertNotNull("hidden entry keeps nextBoundaryMs for noon", listening.decemberEntry.value.nextBoundaryMs)
     }
 
+    private fun <T> clockRunning(work: suspend () -> T): T {
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val ticker = Thread {
+            try {
+                while (running.get()) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(250))
+                    Thread.sleep(25)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            return runBlocking { work() }
+        } finally {
+            running.set(false)
+            ticker.interrupt()
+            ticker.join()
+        }
+    }
+
     @Test
     fun decemberWithdrawalHook_deleteCompleted() {
         val (nexus, listening) = signedInDecember()
@@ -290,8 +320,11 @@ class DecemberBridgeTest {
         waitFor("december ready") { listening.decemberState.value.takeIf { it.status == "ready" } }
         val scope = checkNotNull(nexus.appSession.value?.scope)
 
-        val res = runBlocking { listening.delete(scope, "secret") }
-        assertTrue("delete completed: $res", res is ListeningResult.Done)
+        val res = clockRunning { listening.delete(scope, "a password long enough") }
+        assertTrue(
+            "delete completed: $res; session=${nexus.appSession.value}; asked=${standIn.asked.toList()}",
+            res is ListeningResult.Done,
+        )
         assertEquals("cleared", listening.decemberState.value.status)
         assertNull(listening.decemberState.value.viewJson)
         assertTrue("withdrawn after delete completed", listening.decemberState.value.withdrawn)
