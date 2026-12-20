@@ -1,20 +1,28 @@
 package org.medianexus.music.ui.stats
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,6 +32,8 @@ import androidx.compose.ui.semantics.CollectionInfo
 import androidx.compose.ui.semantics.CollectionItemInfo
 import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.collectionItemInfo
+import androidx.compose.ui.semantics.scrollBy
+import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -32,18 +42,18 @@ import androidx.compose.ui.unit.dp
 import org.medianexus.music.ui.theme.Theme
 
 /**
- * The current page is the selected slot. Call above the list to retain it while the chart
+ * Keep the selected index independent of the viewport. Call above the list to retain it while the chart
  * is off screen. A new day range starts at the first returned slot, even for two equal-length
  * months. Keep it in this composition only, outside saved instance state.
  */
 @Composable
-internal fun rememberHabitReadings(chart: HabitChart): PagerState {
+internal fun rememberHabitReadings(chart: HabitChart): MutableIntState {
     val count = chart.bars.size
-    return remember(chart.range, count) { PagerState { count } }
+    return remember(chart.range, count) { mutableIntStateOf(0) }
 }
 
 @Composable
-internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
+internal fun HabitReadings(bars: List<HabitBar>, state: MutableIntState) {
     val colors = Theme.colors
     val style = Theme.type.body.copy(color = colors.text, textAlign = TextAlign.Center)
     val shape = RoundedCornerShape(Theme.dimens.radius)
@@ -55,7 +65,7 @@ internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
         val density = LocalDensity.current
         val width = constraints.maxWidth
         // Reserve the tallest wrapped text up front,
-        // rounding each side separately just as contentPadding and padding do.
+        // rounding each inset and padding separately as the row does.
         val height = remember(bars, style, measurer, width, density, inset) {
             with(density) {
                 val pad = padding.roundToPx()
@@ -65,28 +75,62 @@ internal fun HabitReadings(bars: List<HabitBar>, state: PagerState) {
                 maxOf(minSize.roundToPx(), tallest + 2 * pad).toDp()
             }
         }
-        HorizontalPager(
-            state = state,
-            beyondViewportPageCount = bars.lastIndex,
-            modifier = Modifier.fillMaxWidth().height(height).semantics {
-                collectionInfo = CollectionInfo(rowCount = 1, columnCount = bars.size)
-            },
-            contentPadding = PaddingValues(horizontal = inset),
-            pageSpacing = 8.dp,
-        ) { index ->
-            val chosen = state.currentPage == index
-            Box(
-                Modifier.fillMaxSize().clip(shape)
-                    .background(if (chosen) colors.raised else colors.panel)
-                    .border(if (chosen) 2.dp else 1.dp, if (chosen) colors.accentBright else colors.line, shape)
-                    .semantics {
-                        collectionItemInfo = CollectionItemInfo(rowIndex = 0, rowSpan = 1, columnIndex = index, columnSpan = 1)
+        val gap = 8.dp
+        val cell = with(density) { (width - 2 * inset.roundToPx()).coerceAtLeast(1).toDp() }
+        val step = with(density) { (cell.roundToPx() + gap.roundToPx()).coerceAtLeast(1) }
+        val scroll = remember(state, step, state.intValue) { ScrollState(state.intValue * step) }
+
+        fun select(index: Int): Boolean {
+            if (index !in bars.indices) return false
+            state.intValue = index
+            return true
+        }
+
+        val snap = remember(scroll, state) {
+            object : FlingBehavior {
+                override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                    val current = state.intValue
+                    val distance = scroll.value - current * step
+                    val direction = when {
+                        distance >= step / 2f || initialVelocity > step -> 1
+                        distance <= -step / 2f || initialVelocity < -step -> -1
+                        else -> 0
                     }
-                    .selectable(selected = chosen) { state.requestScrollToPage(index) }
-                    .padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                BasicText(bars[index].text, Modifier.fillMaxWidth(), style = style)
+                    val target = (current + direction).coerceIn(bars.indices)
+                    animate(scroll.value.toFloat(), (target * step).toFloat(), animationSpec = tween(180)) { value, _ ->
+                        scrollBy(value - scroll.value)
+                    }
+                    state.intValue = target
+                    return 0f
+                }
+            }
+        }
+
+        // PageLeft and PageRight make TalkBack skip off-screen entries as pager pages.
+        // Keep this a horizontal list and move one whole reading per scroll action.
+        Row(
+            Modifier.fillMaxWidth().height(height).semantics {
+                collectionInfo = CollectionInfo(rowCount = 1, columnCount = bars.size)
+                scrollToIndex { select(it) }
+                scrollBy { x, _ -> x != 0f && select(state.intValue + if (x > 0f) 1 else -1) }
+            }.horizontalScroll(scroll, flingBehavior = snap).padding(horizontal = inset),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            bars.forEachIndexed { index, bar ->
+                val chosen = state.intValue == index
+                Box(
+                    Modifier.width(cell).fillMaxHeight().clip(shape)
+                        .background(if (chosen) colors.raised else colors.panel)
+                        .border(if (chosen) 2.dp else 1.dp, if (chosen) colors.accentBright else colors.line, shape)
+                        .semantics {
+                            collectionItemInfo = CollectionItemInfo(rowIndex = 0, rowSpan = 1, columnIndex = index, columnSpan = 1)
+                        }
+                        .selectable(selected = chosen) { select(index) }
+                        .padding(padding),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(bar.text, Modifier.fillMaxWidth(), style = style)
+                }
             }
         }
     }

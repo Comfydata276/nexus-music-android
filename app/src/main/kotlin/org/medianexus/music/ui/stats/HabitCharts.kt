@@ -12,12 +12,12 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -62,7 +62,7 @@ internal fun HabitChartCard(
     chart: HabitChart,
     onMonth: (String) -> Unit,
     modifier: Modifier = Modifier,
-    readings: PagerState = rememberHabitReadings(chart),
+    readings: MutableIntState = rememberHabitReadings(chart),
 ) {
     Column(
         modifier.fillMaxWidth().semantics { isTraversalGroup = true }
@@ -86,7 +86,7 @@ internal fun HabitChartCard(
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
             if (chart.bars.isNotEmpty()) {
-                HabitPlot(chart.bars, readings.currentPage) { readings.requestScrollToPage(it) }
+                HabitPlot(chart.bars, readings.intValue) { readings.intValue = it }
                 HabitTicks(chart.bars)
                 HabitReadings(chart.bars, readings)
             }
