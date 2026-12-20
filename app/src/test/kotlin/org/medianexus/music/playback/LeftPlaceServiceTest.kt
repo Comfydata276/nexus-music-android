@@ -749,10 +749,11 @@ class LeftPlaceServiceTest {
         @Suppress("DEPRECATION")
         val resuming = callback.onPlaybackResumption(session, headset, true)
 
-        // Pump early completion AND cross the 2.5 s bound while restore is still held.
-        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        // Pump with 1:1 clock sync across leaveNow's ~2,025 ms early completion AND past the 2,500 ms bound
+        // while restore is still held.
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
         while (System.nanoTime() < waitUntil) {
-            shadowOf(Looper.getMainLooper()).idle()
+            syncClockAndIdle()
             Thread.sleep(15)
         }
         shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
@@ -765,7 +766,7 @@ class LeftPlaceServiceTest {
             restoreGate.complete(Unit)
             val finishUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
             while (!resuming.isDone && System.nanoTime() < finishUntil) {
-                shadowOf(Looper.getMainLooper()).idle()
+                syncClockAndIdle()
                 Thread.sleep(10)
             }
         }
@@ -824,15 +825,17 @@ class LeftPlaceServiceTest {
         val restoreGate = CompletableDeferred<Unit>()
         svc.resumptionWaited = { restoreGate.await() }
 
-        // Swipe with nothing owed -> early completion stop is scheduled.
+        // Swipe with nothing owed -> leaveNow early completion stop (~2,025 ms, strictly before 2,500 ms).
+        syncClockAndIdle()
+        val startMs = SystemClock.elapsedRealtime()
         svc.onTaskRemoved(null)
         // System resume-card probe (isForPlayback = false) must NOT cancel pending stop.
         @Suppress("DEPRECATION")
         val probe = callback.onPlaybackResumption(session, headset, false)
 
-        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800)
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
         while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < waitUntil) {
-            shadowOf(Looper.getMainLooper()).idle()
+            syncClockAndIdle()
             Thread.sleep(15)
         }
         try {
@@ -840,11 +843,15 @@ class LeftPlaceServiceTest {
                 "a resumption probe (isForPlayback=false) must not cancel pending swipe stop",
                 shadowOf(svc).isStoppedBySelf,
             )
+            assertTrue(
+                "probe must allow early completion stop before 2,500 ms bound (elapsed=${SystemClock.elapsedRealtime() - startMs} ms)",
+                SystemClock.elapsedRealtime() - startMs < 2_500L,
+            )
         } finally {
             restoreGate.complete(Unit)
             val finishUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
             while (!probe.isDone && System.nanoTime() < finishUntil) {
-                shadowOf(Looper.getMainLooper()).idle()
+                syncClockAndIdle()
                 Thread.sleep(10)
             }
         }
