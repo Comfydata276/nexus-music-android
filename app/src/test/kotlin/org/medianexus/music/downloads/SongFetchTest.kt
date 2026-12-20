@@ -80,9 +80,14 @@ class SongFetchTest {
     /** The bytes here are not audio: what is and isn't a song is WholeDownloadTest's. Here a
      *  stand-in says each file is the kind it was asked for as, an MP3 running as long as its
      *  bytes come to at 128 kbps. */
-    private fun fetcher() = SongFetch(http, catalogue, check = { file, suffix, _ ->
-        if (suffix == "mp3") Inspected("mp3", true, file.length() * 1_000_000 / 16_000) else Inspected("flac", true, -1)
-    })
+    private fun fetcher(calledOff: () -> Boolean = { false }) = SongFetch(
+        http,
+        catalogue,
+        check = { file, suffix, _ ->
+            if (suffix == "mp3") Inspected("mp3", true, file.length() * 1_000_000 / 16_000) else Inspected("flac", true, -1)
+        },
+        calledOff = calledOff,
+    )
 
     private fun files() = catalogue.dir.listFiles()!!.filter { it.isFile }.map { it.name }.sorted()
 
@@ -264,5 +269,31 @@ class SongFetchTest {
         // What the free-space check expects of each.
         assertEquals(300_000L, expectedBytes(song, 0))
         assertEquals(10L * 160 * 125, expectedBytes(song, 160))
+    }
+
+    @Test
+    fun calledOffBeforeMarkDoesNotRecreateItsResumeRecord() {
+        val part = File(catalogue.dir, SongFetch.partName("tr-1.flac"))
+        val meta = File(catalogue.dir, SongFetch.metaName("tr-1.flac"))
+        var calledOff = false
+        val fetch = fetcher(calledOff = { calledOff })
+        try {
+            fetch.fetch(song, SavedForm(0, "flac"), url()) { got, _ ->
+                if (got >= 128 * 1024) {
+                    // Same order as a small removal while a transfer is live: mark the song
+                    // called off, cancel the fetch, and unlink its part files before attempt()
+                    // unwinds into catch (IOException) -> mark().
+                    calledOff = true
+                    fetch.cancel()
+                    assertTrue(part.delete())
+                    assertTrue(meta.delete())
+                }
+            }
+            fail("cancelled")
+        } catch (_: Cancelled) {
+        }
+        assertFalse(catalogue.has(song.id))
+        assertFalse(part.exists())
+        assertFalse("a called-off fetch must not recreate its resume record", meta.exists())
     }
 }
