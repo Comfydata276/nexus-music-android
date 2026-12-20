@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -307,7 +308,10 @@ internal fun StatsPage(
     val empty = if (held && viewOverride == null) null else statsEmpty(status, view, period)
 
     val matchDispatcher = LocalStatsMatchDispatcher.current
-    val matches by produceState(StatsMatches(), scope, period, library, view, matchDispatcher) {
+    val matches by produceState(
+        StatsMatches(), scope, period, library, view?.sections, view?.legacyOverview,
+        (view?.starts ?: 0L) > 0L, viewOverride != null, matchDispatcher,
+    ) {
         if (scope == null || library == null || view == null || view.starts <= 0L) {
             value = StatsMatches()
             return@produceState
@@ -409,6 +413,19 @@ internal fun StatsPage(
         }
     }
 
+    // These are starts, independent of the recap recording switch. Keep the
+    // reading above lazy disposal. A new read resets all charts, a month turn
+    // changes only the day range inside rememberHabitReadings.
+    val charts = view?.takeIf { it.starts > 0L }?.habits.orEmpty()
+    val readings = key(
+        route, scope, period, activeScreen?.owner, activeScreen?.source, activeScreen?.generation, activeScreen?.range,
+    ) {
+        charts.mapIndexed { index, chart -> key(index) { rememberHabitReadings(chart) } }
+    }
+    val onMonth: (String) -> Unit = { token ->
+        if (viewOverride == null && activeScreen != null) nexus?.listening?.chooseMonth(activeScreen, token)
+    }
+
     val onRefresh: () -> Unit = {
         if (nexus != null && scope != null && online && capable && !held && !refreshing) {
             refreshing = true
@@ -466,6 +483,16 @@ internal fun StatsPage(
                     if (view.firstSong != null) {
                         item(key = "first-song") { FirstSongLine(view.firstSong) }
                     }
+                }
+                charts.forEachIndexed { index, chart ->
+                    item(key = "habit/$index", contentType = "habit") {
+                        HabitChartCard(chart, onMonth, readings = readings[index])
+                    }
+                }
+                if (view != null && view.habitsNote.isNotBlank()) {
+                    item(key = "habits-note") { HabitsNote(view.habitsNote) }
+                }
+                if (view != null && view.starts > 0L) {
                     for (section in view.sections) {
                         when (section) {
                             is StatsSection.Shelf -> {

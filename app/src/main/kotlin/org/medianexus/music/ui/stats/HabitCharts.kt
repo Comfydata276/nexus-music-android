@@ -17,11 +17,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -78,10 +83,10 @@ internal fun HabitChartCard(
             )
         }
         if (chart.scale.isNotBlank()) BasicText(chart.scale, style = Theme.type.caption.copy(color = Theme.colors.muted))
-        if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
-        if (chart.bars.isNotEmpty()) {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                // Readings follow the time axis even when the surrounding page is RTL.
+        // Month controls and readings follow the time axis even when the page is RTL.
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            if (chart.previous != null || chart.next != null) MonthButtonRow(chart.previous, chart.next, onMonth)
+            if (chart.bars.isNotEmpty()) {
                 HabitPlot(chart.bars, readings.currentPage) { readings.requestScrollToPage(it) }
                 HabitTicks(chart.bars)
                 HabitReadings(chart.bars, readings)
@@ -99,12 +104,27 @@ private class LabelMemo(var text: String)
 
 @Composable
 private fun MonthButtonRow(previous: MonthLink?, next: MonthLink?, onMonth: (String) -> Unit) {
+    val back = remember { FocusRequester() }
+    val forward = remember { FocusRequester() }
+    val focused = remember { mutableStateOf<FocusRequester?>(null) }
+    fun target(button: FocusRequester) = Modifier.focusRequester(button).onFocusChanged {
+        if (it.isFocused) focused.value = button else if (focused.value === button) focused.value = null
+    }
+    // Capture keyboard focus before the old node is removed. A touch turn
+    // without keyboard focus leaves traversal to the range's live region.
+    val transfer = when {
+        previous == null && focused.value === back -> forward
+        next == null && focused.value === forward -> back
+        else -> null
+    }
+    LaunchedEffect(previous != null, next != null) { transfer?.requestFocus() }
+
     val prevMemo = remember { LabelMemo("Previous month") }.apply { if (previous != null) text = previous.label }
     val nextMemo = remember { LabelMemo("Next month") }.apply { if (next != null) text = next.label }
     Layout(
         content = {
-            if (previous != null) MonthLinkButton(previous, onMonth) else MonthLinkMeasureSlot(prevMemo.text)
-            if (next != null) MonthLinkButton(next, onMonth) else MonthLinkMeasureSlot(nextMemo.text)
+            if (previous != null) MonthLinkButton(previous, onMonth, target(back)) else MonthLinkMeasureSlot(prevMemo.text)
+            if (next != null) MonthLinkButton(next, onMonth, target(forward)) else MonthLinkMeasureSlot(nextMemo.text)
         },
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
     ) { measurables, constraints ->
@@ -138,10 +158,10 @@ private fun MonthLinkMeasureSlot(label: String) {
 }
 
 @Composable
-private fun MonthLinkButton(link: MonthLink, onMonth: (String) -> Unit) {
+private fun MonthLinkButton(link: MonthLink, onMonth: (String) -> Unit, modifier: Modifier) {
     val shape = RoundedCornerShape(Theme.dimens.radius)
     Box(
-        Modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
+        modifier.defaultMinSize(minWidth = Theme.dimens.touch, minHeight = Theme.dimens.touch)
             .clip(shape).background(Theme.colors.raised).border(1.dp, Theme.colors.line, shape)
             .clickable(role = Role.Button, onClick = { onMonth(link.token) }).padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,

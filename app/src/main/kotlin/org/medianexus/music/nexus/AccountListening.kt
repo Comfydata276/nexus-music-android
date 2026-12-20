@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -574,6 +575,34 @@ internal class AccountListening(
         out?.let { dispatchEffects(it) }
     }
 
+    /** The label and token belong to the exact screen that supplied this callback.
+     * Native consumes its offer once, even before the new projection reaches Compose. */
+    fun chooseMonth(shown: StatsScreenState, token: String) {
+        val out = synchronized(routeLock) {
+            if (stopped || !activeVisible || activeOwner != shown.owner || activeSource != shown.source ||
+                activeGeneration != shown.generation || activePeriod != shown.period || screenState.value != shown
+            ) return
+            val days = shown.view?.habits?.firstOrNull() ?: return
+            if (token != days.previous?.token && token != days.next?.token) return
+            checkProjection(shown, token)
+        }
+        out?.let { dispatchEffects(it) }
+    }
+
+    private fun checkProjection(screen: StatsScreenState, token: String? = null): JsonObject? = safe {
+        nativeStats(if (token == null) "current" else "month") {
+            attachFields(this)
+            put("owner", screen.owner)
+            put("source", screen.source)
+            put("generation", screen.generation)
+            put("sequence", screen.sequence)
+            put("revision", screen.revision)
+            put("browse", screen.browse)
+            if (token != null) put("token", token)
+            put("live", calendar().live(checkNotNull(screen.period)))
+        }
+    }
+
     fun calendarChanged() { boundary() }
 
     fun appBackgrounded() { hide() }
@@ -672,7 +701,8 @@ internal class AccountListening(
                         val gen = effect["generation"]?.jsonPrimitive?.longOrNull ?: continue
                         val seq = effect["sequence"]?.jsonPrimitive?.longOrNull ?: continue
                         val status = effect["status"]?.jsonPrimitive?.contentOrNull ?: continue
-                        handleShow(owner, source, gen, seq, status)
+                        val browse = effect["browse"]?.jsonPrimitive?.longOrNull ?: continue
+                        handleShow(owner, source, gen, seq, browse, status)
                     }
                 }
                 "failure" -> {
@@ -893,7 +923,7 @@ internal class AccountListening(
         val cands: StatsCandidates,
     )
 
-    private fun handleShow(owner: Long, source: Long, generation: Long, sequence: Long, status: String) {
+    private fun handleShow(owner: Long, source: Long, generation: Long, sequence: Long, browse: Long, status: String) {
         val snap = synchronized(routeLock) {
             if (!activeVisible || activeOwner != owner || activeSource != source || activeGeneration != generation || sequence < activeSequence) {
                 return@synchronized null
@@ -927,7 +957,7 @@ internal class AccountListening(
                     put("generation", generation)
                     put("sequence", sequence)
                     put("revision", rev)
-                    put("browse", 0L)
+                    put("browse", browse)
                     put("artists", buildJsonArray {
                         for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
                     })
@@ -944,13 +974,19 @@ internal class AccountListening(
             } ?: return@launch
             dispatchEffects(projected)
             val proj = projected["projection"] as? JsonObject ?: return@launch
-            val projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
-            val projWords = proj["words"]?.jsonPrimitive?.contentOrNull
+            if (proj["browse"]?.jsonPrimitive?.longOrNull != browse) return@launch
+            var projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
+            var projWords = proj["words"]?.jsonPrimitive?.contentOrNull
             val projPeriod = proj["period"]?.jsonPrimitive?.intOrNull ?: period
             val legacyOverview = proj["legacy_overview"]?.jsonPrimitive?.booleanOrNull == true
-            val view = (proj["view"] as? JsonObject)?.let { StatsView.fromCoreJson(it, legacyOverview) }
+            val view = try {
+                (proj["view"] as? JsonObject)?.let { StatsView.fromCoreJson(it, legacyOverview) }
+            } catch (_: SerializationException) {
+                projStatus = "error"
+                projWords = StatsWords["unavailable"]
+                null
+            }
             val range = proj["range"] as? JsonObject
-            val browse = proj["browse"]?.jsonPrimitive?.longOrNull ?: 0L
 
             val firstMs = view?.firstMs ?: synchronized(routeLock) {
                 rememberedFirstMs?.takeIf { it.first == scope }?.second
@@ -988,24 +1024,16 @@ internal class AccountListening(
                 }
             }
 
-            // Final current guard immediately before publishing to UI state.
-            val guard = safe {
-                nativeStats("current") {
-                    attachFields(this)
-                    put("owner", owner)
-                    put("source", source)
-                    put("generation", generation)
-                    put("sequence", sequence)
-                    put("revision", rev)
-                    put("browse", browse)
-                    put("live", calendar().live(projPeriod))
-                }
-            } ?: return@launch
-            dispatchEffects(guard)
-            if (guard["allowed"]?.jsonPrimitive?.booleanOrNull != true) return@launch
-
-            val publish = {
-                synchronized(routeLock) {
+            val next = StatsScreenState(
+                owner = owner, source = source, generation = generation, sequence = sequence,
+                revision = rev, browse = browse, scope = scope, period = projPeriod,
+                status = projStatus, words = projWords, view = view, filters = filterChips,
+                firstMs = firstMs, range = range,
+            )
+            fun publish() {
+                // Accept the links and their screen together with respect to a month tap.
+                // The native call returns effects, which we dispatch after unlocking.
+                val guard = synchronized(routeLock) {
                     if (
                         !activeVisible ||
                         activeOwner != owner ||
@@ -1016,29 +1044,29 @@ internal class AccountListening(
                         activePeriod != projPeriod ||
                         activeCandidatesRev != rev ||
                         sequence < activeSequence
-                    ) return@synchronized
-                    activeSequence = sequence
-                    if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
-                    screenState.value = StatsScreenState(
-                        owner = owner,
-                        source = source,
-                        generation = generation,
-                        sequence = sequence,
-                        revision = rev,
-                        browse = browse,
-                        scope = scope,
-                        period = projPeriod,
-                        status = projStatus,
-                        words = projWords,
-                        view = view,
-                        filters = filterChips,
-                        firstMs = firstMs,
-                        range = range,
-                    )
+                    ) return
+                    val result = checkProjection(next) ?: return
+                    if (result["allowed"]?.jsonPrimitive?.booleanOrNull == true && currentScope() == scope) {
+                        activeSequence = sequence
+                        if (scope != null && view?.firstMs != null) rememberedFirstMs = scope to view.firstMs
+                        screenState.value = next
+                    }
+                    result
                 }
+                dispatchEffects(guard)
             }
             val hook = aroundPublishForTests
-            if (hook != null) hook(owner, source, generation, sequence, rev, projStatus, publish) else publish()
+            if (hook == null) {
+                publish()
+            } else {
+                // The barrier must be able to pause an approved result while a newer
+                // result publishes. Never wait on it under routeLock.
+                val preflight = checkProjection(next) ?: return@launch
+                dispatchEffects(preflight)
+                if (preflight["allowed"]?.jsonPrimitive?.booleanOrNull == true) {
+                    hook(owner, source, generation, sequence, rev, projStatus, ::publish)
+                }
+            }
         }
     }
 

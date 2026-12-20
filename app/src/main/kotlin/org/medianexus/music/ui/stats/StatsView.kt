@@ -1,11 +1,11 @@
 package org.medianexus.music.ui.stats
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.longOrNull
 import org.medianexus.music.nexus.ListeningOverview
 import org.medianexus.music.nexus.StatsWords
@@ -70,9 +70,9 @@ internal data class StatsView(
     val about: String = "",
     val empty: String = "",
     val sections: List<StatsSection> = emptyList(),
-    /** Reserved for PHONE-S6: decoded verbatim from core's `StatsView.habits`. */
+    /** Decoded verbatim from core's `StatsView.habits`. */
     val habits: List<HabitChart> = emptyList(),
-    /** Reserved for PHONE-S6: decoded verbatim from core's `StatsView.habits_note` (kept even when `starts == 0`). */
+    /** Decoded verbatim from core's `StatsView.habits_note` (kept even when `starts == 0`). */
     val habitsNote: String = "",
     /** True only for legacy `/events/overview` responses that keep today's existing four-figure
      *  sizing untouched. */
@@ -98,10 +98,11 @@ internal data class StatsView(
         get() = sections.any { it is StatsSection.Shelf && it.kind == CardKind.PLAYLIST && it.rows.isNotEmpty() }
 
     companion object {
+        private val chartJson = Json { ignoreUnknownKeys = true }
         val empty = StatsView(starts = 0, firstMs = null, figures = emptyList(), legacyOverview = true)
 
         /** Decodes core's serialized `lookback::StatsView` JSON verbatim, including 2-element
-         *  figure arrays, ready-to-place first-song runs, separate `key`/`open_id`, and S6-reserved
+         *  figure arrays, ready-to-place first-song runs, separate `key`/`open_id`, and
          *  `habits` / `habits_note` (retained even when `starts == 0`). */
         fun fromCoreJson(view: JsonObject, legacyOverview: Boolean = false): StatsView {
             val starts = (view["starts"] as? JsonPrimitive)?.longOrNull ?: 0L
@@ -164,33 +165,8 @@ internal data class StatsView(
                     else -> null
                 }
             }
-            val habits = (view["habits"] as? JsonArray).orEmpty().mapNotNull { chartEl ->
-                val chart = chartEl as? JsonObject ?: return@mapNotNull null
-                fun monthLink(el: kotlinx.serialization.json.JsonElement?): MonthLink? {
-                    val obj = el as? JsonObject ?: return null
-                    val label = (obj["label"] as? JsonPrimitive)?.contentOrNull ?: return null
-                    val token = (obj["token"] as? JsonPrimitive)?.contentOrNull ?: return null
-                    return MonthLink(label, token)
-                }
-                val bars = (chart["bars"] as? JsonArray).orEmpty().mapNotNull { barEl ->
-                    val bar = barEl as? JsonObject ?: return@mapNotNull null
-                    HabitBar(
-                        tick = (bar["tick"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                        text = (bar["text"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                        height = (bar["height"] as? JsonPrimitive)?.intOrNull ?: 0,
-                        today = (bar["today"] as? JsonPrimitive)?.booleanOrNull ?: false,
-                    )
-                }
-                HabitChart(
-                    title = (chart["title"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                    range = (chart["range"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                    scale = (chart["scale"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                    previous = monthLink(chart["previous"]),
-                    next = monthLink(chart["next"]),
-                    bars = bars,
-                )
-            }
-            val habitsNote = (view["habits_note"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            // Missing charts are valid on overview servers. A chart without bars is malformed.
+            val charts = chartJson.decodeFromJsonElement<HabitsView>(view)
             return StatsView(
                 starts = starts,
                 firstMs = firstMs,
@@ -200,8 +176,8 @@ internal data class StatsView(
                 about = about,
                 empty = emptyText,
                 sections = sections,
-                habits = habits,
-                habitsNote = habitsNote,
+                habits = charts.habits,
+                habitsNote = charts.habitsNote,
                 legacyOverview = legacyOverview,
             )
         }

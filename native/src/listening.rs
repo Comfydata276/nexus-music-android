@@ -521,23 +521,38 @@ enum StatsStep {
         check_published: bool,
         live: Option<LiveRoute>,
     },
-    Current {
-        machine: u64,
-        owner: u64,
-        source: u64,
-        generation: u64,
-        sequence: u64,
-        revision: u64,
-        #[serde(default)]
-        browse: u64,
-        #[serde(default)]
-        offline_here: bool,
-        #[serde(default)]
-        published_scope: Option<AppScopeWire>,
-        #[serde(default)]
-        check_published: bool,
-        live: Option<LiveRoute>,
+    Current(ProjectionCheck),
+    Month {
+        #[serde(flatten)]
+        check: ProjectionCheck,
+        token: String,
     },
+}
+
+#[derive(Deserialize)]
+struct ProjectionCheck {
+    machine: u64,
+    owner: u64,
+    source: u64,
+    generation: u64,
+    sequence: u64,
+    revision: u64,
+    #[serde(default)]
+    browse: u64,
+    #[serde(default)]
+    offline_here: bool,
+    #[serde(default)]
+    published_scope: Option<AppScopeWire>,
+    #[serde(default)]
+    check_published: bool,
+    live: Option<LiveRoute>,
+}
+
+struct MonthLinks {
+    version: Version,
+    revision: u64,
+    browse: u64,
+    tokens: Vec<String>,
 }
 
 struct RetainedAttempt {
@@ -579,12 +594,12 @@ struct OwnerState {
     closed: bool,
     version: Version,
     candidates_rev: u64,
-    /// Reserved for PHONE-S6: local month browsing ordering ticket.
+    // Local to one visible read. A newer first-song or library projection can be in
+    // progress while the user is still looking at the previously published links.
     browse: u64,
-    /// Reserved for PHONE-S6: selected month token (None in PHONE-S5).
     month: Option<String>,
-    /// Accepted calendar sample for the current generation (S6 reservation: captures `today`
-    /// from the exact same clock sample as `Want`).
+    projected: Option<MonthLinks>,
+    displayed: Option<MonthLinks>,
     calendar: Option<AcceptedCalendar>,
     attempts: HashMap<(u64, u64), RetainedAttempt>,
     active_timer: Option<u64>,
@@ -592,42 +607,40 @@ struct OwnerState {
 }
 
 impl OwnerState {
+    fn reset_browse(&mut self) {
+        self.browse = 0;
+        self.month = None;
+        self.projected = None;
+        self.displayed = None;
+    }
+
     fn sync_calendar(&mut self, sample: Option<&ParsedLive>) {
-        match self.queue.selected() {
-            None => {
-                self.calendar = None;
-                self.month = None;
-                self.browse = 0;
-            }
-            Some(want) => {
-                let (page, period, span, query) = match want.page() {
-                    Page::Stats { period, span, query } => ("stats", Some(period), Some(span), query),
-                    Page::December(query) => ("december", None, None, Some(query)),
-                };
-                if let Some(parsed) = sample {
-                    let changed = self.calendar.as_ref().is_none_or(|old| {
-                        old.today != parsed.today
-                            || old.offset_min != parsed.offset_min
-                            || old.page != page
-                            || old.period != period
-                            || old.span != span
-                            || old.query != query
-                    });
-                    if changed {
-                        self.calendar = Some(AcceptedCalendar {
-                            today: parsed.today,
-                            offset_min: parsed.offset_min,
-                            page,
-                            period,
-                            span,
-                            query,
-                        });
-                        self.month = None;
-                        self.browse = 0;
-                    }
-                }
-            }
+        // Every change to the full Want, including scope, day or offset, starts a
+        // generation. A late worker's sample must never replace its calendar.
+        if self.version.generation != self.queue.generation() || self.queue.selected().is_none() {
+            self.calendar = None;
+            self.reset_browse();
         }
+        let Some(want) = self.queue.selected() else { return };
+        let Some(parsed) = sample.filter(|s| s.want == Some(want)) else { return };
+        let (page, period, span, query) = match want.page() {
+            Page::Stats { period, span, query } => ("stats", Some(period), Some(span), query),
+            Page::December(query) => ("december", None, None, Some(query)),
+        };
+        self.calendar = Some(AcceptedCalendar {
+            today: parsed.today, offset_min: parsed.offset_min, page, period, span, query,
+        });
+    }
+
+    fn show(&self) -> Option<Value> {
+        let (status, _) = self.queue.view(self.version)?;
+        Some(json!({
+            "kind": "show",
+            "generation": self.version.generation,
+            "sequence": self.version.sequence,
+            "browse": self.browse,
+            "status": status_name(status),
+        }))
     }
 
     fn is_drained(&self) -> bool {
@@ -829,14 +842,7 @@ fn collect_effects_into(
     }
     if let Some(version) = effects.show {
         state.version = version;
-        if let Some((status, _)) = state.queue.view(version) {
-            out.push(json!({
-                "kind": "show",
-                "generation": version.generation,
-                "sequence": version.sequence,
-                "status": status_name(status),
-            }));
-        }
+        out.extend(state.show());
     }
     if let Some((rule, reason)) = effects.failure {
         if state.log_gate.should_log(rule, &reason) {
@@ -1117,6 +1123,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 let source = reg.alloc_source()?;
                 drop(reg);
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.reset_browse();
                 state.active_source = Some(source);
                 state.attached_once = false;
                 state.saw_route_event = true;
@@ -1527,17 +1534,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 return Ok(envelope(owner.id, active_response_source(&state, source), current_gen, Vec::new()));
             }
             state.candidates_rev = revision;
-            let version = state.version;
-            let effects = if let Some((status, _)) = state.queue.view(version) {
-                vec![json!({
-                    "kind": "show",
-                    "generation": version.generation,
-                    "sequence": version.sequence,
-                    "status": status_name(status),
-                })]
-            } else {
-                Vec::new()
-            };
+            let effects = state.show().into_iter().collect();
             let current_gen = state.queue.generation();
             Ok(envelope(owner.id, source, current_gen, effects))
         }
@@ -1567,6 +1564,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     return Ok(json!({"owner": owner.id, "source": source, "generation": current_gen, "effects": effects, "projection": Value::Null}));
                 };
                 let cal = state.calendar.clone();
+                let mut tokens = Vec::new();
                 let (page, period, chips, filters, view_json, legacy_overview) = match (cal.as_ref(), data) {
                     (Some(c), Some(Data::Stats(stats_data))) if c.page == "stats" => {
                         let period = c.period.unwrap_or(0);
@@ -1591,6 +1589,9 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                             lookback::StatsData::Overview(_) => None,
                         };
                         let projected = lookback::project_stats(period, stats_data, &candidates, habit_cal);
+                        if let Some(days) = projected.habits.first() {
+                            tokens.extend(days.previous.iter().chain(&days.next).map(|link| link.token.clone()));
+                        }
                         let is_legacy = matches!(stats_data, lookback::StatsData::Overview(_));
                         let chips = stats_chips(period);
                         let filters = sample.map(|p| stats_filter_chips(period, None, &p.now)).unwrap_or_default();
@@ -1604,6 +1605,7 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                     }
                     _ => (None, None, Vec::new(), Vec::new(), Value::Null, false),
                 };
+                state.projected = Some(MonthLinks { version: target, revision, browse, tokens });
                 Ok(json!({
                     "owner": owner.id,
                     "source": source,
@@ -1674,34 +1676,66 @@ pub(crate) fn stats_step_json(input: Value) -> Result<Value, String> {
                 }))
             })
         }
-        StatsStep::Current { machine, owner: owner_id, source, generation, sequence, revision, browse, offline_here, published_scope, check_published, live } => {
-            with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
-                let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
-                    return Ok(envelope_allowed(owner_id, source, 0, false, Vec::new()));
-                };
-                let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.active_source != Some(source) || state.hidden || state.closed {
-                    let current_gen = state.queue.generation();
-                    return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
-                }
-                let parsed = resolve_live(owner.account, snap.access, live.as_ref());
-                let (sample, fresh) = match &parsed {
-                    Ok(Some(p)) => (Some(p), p.want),
-                    Ok(None) | Err(()) => (None, None),
-                };
-                let boundary_eff = state.queue.boundary(generation, fresh);
-                let effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
-                let current_gen = state.queue.generation();
-                let target = Version { generation, sequence };
-                let allowed = current_gen == generation
-                    && state.version == target
-                    && state.candidates_rev == revision
-                    && state.browse == browse
-                    && state.queue.view(target).is_some();
-                Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
-            })
-        }
+        StatsStep::Current(check) => check_projection(check, None),
+        StatsStep::Month { check, token } => check_projection(check, Some(token)),
     }
+}
+
+// Both publication and a tap re-sample access under the same machine and owner
+// locks. A turn consumes only the published offer and reuses the latest answer.
+fn check_projection(check: ProjectionCheck, month: Option<String>) -> Result<Value, String> {
+    let ProjectionCheck {
+        machine, owner: owner_id, source, generation, sequence, revision, browse,
+        offline_here, published_scope, check_published, live,
+    } = check;
+    with_machine_access(machine, offline_here, published_scope.as_ref(), check_published, |snap| {
+        let Some(owner) = registry().lock().unwrap_or_else(|e| e.into_inner()).lookup(owner_id) else {
+            return Ok(envelope_allowed(owner_id, source, 0, false, Vec::new()));
+        };
+        let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_source != Some(source) || state.hidden || state.closed {
+            let current_gen = state.queue.generation();
+            return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
+        }
+        let parsed = resolve_live(owner.account, snap.access, live.as_ref());
+        let (sample, fresh) = match &parsed {
+            Ok(Some(p)) => (Some(p), p.want),
+            Ok(None) | Err(()) => (None, None),
+        };
+        let boundary_eff = state.queue.boundary(generation, fresh);
+        let mut effects = collect_effects(&mut state, boundary_eff, sample, fresh, 0, &[]);
+        let current_gen = state.queue.generation();
+        let target = Version { generation, sequence };
+        let matches = |links: &MonthLinks| {
+            links.version == target && links.revision == revision && links.browse == browse
+        };
+        let allowed = if current_gen != generation || state.browse != browse {
+            false
+        } else if let Some(token) = month {
+            if fresh.is_some() && fresh == state.queue.selected()
+                && state.displayed.as_ref().is_some_and(|links| matches(links) && links.tokens.contains(&token))
+            {
+                state.displayed = None;
+                state.projected = None;
+                state.month = Some(token);
+                state.browse += 1;
+                effects.extend(state.show());
+                true
+            } else {
+                false
+            }
+        } else if state.version == target && state.candidates_rev == revision
+            && state.queue.view(target).is_some()
+        {
+            if state.projected.as_ref().is_some_and(matches) {
+                state.displayed = state.projected.take();
+            }
+            true
+        } else {
+            false
+        };
+        Ok(envelope_allowed(owner.id, source, current_gen, allowed, effects))
+    })
 }
 
 #[unsafe(no_mangle)]
