@@ -377,13 +377,6 @@ class Likes(
                 else -> found.copy(songs = listOf(song) + found.songs)
             }
         }
-        // Once kept, it no longer needs to head the list, unless a later tap is still to go,
-        // or the like is only held: the server's own list, which doesn't have it yet, may
-        // replace the kept one before the like is delivered.
-        synchronized(lock) {
-            val item = Item(StarTarget.SONG, id)
-            if (liked && item !in unsent && item !in waiting()) justLiked.remove(id)
-        }
     }
 
     private fun shown(item: Item): Boolean = wanted[item] ?: waiting()[item] ?: when (item.target) {
