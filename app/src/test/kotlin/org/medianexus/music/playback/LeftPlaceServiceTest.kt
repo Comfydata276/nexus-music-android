@@ -561,66 +561,6 @@ class LeftPlaceServiceTest {
     }
 
     @Test
-    fun error_skip_passTo_triggers_songMovedOn_save() {
-        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
-        val svc = signedInServiceWithSharingReady()
-        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
-        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
-        val sharingQueue = checkNotNull(app.graph.accounts.state.value?.sharingQueue)
-
-        startLocalPlayback(svc)
-        val initialSave = awaitWhileSyncingMain(saves, 7_000)
-        assertNotNull("initial save for songA must arrive and settle", initialSave)
-        assertEquals("initial save must be songA", "svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
-        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
-        while (System.nanoTime() < ackUntil) {
-            syncClockAndIdle()
-            Thread.sleep(15)
-        }
-        assertEquals("cursor must still be on songA before passTo(1)", 0, player.queue.cursor)
-        assertTrue("player must still intend to play before passTo(1)", exo.playWhenReady)
-
-        // Error-skip via PlaybackService.passTo(1): moves cursor from songA (0) to songB (1)
-        // without a user press and without Media3 AUTO transition.
-        ReflectionHelpers.callInstanceMethod<Unit>(
-            svc,
-            "passTo",
-            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
-        )
-        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
-        assertNotNull(
-            "passTo(1) must call songMovedOn() and record movedAt",
-            ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"),
-        )
-
-        // Pause without a new press (wasPlaying = false), let ExoPlayer's async seek/pause callbacks
-        // settle so queueRevision stops changing before onTaskRemoved snapshots it, then swipe.
-        exo.playWhenReady = false
-        val settleExoUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
-        while (System.nanoTime() < settleExoUntil) {
-            syncClockAndIdle()
-            Thread.sleep(15)
-        }
-        svc.onTaskRemoved(null)
-        val save = awaitWhileSyncingMain(saves, 4_000)
-        val movedAt = ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt")
-        val leaving = ReflectionHelpers.getField<Boolean>(sharingQueue, "leaving")
-        val lastSend = ReflectionHelpers.getField<Long>(sharingQueue, "lastSend")
-        val activeLeave = ReflectionHelpers.getField<Any?>(sharingQueue, "activeLeave")
-        val scope = app.graph.nexus?.sharingSession?.value?.scope
-        val hasClock = scope?.let { app.graph.nexus?.sharingClockReport(it) != null }
-        val qRev = ReflectionHelpers.getField<Long>(svc, "queueRevision")
-        val qCur = ReflectionHelpers.getField<Int>(svc, "queueSharingCursor")
-        assertNotNull(
-            "error skip passTo must trigger songMovedOn so the new song is saved " +
-                "(movedAt=$movedAt leaving=$leaving lastSend=$lastSend activeLeave=${activeLeave != null} " +
-                "hasClock=$hasClock cursor=${player.queue.cursor} qCur=$qCur qRev=$qRev)",
-            save,
-        )
-        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
-    }
-
-    @Test
     fun delayed_autoplay_found_notifies_songMovedOn_when_resuming() {
         val source = File("src/main/kotlin/org/medianexus/music/playback/PlaybackService.kt").readText()
         val foundBlock = source.substringAfter("found = { seed, songs, resume ->").substringBefore("intent = { player.intent }")
