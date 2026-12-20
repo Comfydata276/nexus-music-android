@@ -85,11 +85,14 @@ import org.robolectric.util.ReflectionHelpers
 class LeftPlaceServiceTest {
     class TestAutoProvider : ContentProvider() {
         override fun onCreate() = true
-        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, order: String?): Cursor? =
-            when (val type = answer) {
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, args: Array<out String>?, order: String?): Cursor? {
+            queryStarted?.add(Unit)
+            holdQuery?.await(15, TimeUnit.SECONDS)
+            return when (val type = answer) {
                 null -> null
                 else -> MatrixCursor(arrayOf("CarConnectionState")).apply { addRow(arrayOf<Any>(type)) }
             }
+        }
         override fun getType(uri: Uri): String? = null
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null
         override fun delete(uri: Uri, selection: String?, args: Array<out String>?) = 0
@@ -97,6 +100,8 @@ class LeftPlaceServiceTest {
 
         companion object {
             @Volatile var answer: Any? = CarPresence.NOT_CONNECTED
+            @Volatile var holdQuery: CountDownLatch? = null
+            @Volatile var queryStarted: LinkedBlockingQueue<Unit>? = null
         }
     }
 
@@ -251,6 +256,9 @@ class LeftPlaceServiceTest {
     fun stopAll() {
         try {
             holdSave?.countDown()
+            TestAutoProvider.holdQuery?.countDown()
+            TestAutoProvider.holdQuery = null
+            TestAutoProvider.queryStarted = null
             TestAutoProvider.answer = CarPresence.NOT_CONNECTED
             app.graph.car.controllersGone()
             service?.let { runCatching { it.onDestroy() } }
@@ -1317,6 +1325,78 @@ class LeftPlaceServiceTest {
             "a non-car controller connecting during the swipe wait must not prevent stopSelf",
             shadowOf(svc).isStoppedBySelf,
         )
+    }
+
+    @Test
+    fun projection_with_controller_gap_at_onTaskRemoved_carries_on_without_pausing_or_stopping() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(CarPresence.PROJECTION)
+        assertTrue("CarPresence must report PROJECTION before swipe", app.graph.car.state.value.connected)
+        val svc = signedInServiceWithSharingReady()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        startLocalPlayback(svc)
+        assertTrue("no car controller listed during gap at swipe", session.connectedControllers.isEmpty())
+
+        svc.onTaskRemoved(null)
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+
+        assertTrue("active PROJECTION at onTaskRemoved must keep playback running across controller gap", exo.playWhenReady)
+        assertFalse("active PROJECTION at onTaskRemoved must not stop service", shadowOf(svc).isStoppedBySelf)
+        assertNull("no leaving save when carInCharge() at onTaskRemoved", saves.poll())
+    }
+
+    @Test
+    fun aa_connect_with_in_flight_provider_read_holds_swipe_stop_until_answer_arrives() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(CarPresence.NOT_CONNECTED)
+        val svc = signedInServiceWithSharingReady()
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        // Hold the fresh CarPresence provider read triggered by AA connecting so CarPresence.state
+        // is still NOT_CONNECTED when the 2.5 s swipe-stop boundary fires.
+        val readStarted = LinkedBlockingQueue<Unit>()
+        val readGate = CountDownLatch(1)
+        TestAutoProvider.queryStarted = readStarted
+        TestAutoProvider.holdQuery = readGate
+        TestAutoProvider.answer = CarPresence.PROJECTION
+        attachCarController(svc, callOnConnect = true)
+        assertNotNull("fresh CarPresence read must be in flight", readStarted.poll(4, TimeUnit.SECONDS))
+        assertFalse("CarPresence state is still NOT_CONNECTED while fresh read is held", app.graph.car.state.value.connected)
+
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        try {
+            assertFalse(
+                "pending swipe stop must wait for an in-flight fresh CarPresence read after AA connects",
+                shadowOf(svc).isStoppedBySelf,
+            )
+        } finally {
+            readGate.countDown()
+            TestAutoProvider.holdQuery = null
+            TestAutoProvider.queryStarted = null
+        }
+
+        // Fresh read resolves to PROJECTION -> still alive; unplugging to NOT_CONNECTED stops it.
+        waitForCar("PROJECTION after fresh read completes") { app.graph.car.state.value.connected }
+        assertFalse("service remains alive once fresh read confirms PROJECTION", shadowOf(svc).isStoppedBySelf)
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        val stopUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < stopUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertTrue("confirmed NOT_CONNECTED after fresh read stops paused service", shadowOf(svc).isStoppedBySelf)
     }
 
     @Test
