@@ -6,6 +6,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -128,6 +130,114 @@ class RecordingTest {
         assertFalse("an On said before the Off does not lift it", recorder.recaps(scope))
         assertTrue(switchOn(6))
         assertTrue("an On said after it does", recorder.recaps(scope))
+    }
+
+    private fun switchRecap(recorder: NexusRecording, scope: JournalScope, kind: String, turn: Long): Boolean {
+        val receipt = LinkedBlockingQueue<Boolean>()
+        recorder.recapEffect(recordingEvent(kind, buildJsonObject {
+            put("account", scope.account)
+            put("life", scope.life)
+        }), events::add, turn, receipt::add)
+        return receipt.poll(8, TimeUnit.SECONDS) ?: error("No receipt")
+    }
+
+    /** The ids in this life's recap journal (every row, pending or not: core's read). */
+    private fun recapIds(recorder: NexusRecording, scope: JournalScope): List<String> {
+        val receipt = LinkedBlockingQueue<Boolean>()
+        recorder.recapEffect(recordingEvent("read", buildJsonObject {
+            put("read", 77)
+            put("account", scope.account)
+            put("life", scope.life)
+            put("from_sequence", 0)
+            put("max_events", 500)
+            put("max_bytes", 512 * 1024)
+        }), events::add, receipt::add)
+        assertEquals(true, receipt.poll(8, TimeUnit.SECONDS))
+        return waitFor("recap_read") { it["read"] == JsonPrimitive(77) }["rows"]!!.jsonArray
+            .map { it.jsonObject.getValue("id").jsonPrimitive.content }
+    }
+
+    /** Which journal on disk holds this id: "ordinary", "recap", both or neither. Read once the
+     *  writer has written it (a read queued behind it on the writer comes first). */
+    private fun heldIn(recorder: NexusRecording, root: File, scope: JournalScope, id: EventId): Set<String> {
+        recapIds(recorder, scope)
+        fun holds(dir: String) = File(root, dir).walkTopDown().filter { it.isFile }.any { id.wire() in it.readText(Charsets.ISO_8859_1) }
+        return setOfNotNull("ordinary".takeIf { holds("nexus-listening") }, "recap".takeIf { holds("listening-recap") })
+    }
+
+    /** PHONE-SEARCH-OFF: what counts is when the search happened. One begun while recording is Off
+     *  is written in the ordinary journal only, though an On has been applied before it finishes. */
+    @Test fun aSearchBegunWhileOffAndFinishedAfterAnOnIsOrdinaryOnly() {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        recorder.offSaid(listOf(scope), 2)
+        assertTrue(switchRecap(recorder, scope, "switch_off", 2))
+        val search = requireNotNull(recorder.search("words while off", scope.person))
+        assertTrue(switchRecap(recorder, scope, "switch_on", 3))
+        assertTrue("on again before the search finishes", recorder.recaps(scope))
+        recorder.found(search, 4)
+        assertEquals(setOf("ordinary"), heldIn(recorder, folder.root, scope, search.id))
+    }
+
+    /** The same when the search does not finish but is let go (the page left, the app sent to the
+     *  background: its `finally` reports it), and the writer then stops. */
+    @Test fun aSearchBegunWhileOffAndLetGoAfterAnOnIsOrdinaryOnly() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        recorder.offSaid(listOf(scope), 2)
+        assertTrue(switchRecap(recorder, scope, "switch_off", 2))
+        val begun = CompletableDeferred<SearchObservation>()
+        val page = launch(kotlinx.coroutines.Dispatchers.Default) {
+            val search = requireNotNull(recorder.search("let go while off", scope.person, requests = true))
+            begun.complete(search)
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                recorder.found(search, 0)
+            }
+        }
+        val search = withTimeout(8_000) { begun.await() }
+        assertTrue(switchRecap(recorder, scope, "switch_on", 3))
+        assertTrue(recorder.recaps(scope))
+        page.cancel()
+        page.join()
+        assertEquals(setOf("ordinary"), heldIn(recorder, folder.root, scope, search.id))
+        recorder.publish(null, RecordingConsent.NONE, events::add)
+    }
+
+    /** A later start where only the off marker on disk says Off (no Off said in this run): a search
+     *  begun then and finished after an On is ordinary only. */
+    @Test fun aSearchBegunUnderAStoredOffAtALaterStartIsOrdinaryOnly() {
+        val first = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(first, 1)
+        assertTrue(switchRecap(first, scope, "switch_on", 1))
+        assertTrue(switchRecap(first, scope, "switch_off", 2))
+        val later = folder.newFolder("later")
+        folder.root.listFiles()!!.filter { it.name != "later" }.forEach { it.copyRecursively(File(later, it.name)) }
+        val offs = later.walkTopDown().filter { it.name == "off.json" }.toList()
+        assertEquals("the off marker on disk: $offs", 1, offs.size)
+        events.clear()
+        val recorder = NexusRecording(later, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        assertEquals(scope, publish(recorder, 1))
+        assertTrue("the read waits behind the activation", recapIds(recorder, scope).isEmpty())
+        assertFalse(recorder.recaps(scope))
+        val search = requireNotNull(recorder.search("words under a stored off", scope.person))
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        assertTrue(recorder.recaps(scope))
+        recorder.found(search, 2)
+        assertEquals(setOf("ordinary"), heldIn(recorder, later, scope, search.id))
+    }
+
+    /** The control: a search begun and finished while On is in the recap form, as before. */
+    @Test fun aSearchBegunAndFinishedWhileOnIsInTheRecapForm() {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        val search = requireNotNull(recorder.search("words while on", scope.person))
+        recorder.found(search, 3)
+        assertEquals(setOf("recap"), heldIn(recorder, folder.root, scope, search.id))
     }
 
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
