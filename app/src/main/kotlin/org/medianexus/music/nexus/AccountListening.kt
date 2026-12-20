@@ -279,6 +279,9 @@ internal class AccountListening(
 
     @Volatile internal var clockNowForTests: (() -> Instant)? = null
     @Volatile internal var zoneNowForTests: (() -> ZoneId)? = null
+    @Volatile internal var aroundEntryPublishForTests: ((DecemberEntryState, () -> Unit) -> Unit)? = null
+    @Volatile internal var beforeProjectForTests: ((page: String, generation: Long, proceed: () -> Unit) -> Unit)? = null
+    @Volatile internal var aroundDispatchForTests: ((JsonObject, () -> Unit) -> Unit)? = null
 
     private fun calendar(): StatsCalendar = StatsCalendar(
         clockNowForTests?.invoke() ?: clockNow(),
@@ -360,7 +363,9 @@ internal class AccountListening(
             note = res["note"]?.jsonPrimitive?.contentOrNull,
             nextBoundaryMs = res["next_boundary_ms"]?.jsonPrimitive?.longOrNull,
         )
-        decemberEntryFlow.value = next
+        val publish = { decemberEntryFlow.value = next }
+        val hook = aroundEntryPublishForTests
+        if (hook != null) hook(next, publish) else publish()
         return next
     }
 
@@ -979,7 +984,10 @@ internal class AccountListening(
                 put("live", live ?: JsonNull)
             }
         }
-        if (out != null) dispatchEffects(out)
+        if (out != null) {
+            val hook = aroundDispatchForTests
+            if (hook != null) hook(out) { dispatchEffects(out) } else dispatchEffects(out)
+        }
     }
 
     private data class ShowSnapshot(
@@ -1020,31 +1028,37 @@ internal class AccountListening(
         workers.launch(Dispatchers.Default) {
             val cal = calendar()
             val live = if (page == "december") cal.liveDecember(false) else cal.live(period!!)
-            val projected = safe {
-                nativeStats("project") {
-                    attachFields(this)
-                    put("owner", owner)
-                    put("source", source)
-                    put("generation", generation)
-                    put("sequence", sequence)
-                    put("revision", rev)
-                    put("browse", 0L)
-                    put("artists", buildJsonArray {
-                        for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("albums", buildJsonArray {
-                        for ((id, title, artist) in cands.albums) add(buildJsonObject {
-                            put("id", id); put("title", title); put("artist", artist)
+            var projected: JsonObject? = null
+            val callProject = {
+                projected = safe {
+                    nativeStats("project") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("sequence", sequence)
+                        put("revision", rev)
+                        put("browse", 0L)
+                        put("artists", buildJsonArray {
+                            for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
                         })
-                    })
-                    put("playlists", buildJsonArray {
-                        for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("live", live)
+                        put("albums", buildJsonArray {
+                            for ((id, title, artist) in cands.albums) add(buildJsonObject {
+                                put("id", id); put("title", title); put("artist", artist)
+                            })
+                        })
+                        put("playlists", buildJsonArray {
+                            for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
+                        })
+                        put("live", live)
+                    }
                 }
-            } ?: return@launch
-            dispatchEffects(projected)
-            val proj = projected["projection"] as? JsonObject ?: return@launch
+            }
+            val projectHook = beforeProjectForTests
+            if (projectHook != null) projectHook(page, generation, callProject) else callProject()
+            val projectedOut = projected ?: return@launch
+            dispatchEffects(projectedOut)
+            val proj = projectedOut["projection"] as? JsonObject ?: return@launch
             val projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
             val projWords = proj["words"]?.jsonPrimitive?.contentOrNull
             val projPeriod = if (page == "december") null else (proj["period"]?.jsonPrimitive?.intOrNull ?: period!!)

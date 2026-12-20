@@ -2972,4 +2972,102 @@ mod tests {
         let _ = stats_step_json(json!({"step": "close", "owner": o2, "source": s2})).unwrap();
         let _ = (&guard, &guard2, &g_not, &g_nolb);
     }
+
+    #[test]
+    fn december_visit_survives_stale_stats_project_filters_current_and_driver_done() {
+        use nexus_core::nexus::events::recap;
+        const NOON_MS: i64 = 1_798_855_200_000; // 2027-01-02 12:00:00 +10:00
+        let (guard, backend, account, _) = signed_in_december_machine(506, true, true, recap::Recording::On);
+        let machine = guard.0;
+        let att = stats_step_json(json!({"step": "attach", "machine": machine})).unwrap();
+        let owner = att["owner"].as_u64().unwrap();
+        let src = att["source"].as_u64().unwrap();
+
+        let live_stats = json!({
+            "page": "stats", "utc_ms": NOON_MS, "offset_min": 600,
+            "period": 0, "span": {"from_ms": 1_798_812_000_000i64, "before_ms": 1_798_898_400_000i64},
+        });
+        let live_open = live_december(NOON_MS, 600, true);
+        let live_keep = live_december(NOON_MS, 600, false);
+
+        // Open Stats on the shared owner (gen 1) and leave its summary call in flight.
+        let stats_open = stats_step_json(json!({
+            "step": "want", "machine": machine, "owner": owner, "source": src, "live": live_stats,
+        })).unwrap();
+        let stats_gen = stats_open["generation"].as_u64().unwrap();
+        let stats_prep = stats_open["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").unwrap().clone();
+
+        // Tap December on the same owner/source: binds the visit at gen 2.
+        let dec_open = stats_step_json(json!({
+            "step": "restore", "machine": machine, "owner": owner, "source": src, "live": live_open,
+        })).unwrap();
+        let dec_gen = dec_open["generation"].as_u64().unwrap();
+        assert_eq!(dec_open["selected"], true, "december open selected: {dec_open}");
+        assert!(dec_gen > stats_gen);
+
+        // Stale Stats project / projection_filters / current / driver_done from gen 1 arrive
+        // after December bound its visit. None of them may wipe december_visit.
+        let stale_proj = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_stats,
+        })).unwrap();
+        assert!(stale_proj["projection"].is_null(), "stale stats project must not project: {stale_proj}");
+        assert_eq!(stale_proj["selected"], true, "stale stats project must not clear selection: {stale_proj}");
+
+        let stale_filters = stats_step_json(json!({
+            "step": "projection_filters", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "first_ms": 1_000, "first_local_ms": 1_000, "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_filters["allowed"], false);
+
+        let stale_curr = stats_step_json(json!({
+            "step": "current", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "sequence": 0, "revision": 0, "browse": 0,
+            "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_curr["allowed"], false);
+        assert_eq!(stale_curr["selected"], true);
+
+        let stale_done = stats_step_json(json!({
+            "step": "driver_done", "machine": machine, "owner": owner, "source": src,
+            "generation": stats_gen, "call": stats_prep["call"], "attempt": stats_prep["attempt"],
+            "now_ms": 100, "transport": "stopped", "live": live_stats,
+        })).unwrap();
+        assert_eq!(stale_done["selected"], true, "draining old stats call must keep December selected: {stale_done}");
+        let dec_prep = stale_done["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").expect("december summary prepared after stats drained").clone();
+        assert_eq!(dec_prep["generation"], dec_gen);
+
+        // Current December admission (opening_visit=false) MUST still match the bound visit!
+        let adm = stats_step_json(json!({
+            "step": "admit", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "call": dec_prep["call"], "attempt": dec_prep["attempt"],
+            "now_ms": 110, "live": live_keep,
+        })).unwrap();
+        assert_eq!(adm["allowed"], true, "stale Stats work must not wipe december_visit: {adm}");
+        assert_eq!(adm["selected"], true, "december selection must survive stale Stats work: {adm}");
+
+        // Complete the December read and verify it projects ready cleanly.
+        let (st_sum, bd_sum) = done_reply!(backend, account, 7, StatsPage { starts: 2, recent: vec![], next: None, account_revision: None });
+        let after_sum = deliver_granted_reply(machine, owner, src, &dec_prep, 901, 120, Ok((st_sum, bd_sum)), &live_keep);
+        let lb_prep = after_sum["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "prepare").expect("lookback prepared").clone();
+        let (st_lb, bd_lb) = done_reply!(backend, account, 7, sample_december_lookback(2, false, 0, 0, 0));
+        let lb_done = deliver_granted_reply(machine, owner, src, &lb_prep, 902, 130, Ok((st_lb, bd_lb)), &live_keep);
+        let ready_show = lb_done["effects"].as_array().unwrap().iter()
+            .find(|e| e["kind"] == "show" && e["status"] == "ready").expect("december ready show");
+        let proj = stats_step_json(json!({
+            "step": "project", "machine": machine, "owner": owner, "source": src,
+            "generation": dec_gen, "sequence": ready_show["sequence"], "revision": 0, "browse": 0,
+            "artists": [], "albums": [], "playlists": [], "live": live_keep,
+        })).unwrap();
+        assert_eq!(proj["projection"]["status"], "ready");
+        assert_eq!(proj["projection"]["view"]["status"], "ready");
+
+        let _ = stats_step_json(json!({"step": "close", "owner": owner, "source": src})).unwrap();
+        drop(guard);
+    }
 }
