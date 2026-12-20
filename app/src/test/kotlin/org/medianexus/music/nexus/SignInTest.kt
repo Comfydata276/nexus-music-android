@@ -865,9 +865,13 @@ class SignInTest {
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         until { graph.recording.scope() }
         val spent = java.util.concurrent.atomic.AtomicBoolean()
+        val reconcileStatsArrived = CountDownLatch(1)
         standIn.answer = { request ->
             when (request.url.encodedPath) {
-                "/nexus/api/events/stats" -> standIn.feature("stats", life = if (spent.get()) 2 else 1)
+                "/nexus/api/events/stats" -> {
+                    if (spent.get()) reconcileStatsArrived.countDown()
+                    standIn.feature("stats", life = if (spent.get()) 2 else 1)
+                }
                 "/nexus/api/grant" -> standIn.feature("granted")
                 "/nexus/api/delete-listening-data" -> {
                     check(spent.compareAndSet(false, true))
@@ -880,7 +884,11 @@ class SignInTest {
         // and reads the stats itself (the line's clock running, as on a phone): the life moved,
         // so it was done. Before C61 this said nothing useful and a second press found it
         // "already deleted"; now the first press ends done, and nothing is sent twice.
-        val deleted = clockRunning { nexus.listening.delete(scope, PASSWORD) }
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        val began = System.nanoTime()
+        val deleted = clockRunning(after = reconcileStatsArrived) { nexus.listening.delete(scope, PASSWORD) }
+        val tookMs = (System.nanoTime() - began) / 1_000_000
+        println("SignInTest.aCutDeletionAnswerIsReconciledByCore: ${tookMs} ms -> $deleted")
         assertEquals("2", ((deleted as ListeningResult.Done).value.life).toString())
         assertTrue(spent.get())
         until { Unit.takeIf { account.recentlyPlayed.state.value.isEmpty() && !history.exists() && !damaged.exists() } }
