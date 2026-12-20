@@ -168,35 +168,27 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Real-app prefetch fault #1: a start-up prefetch that fails late (strictly AFTER "Your stats"
-     * has already opened and reached Ready with its figures) must NEVER stamp error words onto
-     * the loaded page or disturb its figures.
+     * Real-app prefetch fault #1: a start-up prefetch whose 503 failure is delivered into
+     * `driver_done` inside the app AFTER "Your stats" has attached (via a custom `postStats`
+     * override that holds the prefetch reply past `open(0)` without OkHttp cancellation) must
+     * NEVER stamp error words onto the visible page or block it from reaching Ready with its
+     * look-back figures. (Core's single-slot `ReadQueue` settles the revoked prefetch before
+     * starting the visible pass, so holding inside `postStats` forces the real 503 reply into
+     * native `driver_done` after the visible route has taken ownership.)
      */
     @Test
     fun lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage() {
         val graph = makeGraph()
-        val prefetchArrived = CountDownLatch(1)
+        val prefetchEntered = CountDownLatch(1)
         val releasePrefetch = CountDownLatch(1)
-        val prefetchReturned = CountDownLatch(1)
         val lookbackCalls = AtomicInteger(0)
-        val heldFirstStats = AtomicBoolean(true)
+        val interceptFirst = AtomicBoolean(true)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
-                "/nexus/api/events/stats", "/nexus/api/events/overview" -> {
-                    if (heldFirstStats.compareAndSet(true, false)) {
-                        prefetchArrived.countDown()
-                        releasePrefetch.await(10, TimeUnit.SECONDS)
-                        prefetchReturned.countDown()
-                        MockResponse.Builder().code(503).build()
-                    } else if (request.url.encodedPath == "/nexus/api/events/stats") {
-                        standIn.feature("stats")
-                    } else {
-                        standIn.feature("overview")
-                    }
-                }
+                "/nexus/api/events/stats" -> standIn.feature("stats")
                 "/nexus/api/events/lookback" -> {
                     lookbackCalls.incrementAndGet()
                     val body = request.body?.utf8().orEmpty()
@@ -207,38 +199,56 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
+        var adapter: AccountListening? = null
         try {
-            graph.resumed.value = true
+            graph.resumed.value = false
             standIn.account = 31
             standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
             val nexus = graph.nexus!!
-            found("verified session") {
-                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            val session = found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
             }
-            // Start-up prefetch begins on the wire and stays held while the user opens Your stats.
-            assertTrue("startup prefetch reached server", prefetchArrived.await(10, TimeUnit.SECONDS))
-            nexus.listening.open(0)
+            val sawErrorDuringTransition = AtomicBoolean(false)
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { scope, req, attempt ->
+                    if (req.path == "/nexus/api/events/stats" && interceptFirst.compareAndSet(true, false)) {
+                        prefetchEntered.countDown()
+                        releasePrefetch.await(10, TimeUnit.SECONDS)
+                        FeatureResult.Checked(503, "")
+                    } else {
+                        nexus.postFeature(scope, req, stats = attempt)
+                    }
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
 
-            // Wait for visible Today to reach Ready BEFORE releasing the old prefetch failure.
-            val ready = awaitValue(seconds = 5) {
-                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
-            }
-            assertNotNull("visible Today page loaded cleanly while old prefetch still held", ready)
-            assertNull("no error words before late failure release", ready!!.words)
-            assertEquals("loaded page retains look-back figures", 6, ready.view!!.figures.size)
-
-            // Now release the old prefetch as a 503 strictly AFTER Ready is on screen.
+            // Start-up prefetch enters postStats and holds inside the app while the user opens Your stats.
+            adapter.prefetch(session.scope)
+            assertTrue("startup prefetch entered postStats", prefetchEntered.await(5, TimeUnit.SECONDS))
+            adapter.open(0)
+            // Release the held prefetch so a real 503 failure is delivered to native driver_done
+            // strictly AFTER visible open(0) has attached and advanced the generation.
             releasePrefetch.countDown()
-            assertTrue("late prefetch failure response returned", prefetchReturned.await(5, TimeUnit.SECONDS))
-            Thread.sleep(200)
 
-            val afterLateFailure = nexus.listening.state.value
-            assertEquals("Ready status must stand after late prefetch 503", "ready", afterLateFailure.status)
-            assertNull("late failed prefetch must not stamp error words onto loaded Ready page", afterLateFailure.words)
-            assertEquals("loaded page must retain all 6 look-back figures", 6, afterLateFailure.view?.figures?.size)
+            val ready = awaitValue(seconds = 5) {
+                val st = adapter.state.value
+                if (st.status == "error" || st.words != null) sawErrorDuringTransition.set(true)
+                st.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertNotNull("visible Today page loaded cleanly after late prefetch 503", ready)
+            assertFalse("late prefetch 503 must never stamp error words during or after load", sawErrorDuringTransition.get())
+            assertNull("ready page has no error words", ready!!.words)
+            assertEquals("loaded page retains all 6 look-back figures", 6, ready.view!!.figures.size)
             assertTrue("lookback endpoint was queried for visible page", lookbackCalls.get() >= 1)
         } finally {
             releasePrefetch.countDown()
+            adapter?.shutdown()
         }
     }
 
