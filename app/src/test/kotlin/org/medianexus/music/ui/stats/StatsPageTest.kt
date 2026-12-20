@@ -31,6 +31,7 @@ import java.io.File
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
@@ -467,16 +468,33 @@ class StatsPageTest {
             val list = nodes(root)
             list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
         }
-        // Fail the next refresh and trigger explicit refresh: cached figures stay, and error replaces partial cap notice (matching Windows src/pages.rs:32-34).
+        val listening = fixture.ui.graph.nexus!!.listening
+        val beforeRefresh = listening.state.value
+        assertEquals("initial state must be ready before forced refresh", "ready", beforeRefresh.status)
+        assertEquals("initial state must be period 0", 0, beforeRefresh.period)
+
+        // Fail the next refresh (empty 503 -> Invalid -> stopped -> StatsWords["unreachable"]) and
+        // trigger explicit refresh: cached figures stay, and error replaces partial cap notice
+        // (matching Windows src/pages.rs:32-34).
         fixture.failNext.set(true)
-        fixture.ui.graph.nexus!!.listening.refresh(force = true)
+        listening.refresh(force = true)
+        found("newer same-period error state with cached view") {
+            settle(controller.get(), 100)
+            listening.state.value.takeIf { s ->
+                s.period == beforeRefresh.period &&
+                    (s.generation > beforeRefresh.generation || (s.generation == beforeRefresh.generation && s.sequence > beforeRefresh.sequence)) &&
+                    s.status == "error" &&
+                    s.words == StatsWords["unreachable"] &&
+                    s.view != null
+            }
+        }
         val all = found("refresh error replaces partial cap notice above figures") {
             settle(controller.get(), 100)
             val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
             val list = nodes(root)
-            list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
+            list.takeIf { it.any { n -> StatsWords["unreachable"] in words(n) } }
         }
-        val error = all.first { StatsWords["unavailable"] in words(it) }
+        val error = all.first { StatsWords["unreachable"] in words(it) }
         val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
         assertTrue("error notice sits above figures", error.boundsInRoot.bottom <= figures.boundsInRoot.top)
         assertFalse("partial cap note is hidden while refresh error stands", all.any { "Showing the latest 32,000" in words(it) })
@@ -692,12 +710,17 @@ class StatsPageTest {
 
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controllers += controller
-        val coverRequests = CopyOnWriteArrayList<String>()
+        val coverRequests = CopyOnWriteArrayList<CoverArt>()
+        val artistPreviewStarted = CompletableDeferred<Unit>()
         val loader = ImageLoader.Builder(controller.get()).allowHardware(false).diskCache(null).components {
             add(Fetcher.Factory<CoverArt> { art, _, _ ->
-                coverRequests += art.id
+                coverRequests += art
+                if (art.id == "cov-art-1" && art.preview) artistPreviewStarted.complete(Unit)
                 object : Fetcher {
                     override suspend fun fetch(): FetchResult {
+                        // Hold the artist primary fetch until its local preview has started so
+                        // the preview + primary request list before the play is deterministic.
+                        if (art.id == "cov-art-1" && !art.preview) artistPreviewStarted.await()
                         val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
                         bitmap.eraseColor(Color.BLUE)
                         return ImageFetchResult(bitmap.asImage(), isSampled = false, dataSource = DataSource.MEMORY)
@@ -717,7 +740,7 @@ class StatsPageTest {
                 }
             }
             var lastDiag = ""
-            found("initial matched song with heart, duration, playing highlight, and album", diag = { lastDiag }) {
+            found("initial matched song with heart, duration, playing highlight, album, and covers", diag = { lastDiag }) {
                 settle(controller.get(), 100)
                 drainMatches()
                 settle(controller.get(), 100)
@@ -728,8 +751,12 @@ class StatsPageTest {
                 val playing = song?.config?.getOrNull(SemanticsProperties.StateDescription) == "Playing"
                 val album = list.firstOrNull { "Harbour Lights" in words(it) && "7 starts • Lantern Crew" in words(it) }
                 val albumReady = album?.config?.getOrNull(SemanticsActions.OnClick) != null
-                lastDiag = "song=${song != null} liked=$liked playing=$playing album=${album != null} albumReady=$albumReady covers=$coverRequests queued=${queued.size} words=${list.map(::words).filter(String::isNotBlank)}"
-                Unit.takeIf { song != null && liked && playing && albumReady }
+                val primariesStarted = coverRequests.any { it.id == "cov-song-1" && !it.preview } &&
+                    coverRequests.any { it.id == "cov-alb-1" && !it.preview } &&
+                    coverRequests.any { it.id == "cov-art-1" && !it.preview }
+                val artistPreviewReady = coverRequests.any { it.id == "cov-art-1" && it.preview }
+                lastDiag = "song=${song != null} liked=$liked playing=$playing album=${album != null} albumReady=$albumReady primaries=$primariesStarted artistPreview=$artistPreviewReady covers=$coverRequests queued=${queued.size} words=${list.map(::words).filter(String::isNotBlank)}"
+                Unit.takeIf { song != null && liked && playing && albumReady && primariesStarted && artistPreviewReady }
             }
             settle(controller.get(), 100)
             val requestsBeforePlay = coverRequests.toList()
@@ -788,6 +815,7 @@ class StatsPageTest {
             assertEquals("Playing", songAfter.config.getOrNull(SemanticsProperties.StateDescription))
             assertEquals("covers must stay steady with no re-fetch after rematch", requestsBeforePlay, coverRequests.toList())
         } finally {
+            artistPreviewStarted.complete(Unit)
             SingletonImageLoader.reset()
         }
     }
