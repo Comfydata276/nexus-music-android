@@ -233,9 +233,10 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
     ): Boolean {
         val shape = savedShape ?: return false
         if (token == 0L || token != savedToken) return false
-        return writePlace(QueuePlace(shape, cursor, position, stamp, taken, sharingClaim, savedSharingEpoch), sharingClaim != savedSharingClaim).also { kept ->
+        val claim = if (taken == null) sharingClaim else null
+        return writePlace(QueuePlace(shape, cursor, position, stamp, taken, claim, savedSharingEpoch), claim != savedSharingClaim).also { kept ->
             if (kept) {
-                savedSharingClaim = sharingClaim
+                savedSharingClaim = claim
                 if (ask != 0L) written = ask
             }
         }

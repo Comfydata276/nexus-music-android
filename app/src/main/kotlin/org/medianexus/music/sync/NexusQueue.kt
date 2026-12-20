@@ -408,12 +408,12 @@ internal class NexusQueue(
         }
         val claim = if (latest != null && savedPress !== latest) {
             if (leavingAttempt != null && !stillValid(leavingAttempt)) return
-            if (state == null || localChoice !== choiceOfQueue) return
+            if (state == null || localChoice !== choiceOfQueue || !HostFence.allows(choiceOfQueue.fence)) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending, generation)
             if (!step.keepSharing(state.here, state.state.revision, next) {
-                    localAllowed() && localChoice === choiceOfQueue && (leavingAttempt == null || stillValid(leavingAttempt))
+                    HostFence.allows(choiceOfQueue.fence) && localAllowed() && localChoice === choiceOfQueue && (leavingAttempt == null || stillValid(leavingAttempt))
                 }
             ) {
                 if (!leavingSave && localChoice === choiceOfQueue && step.here === state.here) later(100)

@@ -1990,7 +1990,7 @@ class PlaybackService : MediaLibraryService() {
         override fun sharingStill(revision: Long, cursor: Int): Boolean = revision == queueRevision && cursor == queueSharingCursor
 
         override fun keepSharing(revision: Long, claim: SavedSharingClaim): Boolean {
-            if (sharingState()?.revision != revision) return false
+            if (sharingState()?.revision != revision || queueTaken != null) return false
             queueSharingClaim = claim
             save()
             return true
