@@ -131,12 +131,16 @@ internal class NexusRecording(
         val scope = scopeFor(person) ?: return null
         val id = journal.takeId() ?: return null
         val at = wall()
-        return SearchObservation(scope, id, words, requests, at, recapTime(at))
+        // What counts is when it happened: begun while this account does not record in the recap
+        // form here (Off said or on disk, or the form not known yet), it is ordinary for good,
+        // whatever the form when it finishes.
+        return SearchObservation(scope, id, words, requests, at, recapTime(at), ordinary = !recaps(scope))
     }
 
     fun found(search: SearchObservation?, count: Int) {
         if (search != null) {
-            journal.offer(Captured(search.scope, search.id, search.at, Listening.Search(search.words, count, search.requests), search.local))
+            journal.offer(Captured(search.scope, search.id, search.at, Listening.Search(search.words, count, search.requests), search.local,
+                ordinary = search.ordinary))
         }
     }
 
@@ -181,6 +185,8 @@ internal class NexusRecording(
 
 internal data class SearchObservation(val scope: JournalScope, val id: EventId, val words: String, val requests: Boolean, val at: Long,
     val local: RecapTime = RecapTime.unknown,
+    /** Begun without recording in the recap form: never written in it. */
+    val ordinary: Boolean = false,
 ) {
     override fun toString() = "Search(${id.wire()})"
 }
@@ -230,6 +236,8 @@ internal data class EventId(private val high: Long, private val low: Long) {
 
 internal data class Captured(val scope: JournalScope, val id: EventId, val at: Long, val data: Listening,
     val local: RecapTime = RecapTime.unknown,
+    /** Decided when it happened: the ordinary journal only, whatever the form at its write. */
+    val ordinary: Boolean = false,
 ) {
     override fun toString() = "${data.javaClass.simpleName}(${id.wire()})"
 
@@ -774,12 +782,14 @@ internal class ListeningJournal(
         var first = 0
         while (first < records.size) {
             val scope = records[first].scope
+            val ordinary = records[first].ordinary
             var end = first + 1
-            while (end < records.size && records[end].scope == scope) end++
+            while (end < records.size && records[end].scope == scope && records[end].ordinary == ordinary) end++
             val group = records.subList(first, end)
             first = end
             val switched = when {
                 !recapEnabled -> false
+                ordinary -> false
                 offHeld(scope) -> false
                 scope == active -> (recapScope == scope).takeIf { formKnown }
                 else -> readRecapSwitch(scope)
