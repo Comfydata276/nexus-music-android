@@ -37,6 +37,9 @@ enum Action {
     RecapAppend { scope: Scope, records: Vec<Capture> },
     RecapContinuation { scope: Scope, song_id: String },
     RecapRecent { scope: Scope },
+    /// RECENT-OFFLINE-OFF: Recently played for a life that does not record in the recap form
+    /// here, read only (`through`: as far as the shipped writer has made its rows visible).
+    RecapRecentRead { scope: Scope, through: u64 },
     RecapChange { effect: Change, active: Option<Scope>, now: u64 },
     RecapRead { account: Account, life: u64, from_sequence: u64, max_events: usize, max_bytes: usize },
     RecapAction { scope: Scope, press: Press, actions: Vec<ActionSpec>, claim: bool, now: u64 },
@@ -784,6 +787,11 @@ impl Writer {
     }
 }
 
+/// RECENT-OFFLINE-OFF (shape for the tests): the shipped journal alone, as before.
+fn recent_read(legacy: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
+    journal::recent(legacy, scope, through)
+}
+
 /// The newest life of every account on this phone except `active`'s. A folder that
 /// cannot be read is counted in `faults` and passed over.
 fn other_lanes(root: &Path, active: &Account, faults: &mut u64) -> Vec<Scope> {
@@ -1005,6 +1013,10 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
     if matches!(action, Action::RecapWords {}) {
         return Ok(json!(nexus_core::nexus::account::Notice::RECAP_TEXT));
     }
+    // RECENT-OFFLINE-OFF: a read only, before any writer, form choice or retried Off.
+    if let Action::RecapRecentRead { scope, through } = &action {
+        return recent_read(&root, scope, *through);
+    }
     if let Action::RecapSwitched { scope } = &action {
         return Ok(json!(choose_form(&root.with_file_name(recap::JOURNAL_DIRECTORY), scope, false)?));
     }
@@ -1022,7 +1034,7 @@ pub(super) fn call(request: Request) -> io::Result<Value> {
         if !writers.contains_key(&root) { writers.insert(root.clone(), Writer::open(root.clone())?); }
         let writer = writers.get_mut(&root).ok_or_else(|| invalid(()))?;
         match action {
-            Action::RecapWords {} | Action::RecapSwitched { .. } => unreachable!(),
+            Action::RecapWords {} | Action::RecapSwitched { .. } | Action::RecapRecentRead { .. } => unreachable!(),
             Action::RecapActivate { scope, now, local, .. } => {
                 if !writer.switch(&scope, false)? {
                     return Ok(json!({"switched": false, "waiting": writer.report(&scope, now)?}));

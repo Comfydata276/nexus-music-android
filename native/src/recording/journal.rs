@@ -829,7 +829,7 @@ fn read_events(root: &Path, scope: &Scope, from: u64, limit: usize, bytes: usize
     to_value(batch)
 }
 
-fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
+pub(super) fn recent(root: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
     let state = load(root)?;
     if state.accounts.get(&scope.account.key()?).map(|a| a.life) != Some(scope.life) {
         return Ok(json!([]));

@@ -256,6 +256,92 @@ class RecordingTest {
         assertEquals(setOf("ordinary"), heldIn(recorder, folder.root, scope, search.id))
     }
 
+    private fun songs(starts: JsonArray?): List<String>? =
+        starts?.map { it.jsonObject.getValue("song").jsonPrimitive.content }
+
+    /** Every file under the recording folders, byte for byte. */
+    private fun onDisk(): Map<String, String> = folder.root.walkTopDown().filter { it.isFile }
+        .associate { it.relativeTo(folder.root).path to java.util.Base64.getEncoder().encodeToString(it.readBytes()) }
+
+    /** Recently played, asked until it says `expected` (the shipped writer makes a row visible
+     *  just after it takes it) or 8 s pass. */
+    private suspend fun recentUntil(recorder: NexusRecording, scope: JournalScope, expected: List<String>): List<String>? {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (true) {
+            val found = songs(withTimeout(8_000) { recorder.recent(scope) })
+            if (found == expected || System.nanoTime() > until) return found
+            Thread.sleep(100)
+        }
+    }
+
+    /** Song "one" started with the recap form on, then Off, then song "two" in the ordinary form. */
+    private fun playedAcrossAnOff(recorder: NexusRecording, scope: JournalScope): Pair<EventId, EventId> {
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        assertTrue(recorder.recaps(scope))
+        val one = requireNotNull(recorder.capture(Listening.Start(Song(id = "one"), PlayOrigin.from(""),
+            PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+        waitFor("recap_waiting") { it["pending"] == JsonPrimitive(1) }
+        now.addAndGet(20_000)
+        recorder.offSaid(listOf(scope), 2)
+        assertTrue(switchRecap(recorder, scope, "switch_off", 2))
+        assertFalse(recorder.recaps(scope))
+        val two = requireNotNull(recorder.capture(Listening.Start(Song(id = "two"), PlayOrigin.from(""),
+            PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+        return one to two
+    }
+
+    /** RECENT-OFFLINE-OFF: after Switch off, Recently played read from the phone keeps the play
+     *  recorded before the Off beside the one after it. */
+    @Test fun recentlyPlayedAfterAnOffKeepsThePlaysFromBeforeIt() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        playedAcrossAnOff(recorder, scope)
+        assertEquals(listOf("two", "one"), recentUntil(recorder, scope, listOf("two", "one")))
+    }
+
+    /** RECENT-OFFLINE-OFF, choice B: while Off a restored queue looks only in the ordinary
+     *  journal, as before. A play from before the Off that has ended (a real Stop after the Off,
+     *  in the ordinary journal) does not come back. */
+    @Test fun aPlayFromBeforeTheOffThatEndedIsNotContinuedWhileOff() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        assertTrue(switchRecap(recorder, scope, "switch_on", 1))
+        val one = requireNotNull(recorder.capture(Listening.Start(Song(id = "one"), PlayOrigin.from(""),
+            PlayBegan.HERE, PlaySound.STREAM, 0), scope))
+        waitFor("recap_waiting") { it["pending"] == JsonPrimitive(1) }
+        recorder.offSaid(listOf(scope), 2)
+        assertTrue(switchRecap(recorder, scope, "switch_off", 2))
+        requireNotNull(recorder.capture(Listening.Stop(one, 2000, null, 1800, StopReason.NEXT), scope))
+        assertNull(withTimeout(8_000) { recorder.continuation(scope, "one") })
+    }
+
+    /** RECENT-OFFLINE-OFF: reading Recently played while Off writes nothing. The files are
+     *  taken once the writer has settled and before the very first query: both journals, the
+     *  off marker and the absent switch file are byte for byte the same after three reads. */
+    @Test fun readingRecentlyPlayedWhileOffWritesNothing() = runBlocking {
+        val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
+        val scope = publish(recorder, 1)
+        val (_, two) = playedAcrossAnOff(recorder, scope)
+        // No query yet: wait for the play after the Off in the shipped journal, then for the
+        // files to stop changing.
+        val settled = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        var before = onDisk()
+        while (true) {
+            Thread.sleep(300)
+            val again = onDisk()
+            val held = File(folder.root, "nexus-listening").walkTopDown().filter { it.isFile }.any { two.wire() in it.readText() }
+            if (held && again == before) break
+            assertTrue("the files did not settle", System.nanoTime() < settled)
+            before = again
+        }
+        val recap = before.keys.filter { it.startsWith("listening-recap") }
+        assertTrue("the off marker is on disk: $recap", recap.any { it.endsWith("off.json") })
+        assertFalse("no switch file: $recap", recap.any { it.endsWith("switch.json") })
+        repeat(3) { assertEquals(listOf("two", "one"), songs(withTimeout(8_000) { recorder.recent(scope) })) }
+        Thread.sleep(500)
+        assertEquals(before, onDisk())
+    }
+
     @Test fun republishingTheSameLifeDoesNotRecoverAnOpenPlayOnTheWriter() = runBlocking {
         val recorder = NexusRecording(folder.root, "0.9.9", now::get, recapEnabled = true, reportSpeedForTests = reportSpeed)
         val scope = publish(recorder, 1)

@@ -2,13 +2,15 @@
 //! the recap journal directory holds: the switch file, the off marker beside it (core's Switch
 //! off and on), and a recap file of the life. Rows journalled before an off are still offered,
 //! read and settled once, whatever the form.
-use super::{TestRoot, invalid, recap};
+use super::{TestRoot, invalid, journal, recap};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 const START: &str = "01010101010101010101010101010101";
 const STOP: &str = "03030303030303030303030303030303";
 const BACKEND: &str = "02020202020202020202020202020202";
+const SECOND: &str = "06060606060606060606060606060606";
+const THIRD: &str = "07070707070707070707070707070707";
 const NOW: u64 = 1_800_000_000_000;
 
 fn account() -> Value {
@@ -215,4 +217,146 @@ fn a_switch_for_an_older_life_than_the_journals_is_not_kept() {
     assert!(!directory(&root, 1).join("switch.json").exists());
     assert!(!directory(&root, 2).join("off.json").exists());
     assert!(switched(&root, 2));
+}
+
+/// The shipped writer, as the phone's own journal calls it.
+fn legacy(root: &TestRoot, body: Value) -> Value {
+    let mut object = body.as_object().unwrap().clone();
+    object.insert("root".to_owned(), json!(root.0.join("nexus-listening")));
+    journal::call(serde_json::from_value(Value::Object(object)).unwrap()).unwrap()
+}
+
+/// A play started in the ordinary form: the shipped writer's `through` after it (its sequence).
+fn ordinary_start(root: &TestRoot, life: u64, id: &str, song: &str, at: u64) -> u64 {
+    legacy(root, json!({"activate": {"scope": scope(life), "now": at}}));
+    let mut capture = start();
+    capture["scope"] = scope(life);
+    capture["id"] = json!(id);
+    capture["at"] = json!(at);
+    capture["data"]["start"]["song_id"] = json!(song);
+    let answer = legacy(root, json!({"append": {"active": scope(life), "records": [capture], "lost": 0, "now": at}}));
+    answer["through"].as_u64().unwrap_or_else(|| panic!("{answer}"))
+}
+
+/// The songs of Recently played while not recording in the recap form, newest first, as the
+/// phone's reader asks for them.
+fn recent_read(root: &TestRoot, life: u64, through: u64) -> Vec<Value> {
+    let starts = request(root, json!({"recap_recent_read": {"scope": scope(life), "through": through}})).unwrap();
+    starts.as_array().unwrap_or_else(|| panic!("{starts}")).iter().map(|start| start["song"].clone()).collect()
+}
+
+/// Every file under the phone's folders, byte for byte.
+fn files(root: &TestRoot) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(folder: &std::path::Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(folder) else { return; };
+        for entry in entries.map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, found) } else { found.insert(path.clone(), fs::read(&path).unwrap()); }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(&root.0, &mut found);
+    found
+}
+
+/// RECENT-OFFLINE-OFF: a play recorded in the recap form before an Off stays in Recently played
+/// after it, beside the plays after it, at a later start.
+#[test]
+fn recently_played_while_off_keeps_the_plays_from_before_the_off_at_a_later_start() {
+    let root = TestRoot::new();
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start(), stop()]).unwrap();
+    switch(&root, false, 1, 1);
+    let through = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
+    later(|| assert_eq!(recent_read(&root, 1, through), vec![json!("track-two"), json!("track-one")]));
+}
+
+/// The same in the run that switched off.
+#[test]
+fn recently_played_while_off_in_the_same_run_keeps_the_plays_from_before_the_off() {
+    let root = TestRoot::new();
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start()]).unwrap();
+    switch(&root, false, 1, 1);
+    let through = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
+    assert_eq!(recent_read(&root, 1, through), vec![json!("track-two"), json!("track-one")]);
+    assert_eq!(rows_on_disk(&root), 1, "nothing more in the recap form");
+}
+
+/// The shipped rows are read only as far as their writer has made them visible: just before
+/// the newest ordinary play it is not there, and exactly at it, it is. The recap rows of the
+/// life are there either way.
+#[test]
+fn recently_played_while_off_reads_the_ordinary_rows_through_the_visible_bound() {
+    let root = TestRoot::new();
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start()]).unwrap();
+    switch(&root, false, 1, 1);
+    let b = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
+    assert_eq!(recent_read(&root, 1, b - 1), vec![json!("track-one")], "just before B");
+    assert_eq!(recent_read(&root, 1, b), vec![json!("track-two"), json!("track-one")], "exactly at B");
+}
+
+/// A life the recap journal has moved on from is not read, though its folder is still there;
+/// and once the shipped journal has moved on too, the old life answers nothing at all.
+#[test]
+fn recently_played_for_an_older_life_never_reads_its_recap_journal_left_behind() {
+    let root = TestRoot::new();
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start()]).unwrap();
+    switch(&root, false, 1, 1);
+    let first = ordinary_start(&root, 1, SECOND, "track-two", NOW + 20_000);
+    assert_eq!(activate(&root, 2, false)["switched"], false);
+    assert_eq!(rows_on_disk(&root), 1, "life 1's recap journal is left behind");
+    assert_eq!(recent_read(&root, 1, first), vec![json!("track-two")], "only the shipped rows of life 1");
+    let second = ordinary_start(&root, 2, THIRD, "track-three", NOW + 40_000);
+    assert_eq!(recent_read(&root, 1, second), Vec::<Value>::new(), "a stale life answers nothing");
+    assert_eq!(recent_read(&root, 2, second), vec![json!("track-three")]);
+}
+
+/// RECENT-OFFLINE-OFF: reading Recently played while Off writes nothing, from the very first
+/// query, on the thread that holds an Off whose marker could not be written and on a cold one,
+/// though the files ask for what a writer would do: reservations that differ, a `life.json` and
+/// a recap `sequence.json` that cannot be read, and a removal queued in the shipped journal. A
+/// real writer afterwards still does each of them.
+#[test]
+fn reading_recently_played_while_off_writes_nothing_and_leaves_every_repair_to_the_writers() {
+    let root = TestRoot::new();
+    // One ordinary row first, then one recap row: the two reservations differ.
+    let through = ordinary_start(&root, 1, SECOND, "track-two", NOW - 20_000);
+    assert_eq!(activate(&root, 1, true)["switched"], true);
+    append(&root, vec![start()]).unwrap();
+    // The Off holds in memory on this thread, but its marker could not be written.
+    recap::FAIL_OFF_WRITES.set(true);
+    switch(&root, false, 1, 1);
+    recap::FAIL_OFF_WRITES.set(false);
+    assert_eq!(file(&root, "off.json"), None, "the marker could not be written");
+    let recap_root = root.0.join("listening-recap");
+    let account = recap_root.join(BACKEND).join("1");
+    fs::write(account.join("life.json"), b"not a life").unwrap();
+    fs::write(recap_root.join("sequence.json"), b"{").unwrap();
+    // A removal queued in the shipped journal, for a segment still on disk.
+    let legacy_folder = root.0.join("nexus-listening").join(BACKEND).join("1").join("1");
+    let segment = fs::read_dir(&legacy_folder).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "events")).unwrap();
+    let queued = legacy_folder.join("999.events");
+    fs::copy(&segment, &queued).unwrap();
+    let state_path = root.0.join("nexus-listening").join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["repairs"].as_array_mut().unwrap().push(json!({"scope": scope(1), "first": 999, "remove": true}));
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let before = files(&root);
+    let expected = vec![json!("track-one"), json!("track-two")];
+    assert_eq!(recent_read(&root, 1, through), expected, "the first query, on the thread holding the Off");
+    later(|| assert_eq!(recent_read(&root, 1, through), expected, "a cold query: nothing opened before it"));
+    assert!(files(&root) == before, "reading Recently played while Off writes nothing");
+
+    // The writers still do their work afterwards.
+    assert!(!switched(&root, 1), "Off");
+    assert_eq!(file(&root, "off.json"), Some(json!({"life": 1})), "the unwritten Off is retried by the writer");
+    assert_eq!(serde_json::from_slice::<u64>(&fs::read(account.join("life.json")).unwrap()).ok(), Some(1), "life.json rebuilt by the writer");
+    later(|| activate(&root, 1, false));
+    assert!(!queued.exists(), "the queued removal done by the shipped writer");
+    assert_ne!(fs::read(recap_root.join("sequence.json")).unwrap(), b"{", "the recap reservation repaired by its writer");
 }
