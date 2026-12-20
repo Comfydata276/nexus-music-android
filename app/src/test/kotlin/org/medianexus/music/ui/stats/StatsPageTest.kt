@@ -1272,4 +1272,105 @@ class StatsPageTest {
             uploadHeld.countDown()
         }
     }
+
+    /**
+     * PHONE-S5-FOLLOW Item C (R-PS5 round 2): a decodable server refusal (e.g. `denied`) on a
+     * refresh of Your stats must render `StatsWords["unavailable"]` above cached figures and
+     * replace the partial cap notice (exercising the real page path alongside `unreachable`).
+     */
+    @Test
+    fun decodableServerRefusalShowsUnavailableNoticeAboveCachedFigures() {
+        val graph = app.graph
+        val refuseNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview()
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (refuseNext.get()) standIn.feature("denied")
+                    else standIn.feature("stats", life = 1L, change = 1L)
+                }
+                "/nexus/api/events/overview" -> {
+                    if (refuseNext.get()) standIn.feature("denied")
+                    else standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                }
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 14
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            found("initial figures and partial cap notice loaded") {
+                settle(controller.get(), 100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
+            }
+            val listening = nexus.listening
+            val beforeRefresh = listening.state.value
+            assertEquals("ready", beforeRefresh.status)
+
+            // Return a real core-encoded refusal (`Reply::Refused(NotAllowed::Denied)`) on forced refresh.
+            refuseNext.set(true)
+            listening.refresh(force = true)
+            found("newer same-period error state with unavailable words") {
+                settle(controller.get(), 100)
+                listening.state.value.takeIf { s ->
+                    s.period == beforeRefresh.period &&
+                        (s.generation > beforeRefresh.generation || (s.generation == beforeRefresh.generation && s.sequence > beforeRefresh.sequence)) &&
+                        s.status == "error" &&
+                        s.words == StatsWords["unavailable"] &&
+                        s.view != null
+                }
+            }
+            val all = found("unavailable notice replaces partial cap notice above figures") {
+                settle(controller.get(), 100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
+            }
+            val error = all.first { StatsWords["unavailable"] in words(it) }
+            val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
+            assertTrue("unavailable notice sits above figures", error.boundsInRoot.bottom <= figures.boundsInRoot.top)
+            assertFalse("partial cap note is hidden while refusal error stands", all.any { "Showing the latest 32,000" in words(it) })
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
 }
