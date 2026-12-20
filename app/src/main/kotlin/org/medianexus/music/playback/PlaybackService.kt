@@ -1899,6 +1899,8 @@ class PlaybackService : MediaLibraryService() {
      * write fails the audio is still stopped and the fence still holds for this run.
      */
     private fun handOnLinkQueue(owner: String) {
+        // A choice since retirement has already lifted this stop on the player thread.
+        if (org.medianexus.music.nexus.HostFence.open()) return
         val plan = markLinkQueue("host-${android.os.SystemClock.elapsedRealtime()}") { true } ?: return
         scope.launch {
             val written = try {
