@@ -293,6 +293,11 @@ class LeftPlaceServiceTest {
             holdSave?.countDown()
             TestAutoProvider.reset()
             app.graph.car.controllersGone()
+            val askLambda = ReflectionHelpers.getField<Any?>(app.graph.car, "ask")
+            askLambda?.javaClass?.declaredFields
+                ?.firstOrNull { java.util.concurrent.ExecutorService::class.java.isAssignableFrom(it.type) }
+                ?.apply { isAccessible = true }
+                ?.let { (it.get(askLambda) as java.util.concurrent.ExecutorService).shutdownNow() }
             service?.let { runCatching { it.onDestroy() } }
             service = null
             app.graph.playing = false
