@@ -1419,4 +1419,126 @@ class DecemberRouteTest {
         }
         assertEquals(Route.Playlist("pl-1", "Night Drive"), openedFromStats)
     }
+
+    // Use the real entry decorator, hide/leave, and the short loading list at phone height.
+    private inner class ScrollVisit(val december: Boolean) {
+        val nexus: Nexus
+        val activity: ComponentActivity
+        val ui: Ui
+
+        init {
+            serveLivePlaylists(AtomicReference(listOf("pl-1" to "Night Drive")))
+            nexus = signedInDecember().first
+            activity = mountShell(360, 640)
+            ui = waitUi(activity, 360, 640, "shell") {
+                var screen: Ui? = null
+                LiveScreen.act { screen = it }
+                screen
+            }
+            ui.open(Route.Stats(0))
+            if (december) enterDecember()
+            ready()
+        }
+
+        fun enterDecember() {
+            val entry = waitUi(activity, 360, 640, "December entry") {
+                nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.contains(SemanticsActions.OnClick) }
+            }
+            assertTrue(entry.config[SemanticsActions.OnClick].action!!.invoke())
+        }
+
+        fun settle() {
+            frames(450)
+            layoutWindow(activity, 360, 640)
+        }
+
+        fun status() = if (december) nexus.listening.decemberState.value.status else nexus.listening.state.value.status
+
+        fun ready() {
+            waitUi(activity, 360, 640, "ready with live playlist") {
+                Unit.takeIf { status() == "ready" && latestPlaylistCandidates(nexus.listening).any { it.first == "pl-1" } }
+            }
+            settleWorker(nexus)
+            settle()
+        }
+
+        fun list() = nodes(activity).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+
+        fun firstVisible(): Pair<String, Float> {
+            val list = list()
+            val first = nodes(activity).first {
+                it.boundsInRoot.height > 0 && it.boundsInRoot.top >= list.boundsInRoot.top &&
+                    it.boundsInRoot.top < list.boundsInRoot.bottom && nodeText(it).isNotBlank()
+            }
+            return nodeText(first) to list.config[SemanticsProperties.VerticalScrollAxisRange].value()
+        }
+
+        fun scrollToPlaylist(): SemanticsNode {
+            for (index in 1..40) {
+                assertTrue(list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index))
+                frames(80)
+                layoutWindow(activity, 360, 640)
+                val row = nodes(activity).firstOrNull {
+                    nodeText(it).contains("Night Drive") && it.config.contains(SemanticsActions.OnClick) && it.boundsInRoot.height > 0
+                }
+                if (row != null) {
+                    assertTrue("past the first item", firstVisible().second > 0f)
+                    return row
+                }
+            }
+            throw AssertionError("Night Drive did not scroll into view")
+        }
+
+        fun openAndReturn(refetch: Boolean = false) {
+            val row = scrollToPlaylist()
+            val before = firstVisible()
+            assertTrue(row.config[SemanticsActions.OnClick].action!!.invoke())
+            settle()
+            assertEquals(Route.Playlist("pl-1", "Night Drive"), ui.navigator.visible.last().route)
+            settleWorker(nexus)
+            val reads = lookbackBodies.size
+            if (refetch) change++
+            val answer = checkNotNull(standIn.answer)
+            val arrived = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            standIn.answer = { request ->
+                if (request.url.encodedPath == STATS) {
+                    arrived.countDown()
+                    release.await(12, TimeUnit.SECONDS)
+                }
+                answer(request)
+            }
+            try {
+                ui.navigator.backPressed()
+                waitUi(activity, 360, 640, "loading on Back with summary outstanding") {
+                    Unit.takeIf { arrived.count == 0L && status() == "loading" }
+                }
+                settle()
+                assertEquals("loading list measured at top", 0f, list().config[SemanticsProperties.VerticalScrollAxisRange].value(), 0f)
+            } finally {
+                release.countDown()
+                standIn.answer = answer
+            }
+            ready()
+            if (refetch) assertTrue("new lookback after change", lookbackBodies.size > reads)
+            assertEquals("first visible row and scroll position on Back", before, firstVisible())
+        }
+    }
+
+    @Test fun statsBackKeepsFirstVisibleItem() = ScrollVisit(december = false).openAndReturn()
+
+    @Test fun decemberBackKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn()
+
+    @Test fun decemberRefetchWhileAwayKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn(refetch = true)
+
+    @Test fun newDecemberVisitStartsAtTop() {
+        val page = ScrollVisit(december = true)
+        val top = page.firstVisible()
+        page.scrollToPlaylist()
+        page.ui.navigator.backPressed()
+        page.settle()
+        page.enterDecember()
+        page.ready()
+        assertEquals("a new December entry starts at the top", top, page.firstVisible())
+    }
 }
