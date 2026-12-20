@@ -809,6 +809,176 @@ class LeftPlaceServiceTest {
         assertNull(olderRead(data).sharingClaim)
     }
 
+    // The main looper only runs when the test turns it. Order comes from the gates below.
+    private fun turnUntil(what: String, done: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!done()) {
+            check(System.nanoTime() < deadline) { what }
+            syncClockAndIdle()
+            Thread.yield()
+        }
+    }
+
+    private fun playAnswer(inside: PlaybackService.Inside, answer: MediaSession.MediaItemsWithStartPosition) {
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+        assertTrue(inside.exo.playWhenReady)
+    }
+
+    private fun currentPress(): org.medianexus.music.sync.NexusQueue.Press? {
+        val local = ReflectionHelpers.getField<Any>(account.sharingQueue, "localChoice")
+        return ReflectionHelpers.getField(local, "press")
+    }
+
+    private fun assertPublished(svc: PlaybackService, elapsed: Long) {
+        val press = checkNotNull(currentPress())
+        assertEquals(elapsed, press.elapsed)
+        assertNull(checkpoint(svc).taken)
+        val payload = checkNotNull(awaitWhileSyncingMain(saves, 7_000))
+        assertEquals(press.at, (payload.getValue("claimed_at") as JsonPrimitive).long)
+        assertEquals(JsonPrimitive(songB.id), payload.getValue("queue").jsonObject["current"])
+        assertNotNull(olderRead(data).sharingClaim)
+    }
+
+    @Test fun roundTwoPlays() = failedPlayThenAnother(stop = false)
+    @Test fun roundStopBeatsTheFailureHelper() = failedPlayThenAnother(stop = true)
+
+    private fun failedPlayThenAnother(stop: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        var arrived = 0
+        svc.resumptionWaited = { if (++arrived == 1) first.await() else second.await() }
+        val loser = requestPlay(inside)
+        var fallback = false
+        // MediaSessionImpl 1.11.1 runs this listener inline on the application looper.
+        loser.addListener({
+            if (runCatching { loser.get() }.isFailure) {
+                androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+                fallback = true
+            }
+        }, { it.run() })
+        syncClockAndIdle()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        val at = SystemClock.elapsedRealtime()
+        val winner = if (stop) null else requestPlay(inside)
+        if (stop) inside.player.stop()
+        held.complete(Unit)
+        turnUntil("restore and waiters") { arrived == if (stop) 1 else 2 }
+        assertEquals("pc", checkpoint(svc).taken)
+        first.complete(Unit)
+        turnUntil("losing Play fallback") { fallback }
+        val playedOnFailure = inside.exo.playWhenReady
+        assertNull(currentPress())
+        if (winner != null) {
+            second.complete(Unit)
+            turnUntil("winning Play") { winner.isDone }
+            playAnswer(inside, winner.get())
+            assertNull("winner must own the restored queue", checkpoint(svc).taken)
+            assertPublished(svc, at)
+        } else {
+            assertEquals("pc", checkpoint(svc).taken)
+        }
+        assertFalse("a failed request must not start the restored player", playedOnFailure)
+    }
+
+    @Test @Config(sdk = [31]) fun roundDirectPlay() = directAfterRestore(play = true)
+    @Test @Config(sdk = [31]) fun roundDirectPause() = directAfterRestore(play = false)
+
+    @Suppress("DEPRECATION")
+    private fun directAfterRestore(play: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val at = SystemClock.elapsedRealtime()
+        assertEquals(0, inside.callback.onPlayerCommandRequest(inside.session, headset, Player.COMMAND_PLAY_PAUSE))
+        val link = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val observed = link.capture().gate.press
+        // The foreground decision on 31/32 returns after restore, so no resumption is requested.
+        held.complete(Unit)
+        turnUntil("restored current item") { inside.player.currentMediaItem != null }
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        if (play) {
+            androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+            assertTrue(inside.exo.playWhenReady)
+            assertNull(checkpoint(svc).taken)
+            assertEquals(observed, link.capture().gate.press)
+            assertPublished(svc, at)
+        } else {
+            inside.player.pause()
+            assertFalse(inside.exo.playWhenReady)
+            assertEquals("pc", checkpoint(svc).taken)
+            assertNull(currentPress())
+        }
+    }
+
+    @Test fun roundProfileOpensBeforeHandback() = profileOpening(before = true)
+    @Test fun roundProfileOpensAfterHandback() = profileOpening(before = false)
+    @Test fun roundPlayBeforeAttachmentAndOpening() = profileOpening(before = false, unattached = true)
+
+    private fun profileOpening(before: Boolean, unattached: Boolean = false) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        // Reopen the real, already-seeded account file. Hold the same lock as open().
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = ReflectionHelpers.getField<Mutex>(profile, "transition")
+        turnUntil("profile lock") { lock.tryLock() }
+        val phase = ReflectionHelpers.getField<Any>(profile, "phase")
+        ReflectionHelpers.setField(profile, "phase", phase.javaClass.enumConstants.single { it.toString() == "UNOPENED" })
+        val era = ReflectionHelpers.getField<Any>(svc, "era")
+        val at = SystemClock.elapsedRealtime()
+        try {
+            if (unattached) ReflectionHelpers.setField(svc, "era", null)
+            val request = try { requestPlay(inside) } finally { ReflectionHelpers.setField(svc, "era", era) }
+            held.complete(Unit)
+            turnUntil("resumption staged") { request.isDone }
+            assertFalse(profile.cutOver)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+            if (!before) playAnswer(inside, request.get())
+            lock.unlock()
+            runBlocking { profile.open() }
+            assertTrue(profile.cutOver)
+            if (before) playAnswer(inside, request.get())
+            checkNotNull(account.sharingQueue).changed() // AccountGraph.watchSharing after open
+            assertNotNull("a startup press must survive profile opening", currentPress())
+            assertPublished(svc, at)
+        } finally {
+            if (!profile.cutOver && lock.isLocked) lock.unlock()
+        }
+    }
+
+    @Test
+    fun roundDelayedHandOnCannotTakeANewerSong() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val inside = svc.inside()
+        val side = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val sending = ReflectionHelpers.getField<Mutex>(account.sharingQueue, "sending")
+        turnUntil("writer held") { sending.tryLock() }
+        val at: Long
+        try {
+            inside.player.play(listOf(songA), 0, "First")
+            HostFence.retire(81)
+            inside.player.pause()
+            assertFalse(inside.exo.playWhenReady)
+            val posted = Runnable { side.handedOn("pc") }
+            at = SystemClock.elapsedRealtime()
+            inside.player.play(listOf(songB), 0, "Newer")
+            assertTrue(inside.exo.playWhenReady)
+            posted.run()
+            turnUntil("mark settled") { ReflectionHelpers.getField<Any?>(svc, "linkMark") == null }
+            val saved = checkpoint(svc)
+            assertEquals(songB.id, saved.songs.single().id)
+            assertNull("a late callback marked the newer song", saved.taken)
+        } finally {
+            sending.unlock()
+        }
+        assertPublished(svc, at)
+    }
+
     private companion object {
         const val READY =
             """{"ready":{"place":"01010101010101010101010101010101","places":[{"place":"01010101010101010101010101010101","device":1,"name":"Test phone","kind":"phone","speaks":[1,1]},{"place":"02020202020202020202020202020202","device":2,"name":"Den","kind":"pc","speaks":[1,1]}],"revisions":{"record":0,"queue":0,"recent":0}}}"""
