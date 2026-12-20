@@ -287,6 +287,8 @@ class Downloads(
      *  that is in its last steps as that happens never marks it downloaded (see
      *  [SongFetch]'s `calledOff`). Read from the fetches' threads. */
     private val calledOff: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Main-thread record of live rows already passed to `manager.removeDownload` and not yet removed. */
+    private val submittedForRemoval = HashSet<String>()
     private var ticking: Job? = null
     private var initialized = false
 
@@ -668,6 +670,9 @@ class Downloads(
             }
             if (own) proper.mapTo(later.singles) { it.id }
         }
+        val removingNow = manager.currentDownloads.filter { it.state == Download.STATE_REMOVING }.mapTo(HashSet()) { it.request.id }
+        val retained = proper.mapNotNull { it.id.takeIf { id -> id in asks && id !in submittedForRemoval && id !in removingNow } }
+        if (retained.isNotEmpty()) calledOff.removeAll(retained.toSet())
         if (fresh.isEmpty()) {
             if (list != null || own) {
                 publish()
@@ -679,7 +684,9 @@ class Downloads(
         val (quiet, said) = fresh.map { it.id }.partition { quietly || it in quietIds }
         batch.addAll(said)
         batch.addAll(quiet, quietly = true)
-        calledOff.removeAll(fresh.map { it.id }.toSet())
+        val freshIds = fresh.mapTo(HashSet()) { it.id }
+        calledOff.removeAll(freshIds)
+        submittedForRemoval.removeAll(freshIds)
         for (song in fresh) {
             // (As the server converts it, if this phone is known not to play the file itself.)
             val form = savedForm(song, quality).let { if (!it.converted && catalogue.convertsFor(song)) convertedForm() else it }
@@ -925,6 +932,7 @@ class Downloads(
     private fun stop(ids: Collection<String>) = onMain {
         if (closing || !::manager.isInitialized) return@onMain
         calledOff += ids
+        submittedForRemoval += ids
         for (id in ids) {
             manager.removeDownload(id)
             asks.remove(id)
@@ -1079,6 +1087,7 @@ class Downloads(
                 if (!stopSelected(waiting)) return Catalogue.SelectedResult.FILES_INCOMPLETE
             } else {
                 // Cancel only these writers. Media3 removes their partials.
+                submittedForRemoval += waiting
                 waiting.forEach(manager::removeDownload)
                 waiting.forEach(asks::remove)
             }
@@ -1176,6 +1185,7 @@ class Downloads(
             for (chunk in (waiting - alreadyRemoving).chunked(SELECTED_QUEUE_CHUNK)) {
                 val removing = SelectedRows(chunk, waitForFinish)
                 selectedRows = removing
+                submittedForRemoval += chunk
                 chunk.forEach(manager::removeDownload)
                 val finished = kotlinx.coroutines.withTimeoutOrNull(LET_GO_MILLIS) {
                     removing.finished.await()
@@ -1784,7 +1794,10 @@ class Downloads(
             // What was waiting when the app last stopped: its songs, from what they were asked
             // for with. And what a download cut short left in the folder (part files with no
             // download waiting) is cleared away.
-            if (reopened != null) asks.clear()
+            if (reopened != null) {
+                asks.clear()
+                submittedForRemoval.clear()
+            }
             for (download in downloadManager.currentDownloads) if (!download.isTerminalState && download.state != Download.STATE_REMOVING) ask(download)?.let { asks[it.song.id] = it }
             queue.reset(downloadManager.currentDownloads) { download -> asks[download.request.id]?.song ?: ask(download)?.song }
             if (reopened != null) {
@@ -1907,6 +1920,7 @@ class Downloads(
             onPublicationRow?.invoke()
             queue.remove(id)
             asks.remove(id)
+            submittedForRemoval.remove(id)
             if (selectedRows?.heard(id) == true) return
             if (!clearing) publish()
             // (What had arrived of it has gone with it.)
