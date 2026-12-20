@@ -1148,4 +1148,323 @@ class StatsPageTest {
             uploadHeld.countDown()
         }
     }
+
+    /**
+     * PHONE-S5-FOLLOW Item A (R-PS5 round 2): returning to the foreground while Now Playing covers
+     * Your stats must send NO stats request; uncovering Now Playing and returning while visible must
+     * restore the page normally.
+     */
+    @Test
+    fun foregroundReturnBehindNowPlayingSendsNoStatsRequestAndVisibleReturnRestores() {
+        val graph = app.graph
+        val statsPosts = java.util.concurrent.atomic.AtomicInteger(0)
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview(partial = null)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    statsPosts.incrementAndGet()
+                    standIn.feature("stats", life = 1L, change = 1L)
+                }
+                "/nexus/api/events/overview" -> {
+                    statsPosts.incrementAndGet()
+                    standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                }
+                "/nexus/api/events/lookback" -> {
+                    statsPosts.incrementAndGet()
+                    MockResponse.Builder().code(404).build()
+                }
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 13
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            // Phase 1: Visible Your stats loads initially.
+            found("initial Today ready") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+
+            // Phase 2: Cover Your stats with Now Playing, background, and return while still covered.
+            ui.nowPlaying = true
+            found("hidden while covered by Now Playing") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.status == "cleared" }
+            }
+            Thread.sleep(150)
+            settle(controller.get(), 50)
+            val postsWhileCovered = statsPosts.get()
+
+            graph.resumed.value = false
+            settle(controller.get(), 50)
+            Thread.sleep(100)
+            graph.resumed.value = true
+            repeat(6) {
+                Thread.sleep(60)
+                settle(controller.get(), 50)
+            }
+            assertEquals(
+                "Returning to foreground while Now Playing covers Your stats must send NO stats request",
+                postsWhileCovered,
+                statsPosts.get(),
+            )
+            assertEquals("State must stay cleared behind Now Playing", "cleared", nexus.listening.state.value.status)
+
+            // Phase 3: Uncover Now Playing -> Your stats restores and shows current figures.
+            ui.nowPlaying = false
+            found("restored after uncovering Now Playing") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertTrue("Uncovering Now Playing must send stats restore requests", statsPosts.get() > postsWhileCovered)
+
+            // Phase 4: Background and return while Your stats IS visible -> restores as today.
+            val postsBeforeVisibleBg = statsPosts.get()
+            graph.resumed.value = false
+            found("cleared when visible page backgrounds") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.status == "cleared" }
+            }
+            graph.resumed.value = true
+            found("restored when visible page returns to foreground") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+            assertTrue("Foreground return while visible must restore stats", statsPosts.get() > postsBeforeVisibleBg)
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
+
+    /**
+     * PHONE-S5-FOLLOW Item C (R-PS5 round 2): a decodable server refusal (e.g. `denied`) on a
+     * refresh of Your stats must render `StatsWords["unavailable"]` above cached figures and
+     * replace the partial cap notice (exercising the real page path alongside `unreachable`).
+     */
+    @Test
+    fun decodableServerRefusalShowsUnavailableNoticeAboveCachedFigures() {
+        val graph = app.graph
+        val refuseNext = java.util.concurrent.atomic.AtomicBoolean(false)
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview()
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> {
+                    if (refuseNext.get()) standIn.feature("denied")
+                    else standIn.feature("stats", life = 1L, change = 1L)
+                }
+                "/nexus/api/events/overview" -> {
+                    if (refuseNext.get()) standIn.feature("denied")
+                    else standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                }
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 14
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            found("initial figures and partial cap notice loaded") {
+                settle(controller.get(), 100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                list.takeIf { it.any { n -> "45" in words(n) } && it.any { n -> "Showing the latest 32,000" in words(n) } }
+            }
+            val listening = nexus.listening
+            val beforeRefresh = listening.state.value
+            assertEquals("ready", beforeRefresh.status)
+
+            // Return a real core-encoded refusal (`Reply::Refused(NotAllowed::Denied)`) on forced refresh.
+            refuseNext.set(true)
+            listening.refresh(force = true)
+            found("newer same-period error state with unavailable words") {
+                settle(controller.get(), 100)
+                listening.state.value.takeIf { s ->
+                    s.period == beforeRefresh.period &&
+                        (s.generation > beforeRefresh.generation || (s.generation == beforeRefresh.generation && s.sequence > beforeRefresh.sequence)) &&
+                        s.status == "error" &&
+                        s.words == StatsWords["unavailable"] &&
+                        s.view != null
+                }
+            }
+            val all = found("unavailable notice replaces partial cap notice above figures") {
+                settle(controller.get(), 100)
+                val root = composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode ?: return@found null
+                val list = nodes(root)
+                list.takeIf { it.any { n -> StatsWords["unavailable"] in words(n) } }
+            }
+            val error = all.first { StatsWords["unavailable"] in words(it) }
+            val figures = all.first { "45" in words(it) && "minutes listened" in words(it) }
+            assertTrue("unavailable notice sits above figures", error.boundsInRoot.bottom <= figures.boundsInRoot.top)
+            assertFalse("partial cap note is hidden while refusal error stands", all.any { "Showing the latest 32,000" in words(it) })
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
+
+    /**
+     * R-PS5F SHOULD 1: if `graph.resumed` flips false -> true with NO recomposition in between
+     * (e.g. a quick power-button lock/unlock where Graph's Default collector calls `hide()` while
+     * Compose only sees `visible == true -> true`), the visible Your stats page must still restore
+     * to Ready instead of sticking at "Checking...".
+     */
+    @Test
+    fun pausedThenResumedWithoutRecompositionRestoresVisibleStatsPage() {
+        val graph = app.graph
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview(partial = null)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats", life = 1L, change = 1L)
+                "/nexus/api/events/overview" -> standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 15
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            found("initial Today ready") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+
+            // Flip resumed false -> wait for Graph's Default collector to hide() WITHOUT calling
+            // settle()/frames() so Compose never observes the paused edge -> flip resumed true.
+            graph.resumed.value = false
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (nexus.listening.state.value.status != "cleared" && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals("Graph collector must have hidden stats on pause", "cleared", nexus.listening.state.value.status)
+            graph.resumed.value = true
+
+            // Now pump Compose frames: visible stats page MUST restore to Ready (not stay cleared/Checking).
+            val restored = runBlocking {
+                withTimeoutOrNull(3_000) {
+                    while (true) {
+                        settle(controller.get(), 50)
+                        val st = nexus.listening.state.value
+                        if (st.period == 0 && st.status == "ready" && st.view != null) return@withTimeoutOrNull st
+                        delay(40)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    null
+                }
+            }
+            assertNotNull(
+                "Visible Your stats must restore to Ready after pause->resume with no intermediate recomposition; state=${nexus.listening.state.value}",
+                restored,
+            )
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
 }

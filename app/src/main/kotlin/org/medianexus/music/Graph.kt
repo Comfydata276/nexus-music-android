@@ -307,6 +307,10 @@ class Graph(
     /** Paused activities and a locked display cannot admit a Requests or stats read. */
     val resumed = kotlinx.coroutines.flow.MutableStateFlow(false)
 
+    /** Monotonic resume counter bumped strictly after any background hide finishes, so a visible
+     *  stats page restores even when no recomposition ran between pause and resume (R-PS5F S1). */
+    val resumeCount = kotlinx.coroutines.flow.MutableStateFlow(0L)
+
     internal fun interactive(): Boolean = app.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
 
     internal val requestsRouter = org.medianexus.music.requests.RequestsRouter(resumed, ::interactive)
@@ -815,7 +819,10 @@ class Graph(
         liveForeground?.visible?.let { visible -> scope.launch { visible.collect { phoneLink?.frontChanged() } } }
         scope.launch {
             resumed.drop(1).distinctUntilChanged().collect { inFront ->
-                if (inFront) nexus?.listening?.appForegrounded() else nexus?.listening?.appBackgrounded()
+                // Hide immediately on background; on return, bump `resumeCount` strictly after
+                // any preceding hide so a visible StatsPage restores even if Compose coalesced
+                // `resumed` (true -> false -> true), while a covered StatsPage stays hidden.
+                if (inFront) resumeCount.value += 1L else nexus?.listening?.appBackgrounded()
             }
         }
         // Calendar / zone / clock changes re-evaluate any visible stats period immediately.
