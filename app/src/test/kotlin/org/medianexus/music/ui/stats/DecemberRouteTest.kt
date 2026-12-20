@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -72,7 +73,9 @@ import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
 import org.medianexus.music.nexus.AccountListening
 import org.medianexus.music.nexus.BackendStandIn
+import org.medianexus.music.nexus.ListeningResult
 import org.medianexus.music.nexus.Nexus
+import org.medianexus.music.nexus.RecapPress
 import org.medianexus.music.store.SecretBox
 import org.medianexus.music.store.SongTable
 import org.medianexus.music.ui.ComposeAwake
@@ -126,6 +129,7 @@ class DecemberRouteTest {
         private const val SEND = "/nexus/api/events/send"
         private val NOON_BRISBANE: Instant = Instant.parse("2027-01-02T02:00:00Z")
         private val BRISBANE: ZoneId = ZoneId.of("Australia/Brisbane")
+        private val CHOSEN = Regex("\"choice\"\\s*:\\s*(null|\"([a-z_]+)\")")
         private val THREE_PARAGRAPH_ABOUT = DecemberView.About(
             "About these figures",
             listOf(
@@ -283,7 +287,14 @@ class DecemberRouteTest {
                 "/nexus/api/hello" -> helloWithDecember()
                 "/nexus/api/events/held" -> standIn.feature("history_open", life = life)
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice", life = life)
-                CHOICE -> standIn.recapState(recording, life, true)
+                CHOICE -> {
+                    val word = CHOSEN.find(request.body!!.utf8())?.groupValues?.get(2).orEmpty()
+                    when (word) {
+                        "off" -> recording = "off"
+                        "on" -> recording = "on"
+                    }
+                    standIn.recapState(recording, life, recording == "on")
+                }
                 STATS -> standIn.feature("stats", life = life, change = change)
                 LOOKBACK -> {
                     val query = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("query").jsonObject
@@ -305,6 +316,11 @@ class DecemberRouteTest {
                 "$SEND/recap" -> {
                     val events = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("events").jsonArray
                     standIn.feature("recap_events_taken", life = life, ids = events.map { (it.jsonObject.getValue("id") as JsonPrimitive).content })
+                }
+                "/nexus/api/grant" -> standIn.feature("granted", life = life)
+                "/nexus/api/delete-listening-data" -> {
+                    life += 1
+                    standIn.feature("signed_out", life = life)
                 }
                 else -> standIn.there(request)
             }
@@ -358,18 +374,38 @@ class DecemberRouteTest {
     private fun fullContentView(): DecemberView {
         val albums = Block.Ranked(
             Section.ALBUMS, "Albums", "1 album", "Album plays count tracks from the same album.",
-            listOf(Row("Paper Tracks", "Juniper Static", "4 plays", Target(TargetKind.ALBUM, "al1"), "Paper Tracks, Juniper Static, 4 plays")),
+            listOf(Row("Harbour Echoes", "Juniper Static", "4 plays", Target(TargetKind.ALBUM, "al1"), "Harbour Echoes, Juniper Static, 4 plays")),
             emptyList(),
         )
         val playlists = Block.Ranked(
             Section.PLAYLISTS, "Playlists", "1 playlist", "Plays started from your playlists.",
-            listOf(Row("Night Drive", "", "2 plays", Target(TargetKind.PLAYLIST, "pl1"), "Night Drive, 2 plays")),
+            listOf(Row("Midnight Ferry", "", "2 plays", Target(TargetKind.PLAYLIST, "pl1"), "Midnight Ferry, 2 plays")),
             emptyList(),
         )
         return DecemberFixtures.several().copy(
             blocks = listOf(DecemberFixtures.overview(), DecemberFixtures.songs, DecemberFixtures.artists, albums, playlists, DecemberFixtures.genres, DecemberFixtures.days),
             about = THREE_PARAGRAPH_ABOUT,
         )
+    }
+
+    private fun <T> clockRunning(work: suspend () -> T): T {
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val ticker = Thread {
+            try {
+                while (running.get()) {
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(250))
+                    Thread.sleep(25)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            return runBlocking { work() }
+        } finally {
+            running.set(false)
+            ticker.interrupt()
+            ticker.join()
+        }
     }
 
     @Test
@@ -580,9 +616,9 @@ class DecemberRouteTest {
         val readyTexts = nodes(activity).map(::nodeText)
         assertTrue("About middle paragraph present", readyTexts.any { it.contains(THREE_PARAGRAPH_ABOUT.lines[1]) })
         assertTrue("Albums heading present", readyTexts.any { it == "Albums" })
-        assertTrue("Album row Paper Tracks present", readyTexts.any { it.contains("Paper Tracks") })
+        assertTrue("Unique album row Harbour Echoes present", readyTexts.any { it.contains("Harbour Echoes") })
         assertTrue("Playlists heading present", readyTexts.any { it == "Playlists" })
-        assertTrue("Playlist row Night Drive present", readyTexts.any { it.contains("Night Drive") })
+        assertTrue("Unique playlist row Midnight Ferry present", readyTexts.any { it.contains("Midnight Ferry") })
 
         // Error state: status_message shown, Refresh present, blocks and About absent.
         currentView.value = DecemberFixtures.view(Status.ERROR, message = DecemberFixtures.ERROR)
@@ -627,7 +663,20 @@ class DecemberRouteTest {
                 nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null
             }
         }
-        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        // Select a non-default period chip ("This month", period 2) before opening December.
+        val monthChip = waitUi(activity, 360, 640, "This month chip") {
+            nodes(activity).firstOrNull { nodeText(it) == "This month" && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        monthChip.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "This month selected") {
+            listening.state.value.takeIf { it.period == 2 }
+        }
+        val entryOnMonth = waitUi(activity, 360, 640, "December entry row on This month") {
+            nodes(activity).firstOrNull {
+                nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null
+            }
+        }
+        entryOnMonth.config[SemanticsActions.OnClick].action!!.invoke()
         waitUi(activity, 360, 640, "December route opened and ready") {
             nodes(activity).firstOrNull { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
                 ?.takeIf { listening.decemberState.value.status == "ready" }
@@ -637,21 +686,37 @@ class DecemberRouteTest {
         // Refresh button invokes refresh(force = true) -> posts a fresh heard_30s lookback without reopening.
         settleWorker(nexus)
         val genBefore = listening.decemberState.value.generation
-        val postsBefore = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" }
+        val postsBefore = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
         change += 1
         val refreshBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
         refreshBtn.config[SemanticsActions.OnClick].action!!.invoke()
         waitUi(activity, 360, 640, "forced refresh heard_30s lookback") {
-            lookbackBodies.takeIf { it.count { b -> b["rule"]?.jsonPrimitive?.content == "heard_30s" } > postsBefore }
+            lookbackBodies.takeIf { it.count { b -> b["rule"]?.jsonPrimitive?.content == "heard_30s" && b["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBefore }
         }
         assertEquals("Refresh uses refresh(force = true) keeping the same generation", genBefore, listening.decemberState.value.generation)
 
-        // Back returns to StatsPage with its period intact.
+        // Upload while visible triggers automatic refresh(force = false) (plan lines 30-32).
+        settleWorker(nexus)
+        val postsBeforeUpload = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
+        change += 1
+        listening.eventsSent()
+        waitUi(activity, 360, 640, "upload-triggered December auto-refresh") {
+            lookbackBodies.takeIf { it.count { b -> b["rule"]?.jsonPrimitive?.content == "heard_30s" && b["from_date"]?.jsonPrimitive?.content == "2026-12-01" } > postsBeforeUpload }
+        }
+        assertEquals("upload auto-refresh keeps the same generation", genBefore, listening.decemberState.value.generation)
+
+        // Back returns to StatsPage with its non-default "This month" period intact after slide settles.
         val backBtn = nodes(activity).first { nodeText(it) == "Back" && it.config.getOrNull(SemanticsActions.OnClick) != null }
         backBtn.config[SemanticsActions.OnClick].action!!.invoke()
         waitUi(activity, 360, 640, "Back returned to StatsPage") {
             ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Stats(0) }
         }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        val restoredMonth = nodes(activity).firstOrNull { nodeText(it) == "This month" }
+        assertNotNull("This month chip present after Back settles", restoredMonth)
+        assertEquals("This month chip still selected after Back settles", true, restoredMonth!!.config.getOrNull(SemanticsProperties.Selected))
+        assertEquals("Stats period 2 preserved after Back settles", 2, listening.state.value.period)
 
         // Reopen December, then withdraw via sign-out: pops December via removeDecember() without calling pressed().
         ui.open(Route.December)
@@ -666,5 +731,171 @@ class DecemberRouteTest {
             ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Stats(0) }
         }
         assertEquals("withdrawal pops without calling navigator.pressed", 0, presses.get())
+    }
+
+    @Test
+    fun hiddenDecemberPrunedOnOffOnAndDeleteWhileOnAnotherTabWithoutReopening() {
+        val (nexus, listening) = signedInDecember()
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        // Open Library -> Your stats -> December, then switch to Home tab (leaving December on hidden Library stack).
+        ui.navigator.select(Tab.LIBRARY)
+        ui.open(Route.Stats(0))
+        val entry1 = waitUi(activity, 360, 640, "December entry on Library Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry1.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "December ready on Library tab") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        ui.navigator.select(Tab.HOME)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        assertTrue("December sits on hidden Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+
+        // (1) Recap Off -> On while on Home tab: hidden Library stack must be pruned BEFORE returning, with no press and no auto-read.
+        val presses = AtomicInteger(0)
+        val origPressed = ui.navigator.pressed
+        ui.navigator.pressed = { presses.incrementAndGet(); origPressed() }
+        val jScope = checkNotNull(nexus.recapChoice.value?.scope)
+        nexus.recapChoose(jScope, RecapPress.SWITCH_OFF)
+        waitFor("recap switched off") { nexus.recapChoice.value?.takeIf { it.switchOn == false && !it.working } }
+        settleWorker(nexus)
+        layoutWindow(activity, 360, 640)
+        frames(100)
+        layoutWindow(activity, 360, 640)
+        assertFalse("Off while on Home must prune hidden December from Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+        assertTrue("unrelated Stats route preserved on Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route is Route.Stats })
+        assertEquals("pruning hidden December on Off must not call pressed()", 0, presses.get())
+
+        nexus.recapChoose(jScope, RecapPress.SWITCH_ON)
+        waitFor("recap switched back on") { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        settleWorker(nexus)
+        val decPostsBeforeReturn1 = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
+        ui.navigator.select(Tab.LIBRARY)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        assertEquals("returning to Library after Off->On lands on Stats, not December", Route.Stats(0), ui.navigator.visible.last().route)
+        assertEquals("no automatic December read on return after Off->On", decPostsBeforeReturn1, lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" })
+
+        // (2) Reopen December via entry tap, switch to Home, then delete listening data while away.
+        val entry2 = waitUi(activity, 360, 640, "December entry restored after On") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry2.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "December ready before delete") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        ui.navigator.select(Tab.HOME)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        assertTrue("December sits on hidden Library stack before delete", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+
+        presses.set(0)
+        val scope = checkNotNull(nexus.appSession.value?.scope)
+        val del = clockRunning { listening.delete(scope, "a password long enough") }
+        assertTrue("delete completed: $del", del is ListeningResult.Done)
+        layoutWindow(activity, 360, 640)
+        frames(100)
+        layoutWindow(activity, 360, 640)
+        assertFalse("delete while on Home must prune hidden December from Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+        assertTrue("unrelated Stats route preserved after delete", ui.navigator.stack(Tab.LIBRARY).any { it.route is Route.Stats })
+        assertEquals("pruning hidden December on delete must not call pressed()", 0, presses.get())
+
+        val decPostsBeforeReturn2 = lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" }
+        ui.navigator.select(Tab.LIBRARY)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        assertEquals("returning to Library after delete lands on Stats, not December", Route.Stats(0), ui.navigator.visible.last().route)
+        assertEquals("no automatic December read on return after delete", decPostsBeforeReturn2, lookbackBodies.count { it["rule"]?.jsonPrimitive?.content == "heard_30s" && it["from_date"]?.jsonPrimitive?.content == "2026-12-01" })
+    }
+
+    @Test
+    fun predictiveBackCancelPreservesDecemberCommitReturnsToStatsAndRapidReopenSurvivesOldDispose() {
+        val (_, listening) = signedInDecember()
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 640, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "December ready with figures") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+
+        // (1) Predictive Back preview -> cancel: previewed Stats must not hide/blank live December.
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(120f, 300f, 0.35f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 640)
+        frames(100)
+        layoutWindow(activity, 360, 640)
+        activity.onBackPressedDispatcher.dispatchOnBackCancelled()
+        layoutWindow(activity, 360, 640)
+        frames(300)
+        layoutWindow(activity, 360, 640)
+
+        assertEquals("cancelling predictive Back stays on December", Route.December, ui.navigator.visible.last().route)
+        assertEquals("cancelling predictive Back must keep December ready", "ready", listening.decemberState.value.status)
+        assertNotNull(
+            "cancelling predictive Back must keep December figures drawn",
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true },
+        )
+        assertNotNull(
+            "cancelling predictive Back must keep Refresh button",
+            nodes(activity).firstOrNull { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null },
+        )
+
+        // (2) Predictive Back preview -> commit: returns cleanly to StatsPage.
+        activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 300f, 0f, BackEventCompat.EDGE_LEFT))
+        activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 300f, 0.5f, BackEventCompat.EDGE_LEFT))
+        layoutWindow(activity, 360, 640)
+        activity.onBackPressedDispatcher.onBackPressed()
+        waitUi(activity, 360, 640, "committed predictive Back returns to Stats ready") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.Stats(0)) return@waitUi null
+            listening.state.value.takeIf { it.status == "ready" }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        assertEquals("ready", listening.state.value.status)
+
+        // (3) Rapid Back -> reopen of December within 260 ms slide (two December Places sharing page name):
+        // old December Place's late dispose must NOT tear down the newly opened December Place.
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "first December Place ready") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        ui.navigator.backPressed()
+        layoutWindow(activity, 360, 640)
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "reopened December Place ready") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
+        }
+        frames(500)
+        layoutWindow(activity, 360, 640)
+        assertEquals(Route.December, ui.navigator.visible.last().route)
+        assertEquals("rapid Back->reopen must survive old December Place dispose", "ready", listening.decemberState.value.status)
+        assertNotNull(
+            "rapid Back->reopen keeps December figures drawn",
+            nodes(activity).firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true },
+        )
     }
 }
