@@ -256,6 +256,8 @@ internal class AccountListening(
     private var prefetchSource: Long = 0L
     private var prefetchScope: AppScope? = null
     private var rememberedFirstMs: Pair<AppScope, Long>? = null
+    private var decemberEntryToken: Long = 0L
+    private var decemberEntryScope: AppScope? = null
     @Volatile private var latestCandidates: StatsCandidates = StatsCandidates()
     private var activeCandidatesRev: Long = 0L
 
@@ -279,6 +281,9 @@ internal class AccountListening(
 
     @Volatile internal var clockNowForTests: (() -> Instant)? = null
     @Volatile internal var zoneNowForTests: (() -> ZoneId)? = null
+    @Volatile internal var aroundEntryPublishForTests: ((DecemberEntryState, () -> Unit) -> Unit)? = null
+    @Volatile internal var beforeProjectForTests: ((page: String, generation: Long, proceed: () -> Unit) -> Unit)? = null
+    @Volatile internal var aroundDispatchForTests: ((JsonObject, () -> Unit) -> Unit)? = null
 
     private fun calendar(): StatsCalendar = StatsCalendar(
         clockNowForTests?.invoke() ?: clockNow(),
@@ -345,10 +350,21 @@ internal class AccountListening(
             ?.also { activeGeneration = it["generation"]?.jsonPrimitive?.longOrNull ?: activeGeneration }
     }
 
+    private fun clearDecemberEntryLocked() {
+        decemberEntryToken += 1L
+        decemberEntryScope = null
+        decemberEntryFlow.value = DecemberEntryState()
+    }
+
     private fun evaluateDecemberEntry(): DecemberEntryState {
+        val (token, expectedScope, eligible) = synchronized(routeLock) {
+            val tok = ++decemberEntryToken
+            val scope = currentScope()
+            Triple(tok, scope, !stopped && machineId() != 0L && scope != null)
+        }
         val now = clockNowForTests?.invoke() ?: clockNow()
         val zone = zoneNowForTests?.invoke() ?: zoneNow()
-        val res = if (stopped || machineId() == 0L || currentScope() == null) null else safe {
+        val res = if (!eligible) null else safe {
             nativeStats("december_entry") {
                 attachFields(this); put("utc_ms", now.toEpochMilli())
                 put("offset_min", now.atZone(zone).offset.totalSeconds / 60)
@@ -360,8 +376,17 @@ internal class AccountListening(
             note = res["note"]?.jsonPrimitive?.contentOrNull,
             nextBoundaryMs = res["next_boundary_ms"]?.jsonPrimitive?.longOrNull,
         )
-        decemberEntryFlow.value = next
-        return next
+        val publish = {
+            synchronized(routeLock) {
+                if (!stopped && decemberEntryToken == token && currentScope() == expectedScope) {
+                    decemberEntryScope = if (next.shown) expectedScope else null
+                    decemberEntryFlow.value = next
+                }
+            }
+        }
+        val hook = aroundEntryPublishForTests
+        if (hook != null) hook(next, publish) else publish()
+        return decemberEntryFlow.value
     }
 
     private fun attachOwnerLocked(scope: AppScope, extraEffects: MutableList<JsonObject>): Boolean {
@@ -666,7 +691,9 @@ internal class AccountListening(
     fun sessionChanged(session: AppSession?) {
         if (stopped) return
         val scope = session?.scope
+        val ineligibleEntry = session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback
         val out = synchronized(routeLock) {
+            if (ineligibleEntry || decemberEntryScope != scope) clearDecemberEntryLocked()
             if (rememberedFirstMs?.first != scope) rememberedFirstMs = null
             if (activeOwner == 0L || activeSource == 0L) {
                 if (prefetchOwner != 0L && prefetchSource != 0L &&
@@ -693,16 +720,13 @@ internal class AccountListening(
             }
             null
         }
-        if (session == null || session.offline || !session.verified || !session.statsOverview || !session.statsLookback) {
-            decemberEntryFlow.value = DecemberEntryState()
-        } else {
-            evaluateDecemberEntry()
-        }
+        if (!ineligibleEntry) evaluateDecemberEntry()
         out?.let { dispatchEffects(it) }
     }
 
     fun shutdown() {
         stopped = true
+        synchronized(routeLock) { clearDecemberEntryLocked() }
         disarmMidnight()
         timers.values.forEach(Job::cancel)
         timers.clear()
@@ -729,7 +753,10 @@ internal class AccountListening(
         var genAdvanced = false
         var withdrew = false
         synchronized(routeLock) {
-            if (respSelected == false && activeVisible && activeOwner == owner && activeSource == source && activePage == "december") {
+            if (respSelected == false && respGen != null && respGen >= activeGeneration &&
+                activeVisible && activeOwner == owner && activeSource == source && activePage == "december"
+            ) {
+                if (respGen > activeGeneration) activeGeneration = respGen
                 resetDecemberLocked(withdrawn = true)
                 withdrew = true
             } else if (respGen != null && activeVisible && activeOwner == owner && activeSource == source && respGen > activeGeneration) {
@@ -979,7 +1006,10 @@ internal class AccountListening(
                 put("live", live ?: JsonNull)
             }
         }
-        if (out != null) dispatchEffects(out)
+        if (out != null) {
+            val hook = aroundDispatchForTests
+            if (hook != null) hook(out) { dispatchEffects(out) } else dispatchEffects(out)
+        }
     }
 
     private data class ShowSnapshot(
@@ -1020,31 +1050,37 @@ internal class AccountListening(
         workers.launch(Dispatchers.Default) {
             val cal = calendar()
             val live = if (page == "december") cal.liveDecember(false) else cal.live(period!!)
-            val projected = safe {
-                nativeStats("project") {
-                    attachFields(this)
-                    put("owner", owner)
-                    put("source", source)
-                    put("generation", generation)
-                    put("sequence", sequence)
-                    put("revision", rev)
-                    put("browse", 0L)
-                    put("artists", buildJsonArray {
-                        for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("albums", buildJsonArray {
-                        for ((id, title, artist) in cands.albums) add(buildJsonObject {
-                            put("id", id); put("title", title); put("artist", artist)
+            var projected: JsonObject? = null
+            val callProject = {
+                projected = safe {
+                    nativeStats("project") {
+                        attachFields(this)
+                        put("owner", owner)
+                        put("source", source)
+                        put("generation", generation)
+                        put("sequence", sequence)
+                        put("revision", rev)
+                        put("browse", 0L)
+                        put("artists", buildJsonArray {
+                            for ((id, name) in cands.artists) add(buildJsonObject { put("id", id); put("name", name) })
                         })
-                    })
-                    put("playlists", buildJsonArray {
-                        for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
-                    })
-                    put("live", live)
+                        put("albums", buildJsonArray {
+                            for ((id, title, artist) in cands.albums) add(buildJsonObject {
+                                put("id", id); put("title", title); put("artist", artist)
+                            })
+                        })
+                        put("playlists", buildJsonArray {
+                            for ((id, name) in cands.playlists) add(buildJsonObject { put("id", id); put("name", name) })
+                        })
+                        put("live", live)
+                    }
                 }
-            } ?: return@launch
-            dispatchEffects(projected)
-            val proj = projected["projection"] as? JsonObject ?: return@launch
+            }
+            val projectHook = beforeProjectForTests
+            if (projectHook != null) projectHook(page, generation, callProject) else callProject()
+            val projectedOut = projected ?: return@launch
+            dispatchEffects(projectedOut)
+            val proj = projectedOut["projection"] as? JsonObject ?: return@launch
             val projStatus = proj["status"]?.jsonPrimitive?.contentOrNull ?: "cleared"
             val projWords = proj["words"]?.jsonPrimitive?.contentOrNull
             val projPeriod = if (page == "december") null else (proj["period"]?.jsonPrimitive?.intOrNull ?: period!!)

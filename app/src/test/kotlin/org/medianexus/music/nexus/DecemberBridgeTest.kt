@@ -19,10 +19,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
 import org.junit.After
@@ -84,6 +86,8 @@ class DecemberBridgeTest {
     @Volatile private var life = 1L
     @Volatile private var holdSwitchOff: CountDownLatch? = null
     @Volatile private var switchOffArrived: CountDownLatch? = null
+    @Volatile private var holdStats: CountDownLatch? = null
+    @Volatile private var statsArrived: CountDownLatch? = null
 
     @Before
     fun start() {
@@ -95,6 +99,7 @@ class DecemberBridgeTest {
     @After
     fun stop() {
         holdSwitchOff?.countDown()
+        holdStats?.countDown()
         try {
             retire(app.graph)
         } finally {
@@ -156,7 +161,11 @@ class DecemberBridgeTest {
                     }
                     standIn.recapState(recording, life, inComparisons)
                 }
-                STATS -> standIn.feature("stats", life = life, change = 5L)
+                STATS -> {
+                    statsArrived?.countDown()
+                    holdStats?.await(30, TimeUnit.SECONDS)
+                    standIn.feature("stats", life = life, change = 5L)
+                }
                 LOOKBACK -> {
                     val query = Json.parseToJsonElement(request.body!!.utf8()).jsonObject.getValue("query").jsonObject
                     lookbackBodies += query
@@ -467,5 +476,173 @@ class DecemberBridgeTest {
         assertEquals("no origin re-verify after release; asked=${standIn.asked.toList()}", hellosAfter, standIn.asked.count { it == "GET /nexus/api/hello" })
         assertEquals("no more choice reads after last holder leaves; calls=$choiceCalls; asked=${standIn.asked.toList()}", readsAfter, choiceCalls.count { it == "read" })
         assertEquals("zero choice reads started after release", 0, choiceReadNanos.count { it > releasedAtNanos })
+    }
+
+    private fun runEntryRace(listening: AccountListening, whilePaused: () -> Unit) {
+        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val paused = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        listening.aroundEntryPublishForTests = { state, publish ->
+            if (state.shown && armed.compareAndSet(true, false)) {
+                paused.countDown()
+                assertTrue("entry race release timed out", release.await(10, TimeUnit.SECONDS))
+            }
+            publish()
+        }
+        val bg = Thread { listening.refreshDecemberEntry() }.apply { isDaemon = true; start() }
+        try {
+            assertTrue("old shown entry result reached publish barrier", paused.await(10, TimeUnit.SECONDS))
+            whilePaused()
+            assertFalse("entry hidden immediately after invalidation", listening.decemberEntry.value.shown)
+        } finally {
+            release.countDown()
+            bg.join(10_000)
+            listening.aroundEntryPublishForTests = null
+        }
+        assertFalse("bg entry thread finished", bg.isAlive)
+    }
+
+    @Test
+    fun lateEntryResultCannotReappearAfterSignOutSwitchOffOrIneligibleReplacement() {
+        val (nexus, listening) = signedInDecember()
+        val sessionA = checkNotNull(nexus.appSession.value)
+        val jScope = checkNotNull(nexus.recapChoice.value?.scope)
+
+        // (1) Replacement by an ineligible account B while an older A=shown result is paused before publish.
+        val ineligibleB = sessionA.copy(
+            scope = AppScope(JsonObject(sessionA.scope.wire + ("account" to JsonPrimitive("ffffffffffffffff")))),
+            statsLookback = false,
+        )
+        runEntryRace(listening) { listening.sessionChanged(ineligibleB) }
+        assertFalse("late A=shown must not reappear after ineligible replacement B", listening.decemberEntry.value.shown)
+
+        // (2) Sign-out while an older A=shown result is paused before publish.
+        listening.refreshDecemberEntry()
+        assertTrue("entry restored for sign-out check", listening.decemberEntry.value.shown)
+        runEntryRace(listening) { listening.sessionChanged(null) }
+        assertFalse("late A=shown must not reappear after sign-out", listening.decemberEntry.value.shown)
+
+        // (3) Switch Off while an older A=shown result is paused before publish.
+        listening.refreshDecemberEntry()
+        assertTrue("entry restored for switch-off check", listening.decemberEntry.value.shown)
+        runEntryRace(listening) {
+            nexus.recapChoose(jScope, RecapPress.SWITCH_OFF)
+            waitFor("switched off") { nexus.recapChoice.value?.takeIf { it.switchOn == false && !it.working } }
+            settleWorker(nexus)
+        }
+        assertFalse("late A=shown must not reappear after Switch Off", listening.decemberEntry.value.shown)
+
+        // (4) shutdown() clears any shown entry synchronously.
+        nexus.recapChoose(jScope, RecapPress.SWITCH_ON)
+        waitFor("switched back on") { nexus.recapChoice.value?.takeIf { it.switchOn == true && !it.working } }
+        settleWorker(nexus)
+        listening.refreshDecemberEntry()
+        assertTrue("entry shown before shutdown", listening.decemberEntry.value.shown)
+        listening.shutdown()
+        assertFalse("shutdown() must clear decemberEntry", listening.decemberEntry.value.shown)
+    }
+
+    @Test
+    fun staleStatsProjectAndHiddenTerminalCannotWithdrawLiveDecember() {
+        val (nexus, listening) = signedInDecember()
+
+        // (a) Pause a Stats Project on Default before native `project`, tap December, release Stats Project,
+        // then force-refresh December (opening_visit=false): visit must remain bound and fetch ready.
+        val statsArmed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val statsPaused = CountDownLatch(1)
+        val statsRelease = CountDownLatch(1)
+        val statsDone = CountDownLatch(1)
+        listening.beforeProjectForTests = { page, _, proceed ->
+            if (page == "stats" && statsArmed.compareAndSet(true, false)) {
+                statsPaused.countDown()
+                assertTrue("stats project release timed out", statsRelease.await(10, TimeUnit.SECONDS))
+                try {
+                    proceed()
+                } finally {
+                    statsDone.countDown()
+                }
+            } else {
+                proceed()
+            }
+        }
+        try {
+            listening.open(0)
+            assertTrue("stats project reached barrier", statsPaused.await(10, TimeUnit.SECONDS))
+            listening.openDecember()
+            waitFor("december ready while stats project held") {
+                listening.decemberState.value.takeIf { it.status == "ready" && !it.withdrawn }
+            }
+        } finally {
+            statsRelease.countDown()
+        }
+        assertTrue("stale stats project completed", statsDone.await(10, TimeUnit.SECONDS))
+        listening.beforeProjectForTests = null
+
+        val postsBeforeRefresh = lookbackBodies.size
+        listening.refresh(force = true)
+        assertFalse(
+            "stale Stats project must not wipe december_visit and withdraw December",
+            listening.decemberState.value.withdrawn,
+        )
+        waitFor("fresh december lookback after stale stats project") {
+            lookbackBodies.drop(postsBeforeRefresh).firstOrNull { it["rule"]?.jsonPrimitive?.content == "heard_30s" }
+        }
+        waitFor("december ready after refresh") {
+            listening.decemberState.value.takeIf { it.status == "ready" && !it.withdrawn }
+        }
+
+        // (b) Hold a December summary call on the wire, hide(), release it so native driver_done returns
+        // selected=false at gen_hide, pause before dispatchEffects, restoreDecember() to gen_resumed,
+        // then release the held gen_hide response: live gen_resumed December must NOT be withdrawn.
+        val arrived = CountDownLatch(1)
+        val hold = CountDownLatch(1)
+        val dispArmed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val dispPaused = CountDownLatch(1)
+        val dispRelease = CountDownLatch(1)
+        val dispDone = CountDownLatch(1)
+        val heldGen = java.util.concurrent.atomic.AtomicLong(-1L)
+        statsArrived = arrived
+        holdStats = hold
+        listening.aroundDispatchForTests = { out, dispatch ->
+            if (out["selected"]?.jsonPrimitive?.booleanOrNull == false && dispArmed.compareAndSet(true, false)) {
+                heldGen.set(out["generation"]?.jsonPrimitive?.longOrNull ?: -1L)
+                dispPaused.countDown()
+                assertTrue("hidden dispatch release timed out", dispRelease.await(10, TimeUnit.SECONDS))
+                try {
+                    dispatch()
+                } finally {
+                    dispDone.countDown()
+                }
+            } else {
+                dispatch()
+            }
+        }
+        try {
+            listening.refresh(force = true)
+            assertTrue("december summary arrived at server", arrived.await(10, TimeUnit.SECONDS))
+            listening.hide()
+            statsArrived = null
+            holdStats = null
+            hold.countDown()
+            assertTrue("hidden terminal driver_done paused before dispatch", dispPaused.await(10, TimeUnit.SECONDS))
+            listening.aroundDispatchForTests = null
+            listening.restoreDecember()
+            val resumed = waitFor("december restored ready at newer gen") {
+                listening.decemberState.value.takeIf { it.status == "ready" && !it.withdrawn && it.generation > heldGen.get() }
+            }
+            assertTrue("resumed gen (${resumed.generation}) > held hidden gen (${heldGen.get()})", resumed.generation > heldGen.get())
+            dispRelease.countDown()
+            assertTrue("held hidden dispatch finished", dispDone.await(10, TimeUnit.SECONDS))
+            assertEquals("held hidden terminal must not withdraw resumed December", "ready", listening.decemberState.value.status)
+            assertFalse("resumed December must not be withdrawn", listening.decemberState.value.withdrawn)
+            assertEquals("resumed generation preserved", resumed.generation, listening.decemberState.value.generation)
+        } finally {
+            statsArrived = null
+            holdStats = null
+            hold.countDown()
+            dispRelease.countDown()
+            listening.aroundDispatchForTests = null
+        }
+        settleWorker(nexus)
     }
 }
