@@ -657,15 +657,54 @@ class PlaybackService : MediaLibraryService() {
 
     private var pendingSwipeStop: Runnable? = null
     private var swipeStopGeneration = 0L
+    private var swipeStopReady = false
+    private var swipeStopCarReads: Int? = null
+    private var swipeStopCarWatch: kotlinx.coroutines.Job? = null
+
+    private fun automotiveConnected(): Boolean =
+        session.connectedControllers.any { it.packageName == "com.android.car.media" }
+
+    private fun carInCharge(): Boolean =
+        automotiveConnected() || graph.car.state.value.connected || graph.car.unreadableWithController()
+
+    private fun awaitingCarRead(): Boolean =
+        swipeStopCarReads?.let { graph.car.readCount.value <= it } == true
 
     private fun cancelPendingSwipeStop() {
         swipeStopGeneration++
         pendingSwipeStop?.let(main::removeCallbacks)
         pendingSwipeStop = null
+        swipeStopReady = false
+        swipeStopCarReads = null
+        swipeStopCarWatch?.cancel()
+        swipeStopCarWatch = null
+    }
+
+    private fun finishSwipeStop(generation: Long) {
+        if (generation != swipeStopGeneration) return
+        if (Recovery.carriesOnWhenSwipedAway(automotiveConnected())) {
+            cancelPendingSwipeStop()
+            return
+        }
+        if (Recovery.carriesOnWhenSwipedAway(carInCharge()) || awaitingCarRead()) {
+            swipeStopReady = true
+            pendingSwipeStop?.let(main::removeCallbacks)
+            pendingSwipeStop = null
+            if (swipeStopCarWatch == null) {
+                swipeStopCarWatch = scope.launch {
+                    kotlinx.coroutines.flow.merge(graph.car.state, graph.car.readCount).collect {
+                        finishSwipeStop(generation)
+                    }
+                }
+            }
+            return
+        }
+        cancelPendingSwipeStop()
+        stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) return
+        if (Recovery.carriesOnWhenSwipedAway(carInCharge())) return
         Choices.take()
         if (!BuildConfig.NEXUS_ONE_HOST) {
             graph.phoneLink?.detachLocal()
@@ -691,20 +730,7 @@ class PlaybackService : MediaLibraryService() {
         }
         cancelPendingSwipeStop()
         val generation = swipeStopGeneration
-        var stopped = false
-        val stop = object : Runnable {
-            override fun run() {
-                if (stopped || generation != swipeStopGeneration) return
-                if (Recovery.carriesOnWhenSwipedAway(session.connectedControllers.any(::carController))) {
-                    cancelPendingSwipeStop()
-                    return
-                }
-                stopped = true
-                if (pendingSwipeStop === this) pendingSwipeStop = null
-                main.removeCallbacks(this)
-                stopSelf()
-            }
-        }
+        val stop = Runnable { finishSwipeStop(generation) }
         pendingSwipeStop = stop
         main.postDelayed(stop, 2_500)
         if (saved == null) {
@@ -3047,9 +3073,11 @@ class PlaybackService : MediaLibraryService() {
             // One-host mode: until Android Auto has answered whether the phone is in the car,
             // its controller connected here counts as the car (design D2 4.9). Here and not
             // after connecting: Media3 tells nothing after a car's browser has connected.
-            if (carController(controller)) cancelPendingSwipeStop()
+            if (controller.packageName == "com.android.car.media") cancelPendingSwipeStop()
             if (CarPresence.isAndroidAuto(controller.packageName)) {
-                cancelPendingSwipeStop()
+                if ((pendingSwipeStop != null || swipeStopReady) && graph.car.isListening()) {
+                    swipeStopCarReads = graph.car.reads
+                }
                 org.medianexus.music.update.CarControllers.connected(controller)
                 graph.car.controller(controller, true)
             }
@@ -3663,6 +3691,7 @@ class PlaybackService : MediaLibraryService() {
             org.medianexus.music.update.CarControllers.disconnected(controller)
             graph.browsing.gone(controller)
             graph.car.controller(controller, false)
+            if (swipeStopReady) finishSwipeStop(swipeStopGeneration)
             if (controller.uid != android.os.Process.myUid()) CarRecordWords.quietly {
                 val legacy = controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
                 graph.carLog.clientGone(controller.packageName, carApp(controller), legacyTransport = legacy)

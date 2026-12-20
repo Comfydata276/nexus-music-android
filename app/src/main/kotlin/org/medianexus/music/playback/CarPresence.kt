@@ -40,6 +40,15 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
     private val firstRead = MutableStateFlow(false)
     /** True once the initial read of Android Auto's provider has finished (whatever its outcome). */
     val settled: StateFlow<Boolean> = firstRead.asStateFlow()
+    private val readCounter = MutableStateFlow(0)
+    /** Completed provider reads (succeeded or failed), for callers awaiting a fresh answer. */
+    val readCount: StateFlow<Int> = readCounter.asStateFlow()
+
+    /** True when the latest provider read failed while an Android Auto controller is bound. */
+    fun unreadableWithController(): Boolean = synchronized(lock) { failures > 0 && controllers.isNotEmpty() }
+
+    /** Whether [listen] has started and controller edges will trigger a fresh provider read. */
+    fun isListening(): Boolean = ask != null
 
     /** Recap distinguishes absence of evidence from an answer of no connection. */
     fun recordedConnection(): Boolean? = synchronized(lock) {
@@ -98,6 +107,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         }
         retry = next?.let { later(it, again) }
         reads++
+        readCounter.value = reads
         firstRead.value = true
     }
 
