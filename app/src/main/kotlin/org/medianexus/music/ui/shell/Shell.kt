@@ -284,7 +284,7 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route) {
         Route.Radio -> org.medianexus.music.ui.lists.RadioPage()
         is Route.Mix -> org.medianexus.music.ui.mixes.MixPage(route)
         is Route.Stats -> org.medianexus.music.ui.stats.StatsPage(route)
-        Route.December -> org.medianexus.music.ui.stats.DecemberRoute(route)
+        Route.December -> org.medianexus.music.ui.stats.DecemberRoute(Route.December)
         is Route.Downloaded -> org.medianexus.music.ui.downloads.DownloadedListPage(route)
         Route.Licences -> org.medianexus.music.ui.settings.LicencesPage(onBack = navigator::backPressed)
         // (The same for requests: requests/RequestsBuild.)

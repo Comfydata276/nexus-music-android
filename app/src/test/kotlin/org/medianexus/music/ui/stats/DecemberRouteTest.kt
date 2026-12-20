@@ -467,6 +467,7 @@ class DecemberRouteTest {
             albums = listOf(Album(id = "al1", name = "Paper Tracks", artist = "Juniper Static", displayArtist = "Juniper Static")),
             artists = listOf(Artist(id = "ar1", name = "Juniper Static")),
             stamp = CopyStamp(1, "", 1),
+            complete = true,
         )
         val playlists = mapOf("pl1" to Playlist(id = "pl1", name = "Night Drive", songCount = 2))
         val nav = Navigator.fresh()
@@ -538,6 +539,7 @@ class DecemberRouteTest {
             albums = emptyList(),
             artists = emptyList(),
             stamp = CopyStamp(2, "", 2),
+            complete = true,
         )
         drawnRow.config[SemanticsActions.OnClick].action!!.invoke()
         drawnMore.config[SemanticsActions.OnClick].action!!.invoke()
