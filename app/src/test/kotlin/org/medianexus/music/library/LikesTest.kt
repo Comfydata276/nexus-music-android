@@ -750,4 +750,59 @@ class LikesTest {
 
         assertFalse("older Liked list must not restore an album heart removed on a newer album page", likes.isAlbumLiked("al-1"))
     }
+
+    @Test
+    fun aLocalReLikeKeepsItsRowInLikedSongsWhenAnOlderLikedListArrives(): Unit = runBlocking {
+        val d = Song(id = "d", title = "D")
+        // 1. Start with a and b cached in the phone's last whole Liked list.
+        server = Found(songs = listOf(a, b))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a", "b"))
+
+        // On the PC unlike b; the phone sees the empty heart on a fresh album page (cached list still holds b).
+        now = 1_500
+        pages.fresh(PageSpec("album:al-1", Album.serializer()) {
+            Album(id = "al-1", songs = listOf(b.copy(starred = null)))
+        })
+        likes.waitFor(setOf("a"))
+
+        // 2. Slow Liked refresh starts at t=2000 (omits b; adds marker d so arrival is observable).
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, d))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // On the phone, tap b's heart at t=3000 and let the server accept it before the slow refresh returns.
+        // Because the cached list already contains b, PageCache.update skips the write (leaving its version
+        // unchanged so the older t=2000 refresh is still accepted when it lands).
+        now = 3_000
+        likes.set(b, true)
+        likes.waitFor(setOf("a", "b"))
+        withTimeout(never) { while (likes.pendingSongIds().isNotEmpty()) kotlinx.coroutines.delay(5) }
+
+        // 3. The older t=2000 Liked list lands: b must stay liked AND appear exactly once in Liked songs.
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertTrue("locally re-liked song b must stay liked", likes.isLiked("b"))
+        val shown = likes.songsOf(pages.kept(likedSpec))!!.map { it.id }
+        assertEquals("locally re-liked song b must appear exactly once in Liked songs", 1, shown.count { it == "b" })
+        assertEquals(setOf("a", "b", "d"), shown.toSet())
+
+        // A genuinely newer whole list (t=4000) without b still removes both heart and row.
+        now = 4_000
+        server = Found(songs = listOf(a, d))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a", "d"))
+        assertFalse(likes.isLiked("b"))
+        assertEquals(setOf("a", "d"), likes.songsOf(pages.kept(likedSpec))!!.map { it.id }.toSet())
+    }
 }
