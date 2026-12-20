@@ -45,9 +45,12 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import mockwebserver3.MockResponse
 import mockwebserver3.SocketEffect
@@ -149,6 +152,7 @@ class DecemberRouteTest {
     private val lookbackBodies = CopyOnWriteArrayList<JsonObject>()
     private val standInErrors = AtomicInteger()
     private val standInErrorLog = CopyOnWriteArrayList<String>()
+    private val accountEvents = ArrayDeque<String>()
     @Volatile private var refreshPressedNs = 0L
     @Volatile private var statsAtRefresh = 0
     @Volatile private var recording = "on"
@@ -210,8 +214,37 @@ class DecemberRouteTest {
             View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
         )
         root.layout(0, 0, w, h)
-        frames(100)
+        shadowOf(Looper.getMainLooper()).idle()
         composeRoot(root)?.measureAndLayoutForTest()
+    }
+
+    private fun recordAccountCall(envelope: JsonObject) {
+        val happened = envelope["happened"] as? JsonObject ?: return
+        val event = happened["event"] as? JsonObject ?: return
+        val atMs = (happened["at_ms"] as? JsonPrimitive)?.longOrNull
+        val line = when {
+            "failed" in event -> {
+                val f = event["failed"] as? JsonObject
+                val ask = (f?.get("ask") as? JsonPrimitive)?.longOrNull
+                val how = ((f?.get("failure") as? JsonObject)?.get("how") as? JsonPrimitive)?.contentOrNull
+                "failed(ask=$ask,how=$how)@$atMs"
+            }
+            "ask_cancelled" in event -> {
+                val ask = ((event["ask_cancelled"] as? JsonObject)?.get("ask") as? JsonPrimitive)?.longOrNull
+                "ask_cancelled(ask=$ask)@$atMs"
+            }
+            "answered" in event -> {
+                val a = event["answered"] as? JsonObject
+                val ask = (a?.get("ask") as? JsonPrimitive)?.longOrNull
+                val status = (a?.get("status") as? JsonPrimitive)?.intOrNull
+                "answered(ask=$ask,st=$status)@$atMs"
+            }
+            else -> return
+        }
+        synchronized(accountEvents) {
+            if (accountEvents.size >= 12) accountEvents.removeFirst()
+            accountEvents.addLast(line)
+        }
     }
 
     private fun nodes(activity: ComponentActivity): List<SemanticsNode> {
@@ -234,7 +267,7 @@ class DecemberRouteTest {
         withTimeoutOrNull(seconds * 1_000) {
             var v = look()
             while (v == null) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                ShadowSystemClock.advanceBy(Duration.ofMillis(20))
                 delay(20)
                 v = look()
             }
@@ -245,7 +278,7 @@ class DecemberRouteTest {
     private fun <T : Any> waitUi(activity: ComponentActivity, w: Int, h: Int, what: String, seconds: Long = 8, look: () -> T?): T {
         val deadline = System.nanoTime() + seconds * 1_000_000_000L
         while (System.nanoTime() < deadline) {
-            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+            ShadowSystemClock.advanceBy(Duration.ofMillis(25))
             layoutWindow(activity, w, h)
             look()?.let { return it }
             Thread.sleep(25)
@@ -256,10 +289,11 @@ class DecemberRouteTest {
         val sinceRefreshMs = if (refreshPressedNs == 0L) -1L else (System.nanoTime() - refreshPressedNs) / 1_000_000L
         val statsAfter = standIn.asked.count { it == "POST $STATS" } - statsAtRefresh
         val fail = Nexus.lastFailure?.let { "${it.javaClass.simpleName}:${it.message}" }
+        val recentCalls = synchronized(accountEvents) { accountEvents.toList() }
         throw AssertionError(
             "timed out waiting for $what; labels=$labels; dec=${dec?.status}/g${dec?.generation}/s${dec?.sequence}/w=${dec?.withdrawn}; " +
                 "stats=${st?.status}/p${st?.period}/g${st?.generation}; sinceRefreshMs=$sinceRefreshMs; statsAfterRefresh=$statsAfter; " +
-                "standInErrors=${standInErrors.get()}(${standInErrorLog.toList()}); lastFailure=$fail; asked=${standIn.asked.toList()}",
+                "standInErrors=${standInErrors.get()}(${standInErrorLog.toList()}); lastFailure=$fail; accountEvents=$recentCalls; asked=${standIn.asked.toList()}",
         )
     }
 
@@ -352,8 +386,11 @@ class DecemberRouteTest {
             }
             resp
         }
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(20)) })
         val nexus = checkNotNull(graph.nexus)
+        synchronized(accountEvents) { accountEvents.clear() }
+        Nexus::class.java.getDeclaredField("accountCallForTests").apply { isAccessible = true }
+            .set(nexus, ::recordAccountCall)
         waitFor("recording notice", seconds = 10) { nexus.shown.value?.notice }
         nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
         waitFor("verified lookback session", seconds = 10) { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
@@ -420,7 +457,7 @@ class DecemberRouteTest {
         val ticker = Thread {
             try {
                 while (running.get()) {
-                    ShadowSystemClock.advanceBy(Duration.ofMillis(250))
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(25))
                     Thread.sleep(25)
                 }
             } catch (_: InterruptedException) {
@@ -499,6 +536,8 @@ class DecemberRouteTest {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true
             }
         }
+        frames(400)
+        layoutWindow(activity, 640, 360)
         val all = nodes(activity)
         // Real SideRail occupies the leading 80 dp (80 px at mdpi); content starts at x >= 80 dp.
         val railTab = all.firstOrNull { nodeText(it) == "Home" }
@@ -980,6 +1019,8 @@ class DecemberRouteTest {
             }
             assertEquals("held automatic refresh Summary arrived at stand-in", 0L, arrivedA.count)
 
+            statsAtRefresh = standIn.asked.count { it == "POST $STATS" }
+            refreshPressedNs = System.nanoTime()
             val refreshBtn = nodes(activity).first { nodeText(it) == "Refresh" && it.config.getOrNull(SemanticsActions.OnClick) != null }
             refreshBtn.config[SemanticsActions.OnClick].action!!.invoke()
             layoutWindow(activity, 360, 640)
