@@ -7,6 +7,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -175,6 +176,7 @@ internal class AccountListening(
     private val elapsedNow: () -> Long = {
         try { SystemClock.elapsedRealtime() } catch (_: RuntimeException) { System.nanoTime() / 1_000_000L }
     },
+    private val workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     constructor(nexus: Nexus, clearHistory: suspend (AppScope) -> Unit, say: (String) -> Unit) :
         this(
@@ -210,7 +212,7 @@ internal class AccountListening(
     fun eventsSent() { sent.update { it + 1 } }
 
     private val random by lazy { SecureRandom() }
-    private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val workers = CoroutineScope(SupervisorJob() + workerDispatcher)
     private val routeLock = Any()
 
     // Active visible route state (mutated synchronously on route actions under `routeLock`).

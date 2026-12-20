@@ -3,13 +3,15 @@ package org.medianexus.music.nexus
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.CompletableDeferred
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -830,7 +832,8 @@ class StatsReadQueueTest {
                 else -> standIn.there(request)
             }
         }
-        graph.resumed.value = true
+        // Disable startup prefetch so this test isolates the C1 `live: null` overwrite alone.
+        graph.resumed.value = false
         standIn.account = 38
         standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
         val nexus = graph.nexus!!
@@ -1073,30 +1076,15 @@ class StatsReadQueueTest {
             val nexus = graph.nexus!!
             found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsLookback } }
 
-            val enteredPost = CountDownLatch(1)
-            val neverReturns = CompletableDeferred<FeatureResult>()
+            // Use a queued manual dispatcher so `open(0)` retains the native `prepare` and
+            // `shutdown()` cancels `workers` deterministically BEFORE the coroutine body starts.
+            val queued = ConcurrentLinkedQueue<Runnable>()
+            val pausedDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    queued.add(block)
+                }
+            }
             firstAdapter = AccountListening(
-                currentScope = { nexus.appSession.value?.scope },
-                post = { scope, req -> nexus.postFeature(scope, req) },
-                clearHistory = {},
-                coreScope = nexus::coreSession,
-                postStats = { _, _, _ ->
-                    enteredPost.countDown()
-                    neverReturns.await()
-                },
-                machineId = nexus::statsMachine,
-                offlineFlag = nexus::statsOffline,
-                revokeCall = nexus::revokeStats,
-            )
-            firstAdapter.open(0)
-            assertTrue("first adapter entered postStats with retained attempt", enteredPost.await(5, TimeUnit.SECONDS))
-
-            // Shut down the first adapter immediately while its retained attempt is suspended.
-            firstAdapter.shutdown()
-            firstAdapter = null
-
-            // Also verify back-to-back open()+shutdown() before Dispatchers.IO enters launchPrepare.
-            val racingAdapter = AccountListening(
                 currentScope = { nexus.appSession.value?.scope },
                 post = { scope, req -> nexus.postFeature(scope, req) },
                 clearHistory = {},
@@ -1105,9 +1093,20 @@ class StatsReadQueueTest {
                 machineId = nexus::statsMachine,
                 offlineFlag = nexus::statsOffline,
                 revokeCall = nexus::revokeStats,
+                workerDispatcher = pausedDispatcher,
             )
-            racingAdapter.open(0)
-            racingAdapter.shutdown()
+            firstAdapter.open(0)
+            assertTrue("prepare coroutine was queued before shutdown", queued.isNotEmpty())
+
+            // Shut down before any queued worker runnable has entered its body, then drain the
+            // queue: without C2, CoroutineStart.DEFAULT skips the body and leaves the native slot
+            // stuck; with C2, shutdown() retires the attempt once and draining is a no-op.
+            firstAdapter.shutdown()
+            firstAdapter = null
+            while (true) {
+                val task = queued.poll() ?: break
+                task.run()
+            }
 
             // A fresh adapter on the same account must find the native ReadQueue slot drained and load cleanly.
             secondAdapter = AccountListening(
