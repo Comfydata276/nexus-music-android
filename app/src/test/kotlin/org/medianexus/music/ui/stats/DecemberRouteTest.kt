@@ -210,7 +210,7 @@ class DecemberRouteTest {
             out += node
             node.children.forEach(::walk)
         }
-        walk(owner.unmergedRootSemanticsNode)
+        walk(owner.rootSemanticsNode)
         return out
     }
 
@@ -294,7 +294,8 @@ class DecemberRouteTest {
                         statsEmptyToday -> "lookback_empty"
                         else -> "lookback"
                     }
-                    val day = if (rule == "heard_30s") "2026-12-08" else query["from_date"]?.jsonPrimitive?.content ?: "2027-01-02"
+                    val from = query["from_date"]?.jsonPrimitive?.content
+                    val day = if (from == "2026-12-01") "2026-12-08" else from ?: "2027-01-02"
                     standIn.feature(kind, life = life, change = change, day = day)
                 }
                 SEND -> {
@@ -421,7 +422,7 @@ class DecemberRouteTest {
 
     @Test
     fun realShellLandscape640x360With80dpRailMeasures528dpAndUsesTwoFigureColumns() {
-        signedInDecember()
+        val (_, listening) = signedInDecember()
         val activity = mountShell(640, 360, landscape = true)
         waitUi(activity, 640, 360, "live shell mounted") {
             var mounted: Ui? = null
@@ -430,7 +431,10 @@ class DecemberRouteTest {
         }
         LiveScreen.act { it.open(Route.December) }
         waitUi(activity, 640, 360, "December figures in real landscape Shell") {
-            nodes(activity).firstOrNull { nodeText(it).contains("plays") && nodeText(it).contains("minutes listened").not() }
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true
+            }
         }
         val all = nodes(activity)
         // Real SideRail occupies the leading 80 dp (80 px at mdpi); content starts at x >= 80 dp.
@@ -492,11 +496,15 @@ class DecemberRouteTest {
                 }
             }
         }
-        val rowS1 = waitUi(activity, 360, 2400, "Glass Lantern TrackRow") {
-            nodes(activity).firstOrNull {
-                nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null
-            }
+        fun trackRow(title: String): SemanticsNode? = nodes(activity).firstOrNull {
+            it.config.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text == title &&
+                it.config.getOrNull(SemanticsProperties.ContentDescription) == null
         }
+        val rowS1 = waitUi(activity, 360, 2400, "Glass Lantern TrackRow") {
+            trackRow("Glass Lantern")?.takeIf { it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        val onlineActions = rowS1.config.getOrNull(SemanticsActions.CustomActions).orEmpty().map { it.label }
+        assertTrue("online TrackRow offers Add to queue: $onlineActions", onlineActions.any { it.contains("queue", ignoreCase = true) })
         // Tapping plays with DECEMBER_SOURCE_KEY.
         rowS1.config[SemanticsActions.OnClick].action!!.invoke()
         frames(100)
@@ -512,25 +520,23 @@ class DecemberRouteTest {
         assertEquals("s1", ui.menu?.song?.id)
         ui.menu = null
 
-        // Offline availability guard: unavailable song loses Add to queue action and shows Unavailable.
+        // Offline availability guard: unavailable song loses play click and Add to queue, and reports Unavailable.
         app.graph.settings.update { it.copy(offline = true) }
-        waitUi(activity, 360, 2400, "Glass Lantern unavailable offline") {
-            nodes(activity).firstOrNull {
-                nodeText(it).startsWith("Glass Lantern") && nodeText(it).contains("Unavailable")
-            }
+        val offlineRow = waitUi(activity, 360, 2400, "Glass Lantern unavailable offline") {
+            trackRow("Glass Lantern")?.takeIf { it.config.getOrNull(SemanticsProperties.StateDescription) == "Unavailable" }
         }
-        val offlineRow = nodes(activity).first { nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        assertNull("offline unavailable TrackRow must not be clickable to play", offlineRow.config.getOrNull(SemanticsActions.OnClick))
         val offlineActions = offlineRow.config.getOrNull(SemanticsActions.CustomActions).orEmpty().map { it.label }
         assertFalse("offline unavailable song cannot be queued: $offlineActions", offlineActions.any { it.contains("queue", ignoreCase = true) })
         app.graph.settings.update { it.copy(offline = false) }
-        waitUi(activity, 360, 2400, "Glass Lantern online again") {
-            nodes(activity).firstOrNull {
-                nodeText(it).startsWith("Glass Lantern") && !nodeText(it).contains("Unavailable") && it.config.getOrNull(SemanticsActions.OnClick) != null
+        val drawnRow = waitUi(activity, 360, 2400, "Glass Lantern online again") {
+            trackRow("Glass Lantern")?.takeIf {
+                it.config.getOrNull(SemanticsProperties.StateDescription) != "Unavailable" &&
+                    it.config.getOrNull(SemanticsActions.OnClick) != null
             }
         }
 
         // Remove s1 from the live library WITHOUT redrawing the row, then tap the already-drawn row & More.
-        val drawnRow = nodes(activity).first { nodeText(it).startsWith("Glass Lantern") && it.config.getOrNull(SemanticsActions.OnClick) != null }
         val drawnMore = nodes(activity).first {
             nodeText(it).contains("More options") && abs(it.boundsInRoot.center.y - drawnRow.boundsInRoot.center.y) <= 24f
         }
