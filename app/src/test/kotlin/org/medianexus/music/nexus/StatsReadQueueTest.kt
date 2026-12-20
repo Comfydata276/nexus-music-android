@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -171,18 +172,19 @@ class StatsReadQueueTest {
      * Real-app prefetch fault #1: a start-up prefetch whose 503 failure is delivered into
      * `driver_done` inside the app AFTER "Your stats" has attached (via a custom `postStats`
      * override that holds the prefetch reply past `open(0)` without OkHttp cancellation) must
-     * NEVER stamp error words onto the visible page or block it from reaching Ready with its
-     * look-back figures. (Core's single-slot `ReadQueue` settles the revoked prefetch before
-     * starting the visible pass, so holding inside `postStats` forces the real 503 reply into
-     * native `driver_done` after the visible route has taken ownership.)
+     * NEVER stamp error words onto the visible page — verified both at the held point after the
+     * late 503 settles (while visible Today is still held in Loading) and across every collected
+     * state emission through Ready.
      */
     @Test
     fun lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage() {
         val graph = makeGraph()
         val prefetchEntered = CountDownLatch(1)
         val releasePrefetch = CountDownLatch(1)
+        val visibleSummaryEntered = CountDownLatch(1)
+        val releaseVisibleSummary = CountDownLatch(1)
         val lookbackCalls = AtomicInteger(0)
-        val interceptFirst = AtomicBoolean(true)
+        val statsCallNum = AtomicInteger(0)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
@@ -200,6 +202,8 @@ class StatsReadQueueTest {
             }
         }
         var adapter: AccountListening? = null
+        val badStates = CopyOnWriteArrayList<Pair<String, String?>>()
+        var collectorJob: kotlinx.coroutines.Job? = null
         try {
             graph.resumed.value = false
             standIn.account = 31
@@ -208,17 +212,29 @@ class StatsReadQueueTest {
             val session = found("verified session") {
                 nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
             }
-            val sawErrorDuringTransition = AtomicBoolean(false)
             adapter = AccountListening(
                 currentScope = { nexus.appSession.value?.scope },
                 post = { scope, req -> nexus.postFeature(scope, req) },
                 clearHistory = {},
                 coreScope = nexus::coreSession,
                 postStats = { scope, req, attempt ->
-                    if (req.path == "/nexus/api/events/stats" && interceptFirst.compareAndSet(true, false)) {
-                        prefetchEntered.countDown()
-                        releasePrefetch.await(10, TimeUnit.SECONDS)
-                        FeatureResult.Checked(503, "")
+                    if (req.path == "/nexus/api/events/stats") {
+                        when (statsCallNum.incrementAndGet()) {
+                            1 -> {
+                                // Call 1: startup prefetch summary — hold past open(0), then return 503.
+                                prefetchEntered.countDown()
+                                releasePrefetch.await(10, TimeUnit.SECONDS)
+                                FeatureResult.Checked(503, "")
+                            }
+                            2 -> {
+                                // Call 2: visible Today summary — hold here so we can assert state
+                                // directly at the held point AFTER call 1's late 503 has settled.
+                                visibleSummaryEntered.countDown()
+                                releaseVisibleSummary.await(10, TimeUnit.SECONDS)
+                                nexus.postFeature(scope, req, stats = attempt)
+                            }
+                            else -> nexus.postFeature(scope, req, stats = attempt)
+                        }
                     } else {
                         nexus.postFeature(scope, req, stats = attempt)
                     }
@@ -228,26 +244,105 @@ class StatsReadQueueTest {
                 revokeCall = nexus::revokeStats,
             )
 
+            // Collect every state emission from before open(0) through Ready.
+            val collectorScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+            collectorJob = collectorScope.launch {
+                adapter.state.collect { st ->
+                    val allowedLoadingWords = st.status == "loading" && st.words == StatsWords["checking"]
+                    if (st.status == "error" || (st.words != null && !allowedLoadingWords)) {
+                        badStates += st.status to st.words
+                    }
+                }
+            }
+
             // Start-up prefetch enters postStats and holds inside the app while the user opens Your stats.
             adapter.prefetch(session.scope)
             assertTrue("startup prefetch entered postStats", prefetchEntered.await(5, TimeUnit.SECONDS))
             adapter.open(0)
-            // Release the held prefetch so a real 503 failure is delivered to native driver_done
-            // strictly AFTER visible open(0) has attached and advanced the generation.
-            releasePrefetch.countDown()
 
+            // Release the held prefetch so its 503 enters native driver_done strictly AFTER open(0)
+            // advanced the generation. Once call 2 enters postStats, call 1's late 503 has settled.
+            releasePrefetch.countDown()
+            assertTrue("visible Today summary entered postStats after late prefetch 503 settled", visibleSummaryEntered.await(5, TimeUnit.SECONDS))
+
+            // HELD-POINT ASSERTION: while visible Today is still held and after the late 503 has
+            // settled, state must be Loading with checking words (never Error / error words).
+            val atHeldPoint = awaitValue(seconds = 3) {
+                adapter.state.value.takeIf { it.status == "loading" && it.words == StatsWords["checking"] }
+            }
+            assertNotNull("state at held point must be loading with checking words; saw ${adapter.state.value}", atHeldPoint)
+            Thread.sleep(150)
+            val stillAtHeldPoint = adapter.state.value
+            assertEquals("held point status must remain loading after late 503 settled", "loading", stillAtHeldPoint.status)
+            assertEquals("held point words must remain checking after late 503 settled", StatsWords["checking"], stillAtHeldPoint.words)
+            assertNull("held point has no view yet", stillAtHeldPoint.view)
+
+            // Release visible Today summary and verify clean transition to Ready with words == null.
+            releaseVisibleSummary.countDown()
             val ready = awaitValue(seconds = 5) {
-                val st = adapter.state.value
-                if (st.status == "error" || st.words != null) sawErrorDuringTransition.set(true)
-                st.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+                adapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
             }
             assertNotNull("visible Today page loaded cleanly after late prefetch 503", ready)
-            assertFalse("late prefetch 503 must never stamp error words during or after load", sawErrorDuringTransition.get())
+            assertTrue("late prefetch 503 stamped unexpected error/words: $badStates", badStates.isEmpty())
             assertNull("ready page has no error words", ready!!.words)
             assertEquals("loaded page retains all 6 look-back figures", 6, ready.view!!.figures.size)
             assertTrue("lookback endpoint was queried for visible page", lookbackCalls.get() >= 1)
         } finally {
             releasePrefetch.countDown()
+            releaseVisibleSummary.countDown()
+            collectorJob?.cancel()
+            adapter?.shutdown()
+        }
+    }
+
+    /**
+     * Control for `lateFailedStartupPrefetchCannotStampErrorOntoLoadedPage` in the exact same
+     * custom `postStats` harness: delivering `FeatureResult.Checked(503, "")` to the CURRENT
+     * visible generation (since a non-visible prefetch can never publish to `screenState` on its
+     * own; see `AccountListening.kt:671-677`, `isVisibleRoute`) MUST surface `status == "error"`
+     * and error words.
+     */
+    @Test
+    fun currentGenerationSummary503StampsErrorInSameHarnessControl() {
+        val graph = makeGraph()
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                else -> standIn.there(request)
+            }
+        }
+        var adapter: AccountListening? = null
+        try {
+            graph.resumed.value = false
+            standIn.account = 54
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus = graph.nexus!!
+            found("verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback }
+            }
+            adapter = AccountListening(
+                currentScope = { nexus.appSession.value?.scope },
+                post = { scope, req -> nexus.postFeature(scope, req) },
+                clearHistory = {},
+                coreScope = nexus::coreSession,
+                postStats = { _, req, _ ->
+                    if (req.path == "/nexus/api/events/stats") FeatureResult.Checked(503, "")
+                    else FeatureResult.Stopped
+                },
+                machineId = nexus::statsMachine,
+                offlineFlag = nexus::statsOffline,
+                revokeCall = nexus::revokeStats,
+            )
+
+            adapter.open(0)
+            val errored = awaitValue(seconds = 5) {
+                adapter.state.value.takeIf { it.period == 0 && it.status == "error" && it.words != null }
+            }
+            assertNotNull("control 503 on current generation must surface status=error; saw ${adapter.state.value}", errored)
+            assertEquals("error", errored!!.status)
+            assertEquals(StatsWords["unreachable"], errored.words)
+        } finally {
             adapter?.shutdown()
         }
     }
