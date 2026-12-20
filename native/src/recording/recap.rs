@@ -802,7 +802,10 @@ impl Writer {
 /// Reads only: no writer is opened, no Off retried, nothing recovered, repaired or saved; those
 /// stay with the writers. A torn last line is skipped, as the writers' scans skip it.
 fn recent_read(legacy: &Path, scope: &Scope, through: u64) -> io::Result<Value> {
-    let Some(shipped) = journal::visible_starts(legacy, scope, through)? else { return Ok(json!([])); };
+    // With no ordinary Start in it the answer is what the line gave, nothing, so the phone shows
+    // its own Recently played file as before: the plays from before the Off come only beside one.
+    let Some(shipped) = journal::visible_starts(legacy, scope, through)?.filter(|starts| !starts.is_empty())
+    else { return Ok(json!([])); };
     let root = legacy.with_file_name(recap::JOURNAL_DIRECTORY);
     let account = root.join(scope.account.key()?);
     let retired = account.exists() && newest_life(&account)? > scope.life;
