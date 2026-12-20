@@ -203,9 +203,9 @@ class StatsPageTest {
         return buildJsonObject {
             put("starts", overview.starts)
             overview.firstMs?.let { put("first_ms", it) }
-            put("unique_songs", 2L)
-            put("unique_artists", 2L)
-            put("heard_ms", 45L * 60_000L)
+            put("unique_songs", if (overview.starts == 0L) 0L else 2L)
+            put("unique_artists", if (overview.starts == 0L) 0L else 2L)
+            put("heard_ms", if (overview.starts == 0L) 0L else 45L * 60_000L)
             put("partial", overview.partial != null)
             put("songs", rankList(overview.songs))
             put("artists", rankList(overview.artists))
@@ -1111,23 +1111,37 @@ class StatsPageTest {
             assertTrue("Year 2024 must stay mounted after All time fails ($failedDiag); chips=$failedChips", "2024" in failedChips)
             assertTrue("Year 2025 must stay mounted after All time fails ($failedDiag); chips=$failedChips", "2025" in failedChips)
 
-            // Phase D: Move history life to 2 (empty history) -> scroll to end and verify old years are gone.
+            // Phase D: Move history life to 2 (empty history) -> mounted page reopens All time on
+            // its own; scroll to end and verify old years are gone and core's empty state is shown.
             failNext.set(false)
             currentOverview.set(ListeningOverview.empty)
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
             nexus.network(true)
             val deleted = kotlinx.coroutines.runBlocking { nexus.listening.delete(scope1, "a password long enough") }
-            assertTrue("delete moved history life to 2: $deleted", deleted is ListeningResult.Done)
-            found("life-2 empty All-time ready") {
+            val deletedScope = (deleted as? ListeningResult.Done)?.value
+            assertNotNull("delete moved history life to 2: $deleted", deletedScope)
+            val afterState = found("life-2 empty All-time ready") {
                 settle(controller.get(), 50)
                 nexus.listening.state.value.takeIf {
-                    it.scope?.life == JsonPrimitive(2) && it.period == StatsWords.all && it.status == "ready" && it.view?.starts == 0L
+                    it.scope == deletedScope && it.scope?.life == JsonPrimitive(2) &&
+                        it.period == StatsWords.all && it.status == "ready" && it.view?.starts == 0L
                 }
             }
+            assertNull("firstMs must be null after life change", afterState.firstMs)
             val afterLifeChips = mountedFilterRowChips()
             val afterLifeDiag = stateDiag()
+            assertEquals(
+                "Only ordinary filters must remain after life change ($afterLifeDiag)",
+                listOf("Everything", "Last 3 months", "Last 6 months", "Last 12 months"),
+                afterLifeChips,
+            )
             assertFalse("Year 2024 must clear after life change ($afterLifeDiag); chips=$afterLifeChips", "2024" in afterLifeChips)
             assertFalse("Year 2025 must clear after life change ($afterLifeDiag); chips=$afterLifeChips", "2025" in afterLifeChips)
+            val emptyLabels = nodes(composeRoot(controller.get().window.decorView)!!.semanticsOwner.rootSemanticsNode).map(::words)
+            assertTrue(
+                "Core empty message must render after life change ($afterLifeDiag); saw $emptyLabels",
+                StatsWords.empty(StatsWords.all) in emptyLabels,
+            )
         } finally {
             holdNext.set(false)
             releaseHeld.get().countDown()
