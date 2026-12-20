@@ -941,21 +941,33 @@ class LeftPlaceServiceTest {
         val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
         val headset = testHeadsetController()
         startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
 
-        // Do not hold the leaving save: early completion fires well before 2.5 s.
+        syncClockAndIdle()
+        val startMs = SystemClock.elapsedRealtime()
         svc.onTaskRemoved(null)
-        callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE)
+        assertNotNull("leaving save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
 
-        val save = awaitWhileSyncingMain(saves, 4_000)
+        @Suppress("DEPRECATION")
+        val admitted = callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE)
+        assertEquals("Pause command must be admitted", androidx.media3.session.SessionResult.RESULT_SUCCESS, admitted)
+        blocker.countDown()
+
+        val save = awaitWhileSyncingMain(saves, 2_000)
         assertNotNull("leaving save must finish", save)
-        val stopUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800)
+        val stopUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
         while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < stopUntil) {
-            shadowOf(Looper.getMainLooper()).idle()
+            syncClockAndIdle()
             Thread.sleep(15)
         }
         assertTrue(
             "a paused Pause arriving during swipe wait must not cancel the early completion stop",
             shadowOf(svc).isStoppedBySelf,
+        )
+        assertTrue(
+            "early completion stop must run before the 2,500 ms fallback (elapsed=${SystemClock.elapsedRealtime() - startMs} ms)",
+            SystemClock.elapsedRealtime() - startMs < 2_500L,
         )
     }
 
@@ -1015,19 +1027,25 @@ class LeftPlaceServiceTest {
     fun ordinary_queue_edit_during_swipe_wait_does_not_cancel_pending_stop() {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
         val svc = signedInServiceWithSharingReady()
+        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
         val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
         val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
         val ownApp = testOwnAppController()
         startLocalPlayback(svc)
+        assertEquals("queue must start with two songs", 2, player.queue.playingUids().size)
+        val secondUid = player.queue.playingUids()[1]
         val blocker = CountDownLatch(1)
         holdSave = blocker
 
         svc.onTaskRemoved(null)
         assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
 
-        // Ordinary QueueEdit (removing an entry while paused) must NOT cancel pending swipe stop.
-        val removeArgs = Bundle().apply { putInt("index", 1) }
+        // Ordinary QueueEdit (removing the second entry by uid while paused) must NOT cancel pending swipe stop.
+        val removeArgs = Bundle().apply { putLong("uid", secondUid) }
         callback.onCustomCommand(session, ownApp, SessionCommand(AppActions.REMOVE, Bundle.EMPTY), removeArgs)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("REMOVE must actually shrink the queue", 1, player.queue.playingUids().size)
+
         shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
         blocker.countDown()
         val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
@@ -1036,7 +1054,7 @@ class LeftPlaceServiceTest {
             Thread.sleep(15)
         }
         assertTrue(
-            "ordinary QueueEdit (shuffle) while paused must not cancel pending swipe stop",
+            "ordinary QueueEdit (REMOVE) while paused must not cancel pending swipe stop",
             shadowOf(svc).isStoppedBySelf,
         )
     }
