@@ -1373,4 +1373,98 @@ class StatsPageTest {
             uploadHeld.countDown()
         }
     }
+
+    /**
+     * R-PS5F SHOULD 1: if `graph.resumed` flips false -> true with NO recomposition in between
+     * (e.g. a quick power-button lock/unlock where Graph's Default collector calls `hide()` while
+     * Compose only sees `visible == true -> true`), the visible Your stats page must still restore
+     * to Ready instead of sticking at "Checking...".
+     */
+    @Test
+    fun pausedThenResumedWithoutRecompositionRestoresVisibleStatsPage() {
+        val graph = app.graph
+        val uploadHeld = java.util.concurrent.CountDownLatch(1)
+        val overview = sampleOverview(partial = null)
+
+        standIn.answer = { request ->
+            when (request.url.encodedPath) {
+                "/nexus/api/hello" -> {
+                    val plain = standIn.feature("hello_recap")
+                    val body = Json.parseToJsonElement(okio.Buffer().also { plain.body!!.writeTo(it) }.readUtf8()).jsonObject
+                    val more = JsonObject(body + ("has" to JsonArray(body.getValue("has").jsonArray + JsonPrimitive("stats_overview"))))
+                    MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(more.toString()).build()
+                }
+                "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
+                "/nexus/api/events/stats" -> standIn.feature("stats", life = 1L, change = 1L)
+                "/nexus/api/events/overview" -> standIn.feature("overview_custom", life = 1L, change = 1L, overview = overviewWire(overview))
+                "/nexus/api/events/send" -> {
+                    uploadHeld.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                    MockResponse.Builder().code(503).build()
+                }
+                else -> standIn.there(request)
+            }
+        }
+
+        try {
+            graph.resumed.value = true
+            standIn.account = 15
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            val nexus: Nexus = graph.nexus!!
+            found("recording notice") { nexus.shown.value?.notice }
+            nexus.press(buildJsonObject { put("notice_seen", buildJsonObject {}) })
+            found("verified session") { nexus.appSession.value?.takeIf { it.verified && it.statsOverview } }
+            val account = found("account graph") { graph.accounts.state.value }
+
+            val ui = Ui(graph, Navigator.fresh())
+            ui.account = account
+            ui.navigator.open(Route.Stats(period = 0))
+            val route = ui.navigator.visible.last().route as Route.Stats
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+            controllers += controller
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        Box(Modifier.width(360.dp).height(1200.dp)) {
+                            StatsPage(route)
+                        }
+                    }
+                }
+            }
+
+            found("initial Today ready") {
+                settle(controller.get(), 50)
+                nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
+            }
+
+            // Flip resumed false -> wait for Graph's Default collector to hide() WITHOUT calling
+            // settle()/frames() so Compose never observes the paused edge -> flip resumed true.
+            graph.resumed.value = false
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (nexus.listening.state.value.status != "cleared" && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals("Graph collector must have hidden stats on pause", "cleared", nexus.listening.state.value.status)
+            graph.resumed.value = true
+
+            // Now pump Compose frames: visible stats page MUST restore to Ready (not stay cleared/Checking).
+            val restored = runBlocking {
+                withTimeoutOrNull(3_000) {
+                    while (true) {
+                        settle(controller.get(), 50)
+                        val st = nexus.listening.state.value
+                        if (st.period == 0 && st.status == "ready" && st.view != null) return@withTimeoutOrNull st
+                        delay(40)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    null
+                }
+            }
+            assertNotNull(
+                "Visible Your stats must restore to Ready after pause->resume with no intermediate recomposition; state=${nexus.listening.state.value}",
+                restored,
+            )
+        } finally {
+            uploadHeld.countDown()
+        }
+    }
 }
