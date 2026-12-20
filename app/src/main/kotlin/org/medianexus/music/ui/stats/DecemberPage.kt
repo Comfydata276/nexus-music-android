@@ -1,21 +1,80 @@
 package org.medianexus.music.ui.stats
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.medianexus.music.R
 import org.medianexus.music.net.Album
 import org.medianexus.music.net.Artist
 import org.medianexus.music.net.Playlist
 import org.medianexus.music.net.Song
+import org.medianexus.music.ui.lists.LARGE_TYPE
+import org.medianexus.music.ui.parts.Cover
+import org.medianexus.music.ui.parts.CoverShape
+import org.medianexus.music.ui.parts.IconButton
+import org.medianexus.music.ui.parts.Refreshable
+import org.medianexus.music.ui.parts.TitleBar
 import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.stats.DecemberView.Block
+import org.medianexus.music.ui.stats.DecemberView.Section
+import org.medianexus.music.ui.stats.DecemberView.Status
+import org.medianexus.music.ui.stats.DecemberView.TargetKind
+import org.medianexus.music.ui.theme.Theme
 
-/** What a December row does when chosen, and the cover it shows: found again at the tap. */
-internal class DecemberRowAction(val cover: String, val run: () -> Unit)
+/** What a December row does when chosen, the cover it shows and, for a song, its menu (long
+ *  press, as on Your stats): found again at the tap. */
+internal class DecemberRowAction(val cover: String, val menu: (() -> Unit)? = null, val run: () -> Unit)
 
 /** Finds a row's live action by its core target, or null: the row is then plain text. */
 internal fun interface DecemberTargets {
     fun resolve(target: DecemberView.Target): DecemberRowAction?
 }
 
-/** The library as December rows are matched by ID: what is in it now. */
+/** The library as December rows are matched by ID: what is in it now. A thin seam for the
+ *  route unit: "is this still in the library" must become the one rule Your stats uses. */
 internal class DecemberLibrary(
     val songs: Map<String, Song> = emptyMap(),
     val artists: Map<String, Artist> = emptyMap(),
@@ -30,11 +89,44 @@ internal fun decemberTargets(
     library: () -> DecemberLibrary,
     play: (songs: List<Song>, start: Int, context: String) -> Unit,
     open: (Route) -> Unit,
-): DecemberTargets = DecemberTargets { null }
+    menu: (Song) -> Unit = {},
+): DecemberTargets {
+    val songLists = view.blocks.filterIsInstance<Block.Ranked>().filter { it.section == Section.SONGS }
+    return DecemberTargets { target ->
+        val now = library()
+        when (target.kind) {
+            TargetKind.SONG -> now.songs[target.id]?.let { song ->
+                DecemberRowAction(song.coverArt, menu = { library().songs[target.id]?.let(menu) }) {
+                    val list = songLists.firstOrNull { block -> block.rows.any { it.target == target } } ?: return@DecemberRowAction
+                    val current = library()
+                    val songs = list.rows.mapNotNull { row -> row.target?.takeIf { it.kind == TargetKind.SONG }?.let { current.songs[it.id] } }
+                    val start = songs.indexOfFirst { it.id == target.id }
+                    if (start >= 0) play(songs, start, list.heading)
+                }
+            }
+            TargetKind.ARTIST -> now.artists[target.id]?.let { artist ->
+                DecemberRowAction(artist.coverArt) { library().artists[target.id]?.let { open(Route.Artist(it.id, it.name, it.coverArt)) } }
+            }
+            TargetKind.ALBUM -> now.albums[target.id]?.let { album ->
+                DecemberRowAction(album.coverArt) { library().albums[target.id]?.let { open(Route.Album(it.id, it.name, it.artistLabel, it.coverArt)) } }
+            }
+            TargetKind.PLAYLIST -> now.playlists[target.id]?.let { playlist ->
+                DecemberRowAction(playlist.coverArt) { library().playlists[target.id]?.let { open(Route.Playlist(it.id, it.name, it.coverArt)) } }
+            }
+            // As Your stats opens a genre: by its name, with no library check.
+            TargetKind.GENRE -> target.id.takeIf(String::isNotEmpty)?.let { DecemberRowAction("") { open(Route.Genre(it)) } }
+        }
+    }
+}
 
-/** Headline figure columns: two at 360 dp, three at 640 dp landscape, one at 2.0x text or a
- *  narrow width; never more than there are figures. */
-internal fun decemberFigureColumns(availableWidthDp: Float, fontScale: Float, count: Int): Int = 0
+/** Headline figure columns: two at 360 dp, three at 640 dp landscape, one above large type
+ *  (2.0x) or at a narrow width; never more than there are figures. */
+internal fun decemberFigureColumns(availableWidthDp: Float, fontScale: Float, count: Int): Int = when {
+    count <= 1 || fontScale > LARGE_TYPE -> 1
+    availableWidthDp >= 560f -> minOf(3, count)
+    availableWidthDp >= 280f -> 2
+    else -> 1
+}
 
 /** "Your December 2026": core's [DecemberView] drawn as it is. Unreachable until the route unit. */
 @Composable
@@ -46,4 +138,201 @@ internal fun DecemberPage(
     targets: DecemberTargets,
     announce: ((String) -> Unit)? = null,
 ) {
+    val screen = LocalView.current
+    val say by rememberUpdatedState(announce ?: { words: String -> @Suppress("DEPRECATION") screen.announceForAccessibility(words) })
+    // Core's summary is heard once when the page arrives and when its status or answer changes,
+    // never as a stop of its own (on the title or anywhere else) and never on a scroll.
+    LaunchedEffect(view.status, view.accessibleSummary) { say(view.accessibleSummary) }
+    val large = LocalDensity.current.fontScale > LARGE_TYPE
+    Column(Modifier.fillMaxSize()) {
+        TitleBar(view.title, onBack = onBack) {
+            IconButton(R.drawable.ic_refresh_cw, view.refreshLabel, onRefresh, tint = Theme.colors.text)
+        }
+        Refreshable(refreshing, onRefresh) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                item(key = "subtitle") { Line(view.subtitle) }
+                item(key = "rule") { Line(view.ruleNote) }
+                when (view.status) {
+                    Status.LOADING, Status.ERROR ->
+                        view.statusMessage?.let { item(key = "status") { Line(it, Modifier.padding(vertical = 24.dp)) } }
+                    Status.EMPTY, Status.READY -> {
+                        lines("notice", view.notices)
+                        view.emptyMessage?.let { item(key = "empty") { Line(it, Modifier.padding(vertical = 24.dp)) } }
+                        lines("empty-note", view.emptyNotes)
+                        view.blocks.forEachIndexed { index, block -> drawBlock(index, block, targets, large) }
+                        view.about?.let { item(key = "about") { About(it) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.lines(key: String, lines: List<String>) =
+    lines.forEachIndexed { index, line -> item(key = "$key/$index") { Line(line) } }
+
+private fun LazyListScope.drawBlock(index: Int, block: Block, targets: DecemberTargets, large: Boolean) {
+    when (block) {
+        is Block.Overview -> {
+            item(key = "first-song/$index") { FirstSongCard(block.firstSong) }
+            item(key = "figures/$index") { Figures(block.figures) }
+            lines("notes/$index", block.notes)
+        }
+        is Block.Ranked -> {
+            item(key = "heading/$index") { Heading(block.heading) }
+            block.summary?.let { item(key = "summary/$index") { Line(it) } }
+            item(key = "note/$index") { Line(block.note) }
+            block.rows.forEachIndexed { row, line ->
+                item(key = "row/$index/$row") { RankedRow(block.section, line, targets, large) }
+            }
+            lines("footnotes/$index", block.footnotes)
+        }
+        // 7e draws the 31 day bars inside this block, after its lines, and the Habits block
+        // (weekday and hour, S6's HabitPlot) as its own item straight after it. Nothing here yet.
+        is Block.Days -> item(key = "days/$index") { Days(block) }
+    }
+}
+
+private val muted: TextStyle @Composable get() = Theme.type.rowDetail.copy(color = Theme.colors.muted)
+
+@Composable
+private fun Line(text: String, modifier: Modifier = Modifier) {
+    BasicText(text, modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp), style = Theme.type.body.copy(color = Theme.colors.muted))
+}
+
+@Composable
+private fun Heading(text: String) {
+    BasicText(
+        text,
+        Modifier.fillMaxWidth().padding(start = Theme.dimens.pagePad, end = Theme.dimens.pagePad, top = 16.dp, bottom = 4.dp).semantics { heading() },
+        style = Theme.type.section.copy(color = Theme.colors.text),
+    )
+}
+
+/** Block A's card, heard as core's one sentence. Only the title may shorten (two lines); the
+ *  time has a line of its own and wraps, never cut. */
+@Composable
+private fun FirstSongCard(song: DecemberView.FirstSong) {
+    val style = Theme.type.rowTitle.copy(color = Theme.colors.text)
+    val measurer = rememberTextMeasurer()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)
+            .clip(RoundedCornerShape(Theme.dimens.radius))
+            .background(Theme.colors.raised)
+            .clearAndSetSemantics { contentDescription = song.spoken }
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        BasicText(song.heading, Modifier.fillMaxWidth(), style = muted)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val room = constraints.maxWidth
+            val bounded = constraints.hasBoundedWidth
+            val shown = remember(song.title, style, room, measurer) {
+                if (!bounded || room <= 0) song.title else fitTitleToLines(song.title) { candidate ->
+                    !measurer.measure(text = candidate, style = style, maxLines = 2, constraints = Constraints(maxWidth = room)).hasVisualOverflow
+                }
+            }
+            BasicText(shown, Modifier.fillMaxWidth(), style = style, maxLines = 2)
+        }
+        for (line in listOfNotNull(song.artist, song.album, song.playlist, song.time)) BasicText(line, Modifier.fillMaxWidth(), style = muted)
+    }
+}
+
+/** Headline figures in equal tiles, each heard as core's spoken line; a number shrinks to fit
+ *  its tile rather than being cut, as on Your stats. */
+@Composable
+private fun Figures(figures: List<DecemberView.Figure>) {
+    val scale = LocalDensity.current.fontScale
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp)) {
+        val across = decemberFigureColumns(maxWidth.value, scale, figures.size)
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            for (line in figures.chunked(across)) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    for (figure in line) Figure(figure, Modifier.weight(1f).fillMaxHeight())
+                    repeat(across - line.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Figure(figure: DecemberView.Figure, modifier: Modifier) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(Theme.dimens.radius))
+            .background(Theme.colors.raised)
+            .clearAndSetSemantics { contentDescription = figure.spoken }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+    ) {
+        figure.value?.let {
+            BasicText(
+                it,
+                style = Theme.type.hero.copy(color = Theme.colors.text, fontSize = 28.sp),
+                maxLines = 1,
+                softWrap = false,
+                autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 28.sp, stepSize = 1.sp),
+            )
+        }
+        BasicText(figure.label, style = muted)
+    }
+}
+
+/** A row of Blocks B–D. In the library: a song is heard and chosen as a song row on Your stats
+ *  ("Play", its menu on a long press; TrackRow.kt:130-134), another row is a button opening its
+ *  page. Not in the library: plain text, no keyboard stop. A cover slot on all but Genres. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RankedRow(section: Section, row: DecemberView.Row, targets: DecemberTargets, large: Boolean) {
+    val action = row.target?.let(targets::resolve)
+    val chosen = { row.target?.let(targets::resolve)?.run?.invoke(); Unit }
+    val press = when {
+        action == null -> Modifier
+        section == Section.SONGS -> Modifier.combinedClickable(onClickLabel = stringResource(R.string.play), onLongClick = action.menu, onClick = chosen)
+        else -> Modifier.clickable(role = Role.Button, onClick = chosen)
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = Theme.dimens.touch)
+            .then(press)
+            .clearAndSetSemantics { contentDescription = row.spoken }
+            .padding(horizontal = Theme.dimens.pagePad, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (section != Section.GENRES) Box(Modifier.size(Theme.dimens.rowCover)) {
+            if (!action?.cover.isNullOrEmpty()) Cover(action!!.cover, Modifier.fillMaxSize(), CoverShape.ROW)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(row.name, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
+            if (row.detail.isNotEmpty()) BasicText(row.detail, style = muted)
+            if (large) BasicText(row.count, style = muted)
+        }
+        if (!large) BasicText(row.count, style = muted)
+    }
+}
+
+@Composable
+private fun Days(days: Block.Days) {
+    Column(
+        Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = days.spoken },
+    ) {
+        Heading(days.heading)
+        for (line in days.lines + days.notes) Line(line)
+    }
+}
+
+/** The closing text: heard once, whole, and a keyboard stop so the keyboard can reach the end. */
+@Composable
+private fun About(about: DecemberView.About) {
+    Column(
+        Modifier.fillMaxWidth().padding(top = 8.dp).semantics(mergeDescendants = true) {}.focusable(),
+    ) {
+        Heading(about.heading)
+        for (line in about.lines) Line(line)
+    }
 }
