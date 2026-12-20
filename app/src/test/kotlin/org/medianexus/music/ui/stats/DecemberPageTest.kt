@@ -198,9 +198,9 @@ class DecemberPageTest {
             assertNull("$tag: as on Your stats, no button role", playable.config.getOrNull(SemanticsProperties.Role))
             assertNotNull("$tag: its menu on a long press", playable.config.getOrNull(SemanticsActions.OnLongClick))
             assertTrue("$tag: Add to queue, as everywhere", "Add to queue" in actions(playable))
-            val genre = rows.single { said(it) == (view.blocks[3] as DecemberView.Block.Ranked).rows[0].spoken }
-            assertEquals("$tag: another row in the library is a button", Role.Button, genre.config.getOrNull(SemanticsProperties.Role))
-            assertNotNull("$tag: and can be chosen", genre.config.getOrNull(SemanticsActions.OnClick))
+            val genreRow = rows.single { said(it) == (view.blocks[3] as DecemberView.Block.Ranked).rows[0].spoken }
+            assertEquals("$tag: another row in the library is a button", Role.Button, genreRow.config.getOrNull(SemanticsProperties.Role))
+            assertNotNull("$tag: and can be chosen", genreRow.config.getOrNull(SemanticsActions.OnClick))
             assertNull("$tag: a row not in the library is no button", plain.config.getOrNull(SemanticsProperties.Role))
             assertNull("$tag: and cannot be chosen", plain.config.getOrNull(SemanticsActions.OnClick))
         }
