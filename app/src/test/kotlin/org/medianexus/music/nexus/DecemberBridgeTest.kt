@@ -76,6 +76,7 @@ class DecemberBridgeTest {
     private val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
     private val lookbackBodies = CopyOnWriteArrayList<JsonObject>()
     private val choiceCalls = CopyOnWriteArrayList<String>()
+    private val choiceReadNanos = CopyOnWriteArrayList<Long>()
     private val overviewCount = AtomicInteger(0)
 
     @Volatile private var recording = "on"
@@ -144,7 +145,9 @@ class DecemberBridgeTest {
                         switchOffArrived?.countDown()
                         holdSwitchOff?.await(30, TimeUnit.SECONDS)
                     }
-                    choiceCalls += word.ifEmpty { "read" }
+                    val kind = word.ifEmpty { "read" }
+                    if (kind == "read") choiceReadNanos += System.nanoTime()
+                    choiceCalls += kind
                     when (word) {
                         "off" -> { recording = "off"; inComparisons = false }
                         "on" -> { recording = "on"; inComparisons = true }
@@ -386,36 +389,71 @@ class DecemberBridgeTest {
         hold.countDown()
     }
 
+    /** Every HTTP reply in flight has been taken by core and the worker queue is drained. */
+    private fun settleWorker(nexus: Nexus) {
+        val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ThreadPoolExecutor
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        runBlocking {
+            withTimeout(15_000) {
+                while (true) {
+                    while (calls.activeCount > 0 || calls.queue.isNotEmpty()) delay(10)
+                    worker.submit {}.get(10, TimeUnit.SECONDS)
+                    if (calls.activeCount == 0 && calls.queue.isEmpty()) break
+                }
+            }
+        }
+    }
+
+    private fun wakeNexus(nexus: Nexus) {
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val wake = Nexus::class.java.getDeclaredMethod("wakeAccount").apply { isAccessible = true }
+        worker.submit { wake.invoke(nexus) }.get(10, TimeUnit.SECONDS)
+    }
+
     @Test
     fun recapWantedDemandRefcountsAcrossSettingsAndDecemberEndToEnd() {
         val (nexus, _) = signedInDecember()
+        // Drain sign-in/prefetch HTTP calls before advancing ShadowSystemClock so no in-flight
+        // request expires past CALL_WITHIN_MS + DISPATCH_ROOM_MS (22 s) and invalidates origin.
+        settleWorker(nexus)
         val inputs = CopyOnWriteArrayList<String>()
         nexus.onRecapInputForTests = { inputs += it }
 
         nexus.recapWanted(Nexus.RecapDemand.SETTINGS)
         waitFor("first wanted") { inputs.takeIf { it.count { e -> e == "recap_wanted" } == 1 } }
+        settleWorker(nexus)
 
         nexus.recapWanted(Nexus.RecapDemand.DECEMBER)
         // Leaving Settings while December still demands recap must NOT send recap_unwanted.
         nexus.recapUnwanted(Nexus.RecapDemand.SETTINGS)
-        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
-            .get(nexus) as java.util.concurrent.ScheduledExecutorService
-        worker.submit {}.get(10, TimeUnit.SECONDS)
+        settleWorker(nexus)
         assertEquals("unwanted must stay 0 while DECEMBER still holds demand", 0, inputs.count { it == "recap_unwanted" })
 
-        // Core's in_view stays true so advancing past 15 s still performs a live choice poll.
+        // Core's in_view stays true so advancing past 15 s and waking performs a live choice poll.
         val readsBefore = choiceCalls.count { it == "read" }
         ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+        wakeNexus(nexus)
         waitFor("live recap read while DECEMBER holds demand") {
             choiceCalls.takeIf { it.count { c -> c == "read" } > readsBefore }
         }
+        settleWorker(nexus)
 
-        // Releasing the last holder sends recap_unwanted and stops further reads.
+        // Releasing the last holder sends recap_unwanted, cancels wake, and starts zero reads after.
         nexus.recapUnwanted(Nexus.RecapDemand.DECEMBER)
         waitFor("unwanted once last holder leaves") { inputs.takeIf { it.count { e -> e == "recap_unwanted" } == 1 } }
+        settleWorker(nexus)
+        val releasedAtNanos = System.nanoTime()
         val readsAfter = choiceCalls.count { it == "read" }
+        val hellosAfter = standIn.asked.count { it == "GET /nexus/api/hello" }
         ShadowSystemClock.advanceBy(Duration.ofSeconds(20))
+        wakeNexus(nexus)
         runBlocking { delay(300) }
-        assertEquals("no more choice reads after last holder leaves", readsAfter, choiceCalls.count { it == "read" })
+        settleWorker(nexus)
+        assertEquals("no origin re-verify after release; asked=${standIn.asked.toList()}", hellosAfter, standIn.asked.count { it == "GET /nexus/api/hello" })
+        assertEquals("no more choice reads after last holder leaves; calls=$choiceCalls; asked=${standIn.asked.toList()}", readsAfter, choiceCalls.count { it == "read" })
+        assertEquals("zero choice reads started after release", 0, choiceReadNanos.count { it > releasedAtNanos })
     }
 }
