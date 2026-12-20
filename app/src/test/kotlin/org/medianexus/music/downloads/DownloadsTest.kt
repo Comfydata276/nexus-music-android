@@ -3004,6 +3004,81 @@ class DownloadsTest {
     }
 
     @Test
+    fun aTimedOutLargeRemovalThenKeptRowResumesBelowOneMegabyteAndFinishesInCatalogue() {
+        val songs = (1..64).map { song("row-${"%02d".format(it)}") }
+        val first = songs[0]
+        val second = songs[1]
+        val kept = songs.last()
+        val original = DownloadedList("playlist:big", songs = songs.map { it.id })
+        val later = DownloadedList("album:kept", songs = listOf(kept.id))
+        val index = DefaultDownloadIndex(database, "acct")
+        val secondGate = gate(second.id, after = 1_000)
+        val gate33 = gate(songs[32].id, after = 1_000)
+        val gate34 = gate(songs[33].id, after = 1_000)
+        val placed = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cutAtBytes = 150_000
+        val keptRequests = java.util.concurrent.atomic.AtomicInteger()
+        val meta = File(catalogue.dir, SongFetch.metaName("${kept.id}.flac"))
+        val metaExistsAtResume = java.util.concurrent.atomic.AtomicBoolean()
+        val metaTextAtResume = java.util.concurrent.atomic.AtomicReference("")
+        val engine = downloads()
+        run { engine.download(emptyList()) }
+        CrashPoints.at = { point ->
+            if (point == "placed") {
+                placed.countDown()
+                throughUninterrupted(release)
+            }
+        }
+        answerFor = { id, from ->
+            if (id != kept.id) null else when (keptRequests.incrementAndGet()) {
+                1 -> cutAt(kept.id, from, cutAtBytes)
+                2 -> {
+                    metaExistsAtResume.set(meta.isFile)
+                    metaTextAtResume.set(if (meta.isFile) meta.readText() else "")
+                    null
+                }
+                else -> null
+            }
+        }
+        try {
+            run { engine.download(songs, original) }
+            until("first writer placed and all 64 rows live") { placed.count == 0L && engine.pendingIds().size == 64 }
+            val removing = scope.async { engine.removeGroup(original.key, original.songs) }
+            until("first batch retiring") { first.id !in engine.pendingIds() }
+            shadowOf(Looper.getMainLooper()).idleFor(10_001, TimeUnit.MILLISECONDS)
+            assertEquals(Downloads.Toggled.RemoveIncomplete, run { removing.await() })
+            assertTrue(kept.id in engine.pendingIds())
+            CrashPoints.at = null
+            release.countDown()
+            secondGate.letThrough()
+            until("first batch retired") { index.getDownload(first.id) == null }
+
+            assertEquals(Asked.AlreadyDownloaded, run { engine.download(listOf(kept), later) })
+            assertNull(catalogue.collection(original.key))
+            until("kept song settled after resume") { !engine.state.value.busy && keptRequests.get() >= 2 }
+        } finally {
+            CrashPoints.at = null
+            answerFor = null
+            release.countDown()
+            secondGate.letThrough()
+            gate33.letThrough()
+            gate34.letThrough()
+        }
+
+        val ranges = synchronized(asked) {
+            asked.filter { it.url.queryParameter("id") == kept.id && it.url.encodedPath.contains("stream") }
+                .map { it.headers["Range"] }
+        }
+        assertFalse(catalogue.has(first.id))
+        assertTrue("resume record must exist after drop below 1 MiB", metaExistsAtResume.get())
+        assertTrue("resume record must hold $cutAtBytes synced bytes: ${metaTextAtResume.get()}", "\"synced\":$cutAtBytes" in metaTextAtResume.get())
+        assertEquals(listOf(null, "bytes=$cutAtBytes-"), ranges)
+        assertTrue("retained song must finish in the catalogue", catalogue.has(kept.id))
+        assertArrayEquals(files.getValue(kept.id), catalogue.fileOf(kept.id)!!.readBytes())
+    }
+
+    @Test
     fun aPlaylistWithAnUnplayableMemberCanBeRemoved() {
         val saved = savedForRemoval("song-1")
         val list = DownloadedList("playlist:two", songs = listOf(saved.id, "♪"))
