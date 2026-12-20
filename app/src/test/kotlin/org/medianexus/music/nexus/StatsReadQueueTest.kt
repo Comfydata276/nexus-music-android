@@ -168,8 +168,8 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Real-app prefetch fault #1: a start-up prefetch that fails late (e.g., 503 or 404 after
-     * "Your stats" has already opened and loaded its figures) must NEVER stamp error words onto
+     * Real-app prefetch fault #1: a start-up prefetch that fails late (strictly AFTER "Your stats"
+     * has already opened and reached Ready with its figures) must NEVER stamp error words onto
      * the loaded page or disturb its figures.
      */
     @Test
@@ -177,6 +177,7 @@ class StatsReadQueueTest {
         val graph = makeGraph()
         val prefetchArrived = CountDownLatch(1)
         val releasePrefetch = CountDownLatch(1)
+        val prefetchReturned = CountDownLatch(1)
         val lookbackCalls = AtomicInteger(0)
         val heldFirstStats = AtomicBoolean(true)
 
@@ -188,6 +189,7 @@ class StatsReadQueueTest {
                     if (heldFirstStats.compareAndSet(true, false)) {
                         prefetchArrived.countDown()
                         releasePrefetch.await(10, TimeUnit.SECONDS)
+                        prefetchReturned.countDown()
                         MockResponse.Builder().code(503).build()
                     } else if (request.url.encodedPath == "/nexus/api/events/stats") {
                         standIn.feature("stats")
@@ -213,18 +215,27 @@ class StatsReadQueueTest {
             found("verified session") {
                 nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
             }
-            // Start-up prefetch begins on the wire, then the user opens Your stats (Today).
+            // Start-up prefetch begins on the wire and stays held while the user opens Your stats.
             assertTrue("startup prefetch reached server", prefetchArrived.await(10, TimeUnit.SECONDS))
             nexus.listening.open(0)
-            // Release the old prefetch as a 503 failure.
-            releasePrefetch.countDown()
 
-            val ready = awaitValue(seconds = 3) {
+            // Wait for visible Today to reach Ready BEFORE releasing the old prefetch failure.
+            val ready = awaitValue(seconds = 5) {
                 nexus.listening.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
             }
-            assertNotNull("visible Today page loaded cleanly without prefetch error", ready)
-            assertNull("late failed prefetch must not stamp error words", ready!!.words)
-            assertTrue("loaded page retains look-back figures", ready.view!!.figures.size == 6)
+            assertNotNull("visible Today page loaded cleanly while old prefetch still held", ready)
+            assertNull("no error words before late failure release", ready!!.words)
+            assertEquals("loaded page retains look-back figures", 6, ready.view!!.figures.size)
+
+            // Now release the old prefetch as a 503 strictly AFTER Ready is on screen.
+            releasePrefetch.countDown()
+            assertTrue("late prefetch failure response returned", prefetchReturned.await(5, TimeUnit.SECONDS))
+            Thread.sleep(200)
+
+            val afterLateFailure = nexus.listening.state.value
+            assertEquals("Ready status must stand after late prefetch 503", "ready", afterLateFailure.status)
+            assertNull("late failed prefetch must not stamp error words onto loaded Ready page", afterLateFailure.words)
+            assertEquals("loaded page must retain all 6 look-back figures", 6, afterLateFailure.view?.figures?.size)
             assertTrue("lookback endpoint was queried for visible page", lookbackCalls.get() >= 1)
         } finally {
             releasePrefetch.countDown()
@@ -630,9 +641,9 @@ class StatsReadQueueTest {
     }
 
     /**
-     * Granting a write just before sign-out/retirement retains the owner until both the old
+     * Granting a write just before an actual sign-out retains the owner until both the old
      * driver terminal AND the granted ask's `transport_ended` settle, then starts exactly one
-     * replacement summary upon re-entry (and ignores any cleanup from an ungranted ask ID).
+     * replacement summary upon re-entry after signing back in.
      */
     @Test
     fun grantThenSignOutRetirementAndReentryJoinsWireEndOnce() {
@@ -641,15 +652,19 @@ class StatsReadQueueTest {
         val heldFirst = AtomicBoolean(true)
         val firstStatsArrived = CountDownLatch(1)
         val releaseFirstStats = CountDownLatch(1)
+        val firstStatsReturned = CountDownLatch(1)
+        val summaryCount = AtomicInteger(0)
 
         standIn.answer = { request ->
             when (request.url.encodedPath) {
                 "/nexus/api/hello" -> helloWith("stats_overview", "stats_lookback")
                 "/nexus/api/events/recap/notice" -> standIn.feature("recap_notice")
                 "/nexus/api/events/stats" -> {
+                    summaryCount.incrementAndGet()
                     if (armed.get() && heldFirst.compareAndSet(true, false)) {
                         firstStatsArrived.countDown()
                         releaseFirstStats.await(10, TimeUnit.SECONDS)
+                        firstStatsReturned.countDown()
                     }
                     standIn.feature("stats")
                 }
@@ -663,28 +678,52 @@ class StatsReadQueueTest {
             }
         }
         try {
-            graph.resumed.value = true
+            // Disable foreground startup prefetch so the summary latch can only catch open(2).
+            graph.resumed.value = false
             standIn.account = 37
             standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
             val nexus = graph.nexus!!
             found("verified session") {
                 nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
             }
+            assertEquals("no startup prefetch summary before open", 0, summaryCount.get())
+
             armed.set(true)
             nexus.listening.open(2)
-            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(2, TimeUnit.SECONDS))
+            assertTrue("first stats summary granted and arrived on wire", firstStatsArrived.await(5, TimeUnit.SECONDS))
+            assertEquals("exactly one granted summary on wire", 1, summaryCount.get())
 
-            // Retire the open route while the granted HTTP call is still on the wire, then re-enter.
+            // Perform an actual sign-out while the granted HTTP call is still on the wire.
+            nexus.press(buildJsonObject { put("sign_out", buildJsonObject {}) })
+            found("signed out while granted summary in flight") {
+                Unit.takeIf { nexus.appSession.value == null && nexus.shown.value?.screen == "sign_in" }
+            }
             nexus.listening.leave()
-            nexus.listening.open(1)
+
+            // Release the old wire call so driver_done + transport_ended join and drain the owner.
             releaseFirstStats.countDown()
+            assertTrue("old granted summary returned", firstStatsReturned.await(5, TimeUnit.SECONDS))
+
+            // Sign back in to the same account (still no startup prefetch) and open This week.
+            standIn.signIn(app, "harbour", advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+            found("re-signed-in verified session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsOverview }
+            }
+            val summariesBeforeReentry = summaryCount.get()
+            nexus.listening.open(1)
 
             val ready = awaitValue(seconds = 5) {
                 nexus.listening.state.value.takeIf { it.period == 1 && it.status == "ready" && it.view != null }
             }
-            assertNotNull("re-entered This week settled cleanly after old wire end", ready)
+            assertNotNull("re-entered This week settled cleanly after sign-out wire end", ready)
             assertNull("no stale error", ready!!.words)
             assertEquals("re-entered period loaded 6 figures", 6, ready.view!!.figures.size)
+            Thread.sleep(200)
+            assertEquals(
+                "re-entry after sign-out must issue exactly one replacement summary",
+                1,
+                summaryCount.get() - summariesBeforeReentry,
+            )
         } finally {
             releaseFirstStats.countDown()
         }
@@ -1198,7 +1237,13 @@ class StatsReadQueueTest {
             }
         }
         val zone = ZoneId.of("Australia/Brisbane")
-        val clock = AtomicReference(Instant.parse("2026-12-20T13:59:59Z")) // 2026-12-20 23:59:59 +10:00
+        // Start at noon (+10:00) so armMidnight() schedules a 12-hour delay and CANNOT fire during
+        // the 5-second wait to rescue the worker-led boundary advance.
+        val clock = AtomicReference(Instant.parse("2026-12-20T02:00:00Z")) // 2026-12-20 12:00:00 +10:00
+        assertTrue(
+            "midnight delay must be hours away so timer cannot rescue worker-led advance",
+            StatsCalendar(clock.get(), zone).nextMidnightDelayMs() > 10_000_000L,
+        )
         var customListening: AccountListening? = null
         try {
             graph.resumed.value = false
@@ -1296,19 +1341,15 @@ class StatsReadQueueTest {
                 workerDispatcher = pausedDispatcher,
             )
             firstAdapter.open(0)
-            assertTrue("prepare coroutine was queued before shutdown", queued.isNotEmpty())
+            assertTrue("both midnight and prepare runnables were queued before shutdown (size=${queued.size})", queued.size >= 2)
 
-            // Shut down before any queued worker runnable has entered its body, then drain the
-            // queue: without C2, CoroutineStart.DEFAULT skips the body and leaves the native slot
-            // stuck; with C2, shutdown() retires the attempt once and draining is a no-op.
+            // Shut down synchronously WITHOUT draining `queued`: this isolates shutdown()'s
+            // synchronous retirement from the CoroutineStart.ATOMIC worker finally fallback.
             firstAdapter.shutdown()
             firstAdapter = null
-            while (true) {
-                val task = queued.poll() ?: break
-                task.run()
-            }
 
-            // A fresh adapter on the same account must find the native ReadQueue slot drained and load cleanly.
+            // A fresh adapter on the same account MUST load cleanly while firstAdapter's queued
+            // worker runnables have still NEVER executed.
             secondAdapter = AccountListening(
                 currentScope = { nexus.appSession.value?.scope },
                 post = { scope, req -> nexus.postFeature(scope, req) },
@@ -1323,9 +1364,20 @@ class StatsReadQueueTest {
             val ready = awaitValue(seconds = 5) {
                 secondAdapter.state.value.takeIf { it.period == 0 && it.status == "ready" && it.view != null }
             }
-            assertNotNull("re-entry adapter after shutdown must load cleanly", ready)
+            assertNotNull("re-entry adapter must load cleanly BEFORE queued worker runnables drain", ready)
             assertEquals("re-entry loaded 6 figures", 6, ready!!.view!!.figures.size)
             assertNull("no error words stamped", ready.words)
+
+            // Now drain the cancelled queued runnables and verify they are no-ops and do not disturb secondAdapter.
+            while (true) {
+                val task = queued.poll() ?: break
+                task.run()
+            }
+            Thread.sleep(150)
+            val afterDrain = secondAdapter.state.value
+            assertEquals("secondAdapter stays ready after draining cancelled runnables", "ready", afterDrain.status)
+            assertEquals("secondAdapter keeps 6 figures after drain", 6, afterDrain.view?.figures?.size)
+            assertNull("secondAdapter has no error after drain", afterDrain.words)
         } finally {
             firstAdapter?.shutdown()
             secondAdapter?.shutdown()
