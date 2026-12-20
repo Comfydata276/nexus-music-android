@@ -1680,17 +1680,42 @@ class SignInTest {
             first.nexusKept.load()?.notes?.isNotEmpty() == true,
         )
 
-        // Restart the app with the backend back and press sign-in while the note is still waiting.
-        val before = standIn.asked.size
-        val second = plainGraph()
-        standIn.account = 74
-        standIn.signIn(app, advanceClock = { ShadowSystemClock.advanceBy(Duration.ofMillis(100)) })
+        // Hold POST /nexus/api/signout at the stand-in until AFTER sign-in is pressed, so the
+        // durable sign-out note is guaranteed to still be waiting at the moment of the press.
+        val signOutHeld = CountDownLatch(1)
+        val releaseSignOut = CountDownLatch(1)
+        val holdOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+        standIn.answer = { request ->
+            if (request.url.encodedPath == "/nexus/api/signout" && holdOnce.compareAndSet(true, false)) {
+                signOutHeld.countDown()
+                releaseSignOut.await(10, TimeUnit.SECONDS)
+            }
+            standIn.there(request)
+        }
+        try {
+            val before = standIn.asked.size
+            val second = plainGraph()
+            standIn.account = 74
+            val secondDriver = nexus(second)
+            assertTrue("Waiting sign-out note must arrive and hold on wire before sign-in press", signOutHeld.await(10, TimeUnit.SECONDS))
 
-        assertTrue("Second sign-in must reach SignedIn", second.session.state.value is SessionState.SignedIn)
-        val sent = standIn.asked.drop(before)
-        val signOutAt = sent.indexOf("POST /nexus/api/signout")
-        val signInAt = sent.indexOf("POST /nexus/api/signin")
-        assertTrue("Expected POST /nexus/api/signout before POST /nexus/api/signin; saw $sent", signOutAt >= 0 && signInAt > signOutAt)
+            // Press sign-in while POST /nexus/api/signout is still held on the wire.
+            press(secondDriver)
+            shown(secondDriver) { it.screen == "sign_in" && it.signIn.state == "working" }
+
+            // Release the waiting sign-out note and advance the clock so the sign-in completes.
+            releaseSignOut.countDown()
+            val signedIn = clockRunning {
+                until { second.session.state.value as? SessionState.SignedIn }
+            }
+            assertNotNull("Second sign-in must reach SignedIn once clock runs", signedIn)
+            val sent = standIn.asked.drop(before)
+            val signOutAt = sent.indexOf("POST /nexus/api/signout")
+            val signInAt = sent.indexOf("POST /nexus/api/signin")
+            assertTrue("Expected POST /nexus/api/signout before POST /nexus/api/signin; saw $sent", signOutAt >= 0 && signInAt > signOutAt)
+        } finally {
+            releaseSignOut.countDown()
+        }
     }
 
     @Test
