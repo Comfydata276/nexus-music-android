@@ -112,7 +112,7 @@ class RecapLikesTest {
 
     @After
     fun stop() {
-        account.close()
+        runBlocking { account.closeAndJoin() }
         watching.cancel()
         web.close()
     }
@@ -189,7 +189,7 @@ class RecapLikesTest {
         assertEquals(0, server.asked.size)
         // The app is started again before the like is delivered.
         val dirs = account.account.dirs
-        account.close().join()
+        account.closeAndJoin()
         org.medianexus.music.store.HeldChanges.restarted(heldFile)
         recap = RecordedActions()
         account = build(dirs)

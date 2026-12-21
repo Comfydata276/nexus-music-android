@@ -23,6 +23,7 @@ import org.junit.rules.TemporaryFolder
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.AccountWiring
 import org.medianexus.music.Reach
+import org.medianexus.music.closeAndJoin
 import org.medianexus.music.net.OfflineSwitch
 import org.medianexus.music.net.Song
 import org.medianexus.music.net.Subsonic
@@ -126,7 +127,7 @@ class SwitchedOffTest {
             everyTrigger(account, settings, reach, front)
             assertEquals("asked of the server: $asked", emptyList<String>(), asked.filter { it in itsRequests })
         } finally {
-            account.close()
+            account.closeAndJoin()
         }
     }
 
@@ -158,7 +159,7 @@ class SwitchedOffTest {
             // (The queue is another matter, and is still looked at.)
             assertTrue("asked of the server: $asked", "getPlayQueue" in asked)
         } finally {
-            account.close()
+            account.closeAndJoin()
         }
         assertTrue(history.setReadable(true))
         assertEquals("the file is exactly as it was", years, history.readText())
@@ -181,7 +182,7 @@ class SwitchedOffTest {
             assertTrue("asked of the server: $asked", "getPlaylists" in asked)
             assertTrue("asked of the server: $asked", "getPlayQueue" in asked)
         } finally {
-            account.close()
+            account.closeAndJoin()
         }
     }
 
@@ -215,7 +216,7 @@ class SwitchedOffTest {
         settings.commit { Chosen.made(it, Chosen.Did.Pin("p3", true), "key", 1_000) }
         assertEquals(listOf("p1", "p3"), settings.value.pinnedPlaylists)
         assertTrue(settings.flush())
-        account.close()
+        account.closeAndJoin()
         run.cancel()
 
         // The app starts again.
@@ -235,7 +236,7 @@ class SwitchedOffTest {
             val kept = settings.value.choices.toString()
             for (word in listOf("p1", "p3", "liked", "Ocean")) assertTrue(word, word in kept)
             assertFalse("p2" in kept)
-            account.close()
+            account.closeAndJoin()
         } finally {
             again.cancel()
         }

@@ -169,7 +169,7 @@ class HeldOrderTest {
     @After
     fun stop() {
         server.gate?.open?.countDown()
-        account.close()
+        runBlocking { account.closeAndJoin() }
         watching.cancel()
         web.close()
     }
@@ -327,7 +327,7 @@ class HeldOrderTest {
         account.pages.put(account.library.liked(), Found())
         // The app is started again before the like is delivered.
         val dirs = account.account.dirs
-        account.close()
+        account.closeAndJoin()
         org.medianexus.music.store.HeldChanges.restarted(heldFile)
         account = build(dirs)
         account.likes.liked.first { song.id in it }

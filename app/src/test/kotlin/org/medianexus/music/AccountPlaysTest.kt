@@ -2,6 +2,7 @@ package org.medianexus.music
 
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -33,9 +34,10 @@ class AccountPlaysTest {
         // before it began: the play was in the log and the server was never told).
         gate.held = true
         account.played("s1", 1_000_000_000L, "playlist:p", report = true)
-        account.close()
+        val closing = account.close()
         gate.release()
-        account.playLog.close().join()
+        closing.join()
+        account.scope.coroutineContext.job.join()
         // Its line in the log, and its change on the disk for the server.
         assertEquals("[\"s1\",1000000,\"playlist:p\"]\n", File(dirs.data, "plays.log").readText())
         val held = File(dirs.data, "held.json")
@@ -69,8 +71,7 @@ class AccountPlaysTest {
             assertEquals(0, account.playLog.state.value.size)
             assertEquals("", File(dirs.data, "plays.log").takeIf { it.isFile }?.readText().orEmpty())
         } finally {
-            account.close()
-            account.playLog.close().join()
+            account.closeAndJoin()
         }
     }
 

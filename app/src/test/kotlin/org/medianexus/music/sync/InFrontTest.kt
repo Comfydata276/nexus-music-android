@@ -20,6 +20,7 @@ import org.junit.rules.TemporaryFolder
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.AccountWiring
 import org.medianexus.music.Reach
+import org.medianexus.music.closeAndJoin
 import org.medianexus.music.net.OfflineSwitch
 import org.medianexus.music.net.Subsonic
 import org.medianexus.music.store.Account
@@ -98,7 +99,7 @@ class InFrontTest {
             until("a look once back") { looks.get() == 3 }
         } finally {
             InStepBuild.forTests = null
-            account.close()
+            account.closeAndJoin()
             scope.cancel()
             server.close()
         }
@@ -171,7 +172,7 @@ class InFrontTest {
             until("the next look") { looks.get() >= 3 }
         } finally {
             InStepBuild.forTests = null
-            account.close()
+            account.closeAndJoin()
             scope.cancel()
             server.close()
         }
@@ -236,7 +237,7 @@ class InFrontTest {
             until("a look on Wi-Fi") { records.get() == 6 && queues.get() == 3 }
         } finally {
             InStepBuild.forTests = null
-            account.close()
+            account.closeAndJoin()
             scope.cancel()
             server.close()
         }
