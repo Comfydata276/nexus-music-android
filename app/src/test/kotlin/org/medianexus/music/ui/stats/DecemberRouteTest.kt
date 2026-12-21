@@ -1292,9 +1292,14 @@ class DecemberRouteTest {
             nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
         }
         entry.config[SemanticsActions.OnClick].action!!.invoke()
+
+        // During the pop, "More options for Night Drive" is still clickable on the outgoing page.
+        fun playlistRow() = nodes(activity).firstOrNull { nodeText(it) == "Night Drive, 4 plays" }
+        fun clickablePlaylistRow() = playlistRow()?.takeIf { it.config.getOrNull(SemanticsActions.OnClick) != null }
+
         val initialRow = waitUi(activity, 360, 2400, "live clickable Night Drive playlist row on December") {
             if (listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         assertNotNull("Night Drive playlist row is live before predictive Back", initialRow)
         frames(400)
@@ -1315,7 +1320,7 @@ class DecemberRouteTest {
         settleWorker(nexus)
 
         assertEquals("cancelling predictive Back stays on December", Route.December, ui.navigator.visible.last().route)
-        val afterCancel = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") }
+        val afterCancel = playlistRow()
         assertNotNull("Night Drive playlist row still rendered after cancelled predictive Back", afterCancel)
         val click = afterCancel!!.config.getOrNull(SemanticsActions.OnClick)
         assertNotNull("Night Drive playlist row must remain clickable after cancelled predictive Back", click)
@@ -1325,7 +1330,7 @@ class DecemberRouteTest {
         settleWorker(nexus)
         layoutWindow(activity, 360, 2400)
         assertTrue("non-owner updateCandidates must not clear latest playlist candidates", latestPlaylistCandidates(listening).isNotEmpty())
-        val afterForeign = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        val afterForeign = clickablePlaylistRow()
         assertNotNull("non-owner updateCandidates must leave Night Drive clickable", afterForeign)
 
         // (3) December visible gate: hiding December under Now Playing must not wipe playlist candidates.
@@ -1337,7 +1342,7 @@ class DecemberRouteTest {
         ui.nowPlaying = false
         val afterNowPlaying = waitUi(activity, 360, 2400, "Night Drive clickable after Now Playing closes") {
             if (listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
 
         // (4) Mirror case: tap Night Drive -> Route.Playlist; predictive Back previewing December -> cancel -> commit -> Night Drive clickable again.
@@ -1365,14 +1370,17 @@ class DecemberRouteTest {
         activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 300f, 0.5f, BackEventCompat.EDGE_LEFT))
         layoutWindow(activity, 360, 2400)
         activity.onBackPressedDispatcher.onBackPressed()
-        val decAfterCommit = waitUi(activity, 360, 2400, "Night Drive clickable on December after committed Back from Playlist") {
+        waitUi(activity, 360, 2400, "Night Drive clickable on December after committed Back from Playlist") {
             if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         frames(400)
         layoutWindow(activity, 360, 2400)
         settleWorker(nexus)
-        decAfterCommit.config[SemanticsActions.OnClick].action!!.invoke()
+        // The transition can detach nodes. Press the row in the current tree.
+        val rowAtTap = clickablePlaylistRow()
+        assertNotNull("Night Drive must still be clickable after the Back transition", rowAtTap)
+        rowAtTap!!.config[SemanticsActions.OnClick].action!!.invoke()
         val opened2 = waitUi(activity, 360, 2400, "Route.Playlist reopened after mirror Back commit") {
             (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
         }
@@ -1384,7 +1392,7 @@ class DecemberRouteTest {
         ui.navigator.backPressed()
         waitUi(activity, 360, 2400, "returned to December before Stats commit") {
             if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         frames(400)
         layoutWindow(activity, 360, 2400)
