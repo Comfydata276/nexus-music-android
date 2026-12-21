@@ -8,10 +8,14 @@ import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.internal.concurrent.TaskRunner
 import org.junit.After
@@ -138,6 +142,28 @@ class LineTest {
         assertEquals(stamp, answer.backend)
         server.enqueue(MockResponse.Builder().body("{}").build())
         assertEquals(null, (ask() as Sent.Answer).backend)
+    }
+
+    @Test
+    fun theStandInAnswersTheRequestsQueueWithAStampedEmptyPage() {
+        val standIn = BackendStandIn(BackendStandIn.Broken.ABSENT)
+        standIn.backendThere = true
+        standIn.start()
+        try {
+            val body = """{"head":{"speaks":[1,1],"restore":1},"call":{"ask":"queue","after":null}}"""
+            val answer = exchange(
+                http, (standIn.address + "/nexus/api/requests").toHttpUrl(), post = true, authorization = "",
+                body = body.toByteArray(), userAgent = "test", withinMs = 10_000, most = 4096,
+            ) as Sent.Answer
+            assertEquals(200, answer.status)
+            assertEquals(BackendStandIn.BACKEND_ID, answer.backend)
+            val done = Json.parseToJsonElement(answer.body.decodeToString()).jsonObject.getValue("done").jsonObject
+            assertEquals(Json.parseToJsonElement("""{"answer":"queue","items":[],"next":null}"""), done["result"])
+            val stamp = done.getValue("receipt").jsonObject.getValue("stamp").jsonObject
+            assertEquals(JsonPrimitive(BackendStandIn.BACKEND_ID), stamp["backend"])
+        } finally {
+            standIn.stop()
+        }
     }
 
     @Test

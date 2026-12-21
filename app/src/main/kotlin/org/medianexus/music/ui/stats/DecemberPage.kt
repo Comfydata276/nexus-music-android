@@ -111,10 +111,11 @@ internal fun decemberTargets(
     menu: (Song) -> Unit = {},
     /** The phone's own state of a song at its place (`start`, as given to [play]) in its list. */
     songState: (song: Song, start: Int) -> DecemberSongState = { _, _ -> DecemberSongState() },
+    render: DecemberLibrary? = null,
 ): DecemberTargets {
     val songLists = view.blocks.filterIsInstance<Block.Ranked>().filter { it.section == Section.SONGS }
     return DecemberTargets { target ->
-        val now = library()
+        val now = render ?: library()
         when (target.kind) {
             TargetKind.SONG -> now.songs[target.id]?.let { song ->
                 val list = songLists.firstOrNull { block -> block.rows.any { it.target == target } }
@@ -315,7 +316,7 @@ private fun Figure(figure: DecemberView.Figure, modifier: Modifier) {
 @Composable
 private fun RankedRow(section: Section, row: DecemberView.Row, targets: DecemberTargets, large: Boolean) {
     val action = row.target?.let(targets::resolve)
-    val chosen = { row.target?.let(targets::resolve)?.run?.invoke(); Unit }
+    val chosen = { action?.run?.invoke(); Unit }
     val song = action?.song
     if (section == Section.SONGS && song != null) {
         val state = action!!.state

@@ -1,6 +1,7 @@
 package org.medianexus.music.ui.stats
 
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -38,6 +39,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,6 +63,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 
 /** PHONE-7D-CONTENT: the December page at 360 dp and 640 dp landscape at 1.0, 1.3 and 2.0x
  *  text, what TalkBack hears, and where the keyboard goes. The page is reached by no route yet. */
@@ -89,13 +92,33 @@ class DecemberPageTest {
         nodes.firstOrNull { words(it).startsWith(title) && it.config.getOrNull(SemanticsProperties.ContentDescription) == null }
     private fun actions(node: SemanticsNode) = node.config.getOrNull(SemanticsActions.CustomActions).orEmpty().map { it.label }
 
+    // Give the refresh spinner one vsync at a time, as in DecemberRouteTest. Automatic
+    // vsync advances the shadow clock again on every frame, so idleFor never returns
+    // to the test that must switch refreshing off.
+    @Before fun pauseChoreographer() = ShadowChoreographer.setPaused(true)
+
     @After fun stop() {
-        for (controller in controllers) runCatching { controller.pause().stop().destroy() }
-        RuntimeEnvironment.setFontScale(1f)
-        RuntimeEnvironment.setQualifiers("w360dp-h640dp-mdpi")
+        try {
+            for (controller in controllers) runCatching { controller.pause().stop().destroy() }
+            RuntimeEnvironment.setFontScale(1f)
+            RuntimeEnvironment.setQualifiers("w360dp-h640dp-mdpi")
+        } finally {
+            ShadowChoreographer.setPaused(false)
+        }
     }
 
-    private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
+    private fun frames(millis: Long = 300) {
+        val looper = shadowOf(Looper.getMainLooper())
+        val end = SystemClock.uptimeMillis() + millis
+        val step = ((ShadowChoreographer.getFrameDelay().toNanos() + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+        looper.idle()
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            if (now >= end) break
+            looper.idleFor(minOf(step, end - now), TimeUnit.MILLISECONDS)
+        }
+    }
+
     private fun composeRoot(view: View): ViewRootForTest? = when (view) {
         is ViewRootForTest -> view
         is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { composeRoot(view.getChildAt(it)) }
@@ -274,6 +297,12 @@ class DecemberPageTest {
         val plain = all.single { said(it) == songs.rows[1].spoken }
         assertNull("not in the library: no action", plain.config.getOrNull(SemanticsActions.OnClick))
         assertNull("not in the library: no keyboard stop", plain.config.getOrNull(SemanticsActions.RequestFocus))
+
+        // A dead recomposer could leave every ready row above readable after refresh.
+        view.value = loading
+        settle(activity)
+        assertEquals("still announces changes after refresh",
+            listOf(loading.accessibleSummary, ready.accessibleSummary, loading.accessibleSummary), announced)
     }
 
     /** The keyboard goes Back, Refresh, into the list at its first line, the rows in the library

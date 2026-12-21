@@ -42,6 +42,7 @@ import org.junit.runner.RunWith
 import org.medianexus.music.App
 import org.medianexus.music.DatabasesClosed
 import org.medianexus.music.Graph
+import org.medianexus.music.core.Core
 import org.medianexus.music.graph
 import org.medianexus.music.store.SecretBox
 import org.robolectric.RobolectricTestRunner
@@ -479,17 +480,18 @@ class DecemberBridgeTest {
     }
 
     private fun runEntryRace(listening: AccountListening, whilePaused: () -> Unit) {
-        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
         val paused = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val bg = Thread { listening.refreshDecemberEntry() }.apply { isDaemon = true }
         listening.aroundEntryPublishForTests = { state, publish ->
-            if (state.shown && armed.compareAndSet(true, false)) {
+            // Never block the account worker that must process Switch Off.
+            if (state.shown && Thread.currentThread() === bg) {
                 paused.countDown()
                 assertTrue("entry race release timed out", release.await(10, TimeUnit.SECONDS))
             }
             publish()
         }
-        val bg = Thread { listening.refreshDecemberEntry() }.apply { isDaemon = true; start() }
+        bg.start()
         try {
             assertTrue("old shown entry result reached publish barrier", paused.await(10, TimeUnit.SECONDS))
             whilePaused()
@@ -513,14 +515,27 @@ class DecemberBridgeTest {
             scope = AppScope(JsonObject(sessionA.scope.wire + ("account" to JsonPrimitive("ffffffffffffffff")))),
             statsLookback = false,
         )
-        runEntryRace(listening) { listening.sessionChanged(ineligibleB) }
-        assertFalse("late A=shown must not reappear after ineligible replacement B", listening.decemberEntry.value.shown)
+        // These two notifications are synthetic. Nexus is still signed in as A, so its
+        // worker may legitimately republish A at any time. Give only this test the right
+        // to deliver session changes to this adapter. Keeping A as the live scope means
+        // the old publication must be rejected by its token, even without a scope change.
+        val isolated = AccountListening(nexus, clearHistory = {}, say = {})
+        try {
+            isolated.clockNowForTests = listening.clockNowForTests
+            isolated.zoneNowForTests = listening.zoneNowForTests
+            isolated.sessionChanged(sessionA)
+            assertTrue("entry shown before replacement", isolated.decemberEntry.value.shown)
+            runEntryRace(isolated) { isolated.sessionChanged(ineligibleB) }
+            assertFalse("late A=shown must not reappear after ineligible replacement B", isolated.decemberEntry.value.shown)
 
-        // (2) Sign-out while an older A=shown result is paused before publish.
-        listening.refreshDecemberEntry()
-        assertTrue("entry restored for sign-out check", listening.decemberEntry.value.shown)
-        runEntryRace(listening) { listening.sessionChanged(null) }
-        assertFalse("late A=shown must not reappear after sign-out", listening.decemberEntry.value.shown)
+            // (2) Sign-out while an older A=shown result is paused before publish.
+            isolated.sessionChanged(sessionA)
+            assertTrue("entry restored for sign-out check", isolated.decemberEntry.value.shown)
+            runEntryRace(isolated) { isolated.sessionChanged(null) }
+            assertFalse("late A=shown must not reappear after sign-out", isolated.decemberEntry.value.shown)
+        } finally {
+            isolated.shutdown()
+        }
 
         // (3) Switch Off while an older A=shown result is paused before publish.
         listening.refreshDecemberEntry()
@@ -540,6 +555,44 @@ class DecemberBridgeTest {
         assertTrue("entry shown before shutdown", listening.decemberEntry.value.shown)
         listening.shutdown()
         assertFalse("shutdown() must clear decemberEntry", listening.decemberEntry.value.shown)
+    }
+
+    @Test
+    fun openingDecemberAfterAMonthTurnStartsWithBrowseZero() {
+        val (_, listening) = signedInDecember()
+        listening.open(4) // Three months, ending in January 2027.
+        val stats = waitFor("three-month chart") {
+            listening.state.value.takeIf { it.status == "ready" && it.view != null }
+        }
+        val previous = checkNotNull(stats.view!!.habits.first().previous)
+        listening.chooseMonth(stats, previous.token)
+        val turned = waitFor("previous month displayed") {
+            listening.state.value.takeIf { it.browse == 1L }
+        }
+        assertEquals(stats.generation, turned.generation)
+
+        listening.openDecember()
+        val december = waitFor("December after the month turn") {
+            listening.decemberState.value.takeIf { it.status == "ready" && !it.withdrawn }
+        }
+        assertEquals(turned.owner, december.owner)
+        assertEquals(turned.source, december.source)
+        assertTrue(december.generation > turned.generation)
+        assertEquals(JsonPrimitive("ready"), december.viewJson?.get("status"))
+
+        // DecemberScreenState has no browse field. Re-emit the same native show at
+        // the same candidate revision to inspect the stamp without changing pages.
+        val out = Core.nexusStats(buildJsonObject {
+            put("step", "candidates")
+            put("owner", december.owner)
+            put("source", december.source)
+            put("revision", december.revision)
+        }).jsonObject
+        val show = out.getValue("effects").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("show"), show["kind"])
+        assertEquals(JsonPrimitive(december.generation), show["generation"])
+        assertEquals(JsonPrimitive(december.sequence), show["sequence"])
+        assertEquals(JsonPrimitive(0L), show["browse"])
     }
 
     @Test

@@ -34,7 +34,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1144,7 +1146,7 @@ class DecemberRouteTest {
             entry.config[SemanticsActions.OnClick].action!!.invoke()
             waitUi(activity, 360, 640, "first-load standalone Error") {
                 if (listening.decemberState.value.status != "error") return@waitUi null
-                nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+                nodes(activity).firstOrNull { nodeText(it) == DecemberFixtures.ERROR }
             }
             val firstErrNodes = nodes(activity)
             assertNull(
@@ -1171,12 +1173,12 @@ class DecemberRouteTest {
             listening.eventsSent()
             waitUi(activity, 360, 640, "background refresh Error notice") {
                 if (listening.decemberState.value.status != "error") return@waitUi null
-                nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+                nodes(activity).firstOrNull { nodeText(it) == DecemberFixtures.ERROR }
             }
             val bgNodes = nodes(activity)
             val bgFigures = bgNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
             assertNotNull("failed background refresh must keep December figures drawn", bgFigures)
-            val bgErrors = bgNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+            val bgErrors = bgNodes.filter { nodeText(it) == DecemberFixtures.ERROR }
             assertEquals("error notice appears exactly once after failed background refresh", 1, bgErrors.size)
             assertTrue("error notice sits above kept figures", bgErrors.single().boundsInRoot.bottom <= bgFigures!!.boundsInRoot.top + 1f)
 
@@ -1195,7 +1197,7 @@ class DecemberRouteTest {
             val manNodes = nodes(activity)
             val manFigures = manNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
             assertNotNull("failed manual refresh must keep December figures drawn", manFigures)
-            val manErrors = manNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+            val manErrors = manNodes.filter { nodeText(it) == DecemberFixtures.ERROR }
             assertEquals("error notice appears exactly once after failed manual refresh", 1, manErrors.size)
             assertTrue("manual error notice sits above kept figures", manErrors.single().boundsInRoot.bottom <= manFigures!!.boundsInRoot.top + 1f)
             settleWorker(nexus)
@@ -1290,9 +1292,14 @@ class DecemberRouteTest {
             nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
         }
         entry.config[SemanticsActions.OnClick].action!!.invoke()
+
+        // During the pop, "More options for Night Drive" is still clickable on the outgoing page.
+        fun playlistRow() = nodes(activity).firstOrNull { nodeText(it) == "Night Drive, 4 plays" }
+        fun clickablePlaylistRow() = playlistRow()?.takeIf { it.config.getOrNull(SemanticsActions.OnClick) != null }
+
         val initialRow = waitUi(activity, 360, 2400, "live clickable Night Drive playlist row on December") {
             if (listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         assertNotNull("Night Drive playlist row is live before predictive Back", initialRow)
         frames(400)
@@ -1313,7 +1320,7 @@ class DecemberRouteTest {
         settleWorker(nexus)
 
         assertEquals("cancelling predictive Back stays on December", Route.December, ui.navigator.visible.last().route)
-        val afterCancel = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") }
+        val afterCancel = playlistRow()
         assertNotNull("Night Drive playlist row still rendered after cancelled predictive Back", afterCancel)
         val click = afterCancel!!.config.getOrNull(SemanticsActions.OnClick)
         assertNotNull("Night Drive playlist row must remain clickable after cancelled predictive Back", click)
@@ -1323,7 +1330,7 @@ class DecemberRouteTest {
         settleWorker(nexus)
         layoutWindow(activity, 360, 2400)
         assertTrue("non-owner updateCandidates must not clear latest playlist candidates", latestPlaylistCandidates(listening).isNotEmpty())
-        val afterForeign = nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        val afterForeign = clickablePlaylistRow()
         assertNotNull("non-owner updateCandidates must leave Night Drive clickable", afterForeign)
 
         // (3) December visible gate: hiding December under Now Playing must not wipe playlist candidates.
@@ -1335,7 +1342,7 @@ class DecemberRouteTest {
         ui.nowPlaying = false
         val afterNowPlaying = waitUi(activity, 360, 2400, "Night Drive clickable after Now Playing closes") {
             if (listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
 
         // (4) Mirror case: tap Night Drive -> Route.Playlist; predictive Back previewing December -> cancel -> commit -> Night Drive clickable again.
@@ -1363,14 +1370,17 @@ class DecemberRouteTest {
         activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 300f, 0.5f, BackEventCompat.EDGE_LEFT))
         layoutWindow(activity, 360, 2400)
         activity.onBackPressedDispatcher.onBackPressed()
-        val decAfterCommit = waitUi(activity, 360, 2400, "Night Drive clickable on December after committed Back from Playlist") {
+        waitUi(activity, 360, 2400, "Night Drive clickable on December after committed Back from Playlist") {
             if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         frames(400)
         layoutWindow(activity, 360, 2400)
         settleWorker(nexus)
-        decAfterCommit.config[SemanticsActions.OnClick].action!!.invoke()
+        // The transition can detach nodes. Press the row in the current tree.
+        val rowAtTap = clickablePlaylistRow()
+        assertNotNull("Night Drive must still be clickable after the Back transition", rowAtTap)
+        rowAtTap!!.config[SemanticsActions.OnClick].action!!.invoke()
         val opened2 = waitUi(activity, 360, 2400, "Route.Playlist reopened after mirror Back commit") {
             (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
         }
@@ -1382,7 +1392,7 @@ class DecemberRouteTest {
         ui.navigator.backPressed()
         waitUi(activity, 360, 2400, "returned to December before Stats commit") {
             if (ui.navigator.visible.lastOrNull()?.route != Route.December || listening.decemberState.value.status != "ready") return@waitUi null
-            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            clickablePlaylistRow()
         }
         frames(400)
         layoutWindow(activity, 360, 2400)
@@ -1540,5 +1550,204 @@ class DecemberRouteTest {
         page.enterDecember()
         page.ready()
         assertEquals("a new December entry starts at the top", top, page.firstVisible())
+    }
+
+    @Test
+    fun sessionLossWithDecemberOpenRetiresOwnerAndMidnightTimerAndAllowsPrefetch() {
+        val (nexus, listening) = signedInDecember()
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "December ready before session loss") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+
+        val ownerField = AccountListening::class.java.getDeclaredField("activeOwner").apply { isAccessible = true }
+        val midnightField = AccountListening::class.java.getDeclaredField("midnightJob").apply { isAccessible = true }
+        val prefetchField = AccountListening::class.java.getDeclaredField("prefetchOwner").apply { isAccessible = true }
+        assertTrue("activeOwner live while December open", (ownerField.get(listening) as Long) != 0L)
+        assertTrue("midnightJob armed while December open", (midnightField.get(listening) as? Job)?.isActive == true)
+
+        val savedSession = checkNotNull(nexus.appSession.value)
+        listening.sessionChanged(null)
+        waitUi(activity, 360, 640, "withdrawn December popped on session loss") {
+            ui.navigator.visible.lastOrNull()?.route?.takeIf { it == Route.Home }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+
+        assertEquals("session loss with December open must retire activeOwner", 0L, ownerField.get(listening) as Long)
+        val jobAfter = midnightField.get(listening) as? Job
+        assertTrue("session loss with December open must disarm midnightJob", jobAfter == null || !jobAfter.isActive)
+
+        // Racing/subsequent boundary & entry refresh while detached must not re-arm midnightJob.
+        listening.boundary()
+        listening.refreshDecemberEntry()
+        val jobAfterBoundary = midnightField.get(listening) as? Job
+        assertTrue("detached boundary/entry refresh must not install a sleeper midnightJob", jobAfterBoundary == null || !jobAfterBoundary.isActive)
+
+        // Restore session eligibility and verify sign-in prefetch is not blocked by a retained owner.
+        listening.sessionChanged(savedSession)
+        listening.prefetch(savedSession.scope)
+        settleWorker(nexus)
+        assertTrue("prefetch after December session-loss withdrawal must succeed", (prefetchField.get(listening) as Long) != 0L)
+    }
+
+    @Test
+    fun lateDeleteCleanupDoesNotDismissNewerEligibleDecemberOpenedDuringClearHistory() {
+        val (nexus, listening) = signedInDecember()
+        val activity = mountShell(360, 640)
+        val ui = waitUi(activity, 360, 640, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        // Place an OLDER pre-delete December on Library tab, then switch to Home before starting delete.
+        ui.navigator.select(Tab.LIBRARY)
+        ui.open(Route.Stats(0))
+        ui.open(Route.December)
+        waitUi(activity, 360, 640, "older pre-delete December ready on Library tab") {
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        ui.navigator.select(Tab.HOME)
+        frames(400)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+        assertTrue("older December sits on hidden Library stack", ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December })
+
+        // Hold clearHistory(atLife) so a newer eligible December visit can open (and navigate to an album) while local erasure runs.
+        val clearField = AccountListening::class.java.getDeclaredField("clearHistory").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val origClear = clearField.get(listening) as suspend (org.medianexus.music.nexus.AppScope) -> Unit
+        val clearArrived = CountDownLatch(1)
+        val clearRelease = CountDownLatch(1)
+        val wrappedClear: suspend (org.medianexus.music.nexus.AppScope) -> Unit = { scope ->
+            clearArrived.countDown()
+            kotlinx.coroutines.withContext(Dispatchers.IO) { clearRelease.await(10, TimeUnit.SECONDS) }
+            origClear(scope)
+        }
+        clearField.set(listening, wrappedClear)
+
+        val oldScope = checkNotNull(nexus.appSession.value?.scope)
+        val deleteJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).async {
+            listening.delete(oldScope, "a password long enough")
+        }
+        try {
+            val arrivedDeadline = System.nanoTime() + 8_000_000_000L
+            while (!clearArrived.await(25, TimeUnit.MILLISECONDS) && System.nanoTime() < arrivedDeadline) {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(25))
+                layoutWindow(activity, 360, 640)
+            }
+            assertEquals("delete reached clearHistory(atLife)", 0L, clearArrived.count)
+
+            // Wait for core session to settle on the post-delete life, open a NEW eligible December visit,
+            // then open an Album from it and let December dispose (leave() forgets activePlaceId).
+            waitUi(activity, 360, 640, "post-delete eligible session") {
+                nexus.appSession.value?.takeIf { it.verified && it.statsLookback && it.scope != oldScope }
+            }
+            ui.open(Route.Stats(0))
+            val entry = waitUi(activity, 360, 640, "December entry on post-delete life") {
+                nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            }
+            entry.config[SemanticsActions.OnClick].action!!.invoke()
+            waitUi(activity, 360, 640, "newer eligible December visit ready during clearHistory") {
+                if (ui.navigator.visible.lastOrNull()?.route != Route.December) return@waitUi null
+                listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+            }
+            frames(400)
+            layoutWindow(activity, 360, 640)
+            ui.open(Route.Album("al-1", "First Light", "Paper Lanterns"))
+            frames(400)
+            layoutWindow(activity, 360, 640)
+            settleWorker(nexus)
+        } finally {
+            clearRelease.countDown()
+        }
+
+        val result = clockRunning { deleteJob.await() }
+        assertTrue("delete completed cleanly: $result", result is ListeningResult.Done)
+        frames(200)
+        layoutWindow(activity, 360, 640)
+        settleWorker(nexus)
+
+        assertFalse(
+            "older pre-delete December on Library stack must still be pruned",
+            ui.navigator.stack(Tab.LIBRARY).any { it.route == Route.December },
+        )
+        assertEquals(
+            "Album opened from newer December stays on top when late delete cleanup lands",
+            Route.Album("al-1", "First Light", "Paper Lanterns"),
+            ui.navigator.visible.last().route,
+        )
+        assertTrue(
+            "newer post-delete December underneath Album must survive late delete cleanup even after leave()",
+            ui.navigator.stack(Tab.HOME).any { it.route == Route.December },
+        )
+
+        // Pressing Back from the Album must return to the newer December (not skip it to Stats) and load Ready.
+        ui.navigator.backPressed()
+        waitUi(activity, 360, 640, "Back from Album returns to newer December ready") {
+            if (ui.navigator.visible.lastOrNull()?.route != Route.December) return@waitUi null
+            listening.decemberState.value.takeIf { it.status == "ready" && it.viewJson != null }
+        }
+        assertEquals(Route.December, ui.navigator.visible.last().route)
+        assertEquals("ready", listening.decemberState.value.status)
+        assertNotNull(listening.decemberState.value.viewJson)
+    }
+
+    @Test
+    fun playlistRemovedFromFeedBeforeRecompositionDoesNotOpenAtTap() {
+        val served = AtomicReference(listOf("pl-1" to "Night Drive"))
+        serveLivePlaylists(served)
+        val (nexus, listening) = signedInDecember()
+        val account = waitFor("account graph") { app.graph.accounts.state.value }
+        val activity = mountShell(360, 2400)
+        val ui = waitUi(activity, 360, 2400, "live shell mounted") {
+            var got: Ui? = null
+            LiveScreen.act { got = it }
+            got
+        }
+
+        ui.open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 2400, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        val drawnRow = waitUi(activity, 360, 2400, "live clickable Night Drive playlist row") {
+            if (listening.decemberState.value.status != "ready") return@waitUi null
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        frames(400)
+        layoutWindow(activity, 360, 2400)
+        settleWorker(nexus)
+
+        // Remove Night Drive from the live playlists feed WITHOUT pumping a Compose recomposition frame,
+        // then tap the already-drawn row immediately.
+        served.set(emptyList())
+        runBlocking { account.pages.put(account.library.playlists(), emptyList()) }
+        shadowOf(Looper.getMainLooper()).idle()
+        drawnRow.config[SemanticsActions.OnClick].action!!.invoke()
+        frames(200)
+        layoutWindow(activity, 360, 2400)
+
+        assertEquals(
+            "playlist removed from live feed before recomposition must not open former playlist at tap",
+            Route.December,
+            ui.navigator.visible.last().route,
+        )
+        assertNull(
+            "removed playlist row loses click action after next-frame recomposition",
+            nodes(activity).firstOrNull { nodeText(it).contains("Night Drive") }?.config?.getOrNull(SemanticsActions.OnClick),
+        )
     }
 }

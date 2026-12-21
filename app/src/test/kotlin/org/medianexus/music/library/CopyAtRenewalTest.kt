@@ -20,6 +20,7 @@ import org.junit.rules.TemporaryFolder
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.AccountWiring
 import org.medianexus.music.Reach
+import org.medianexus.music.closeAndJoin
 import org.medianexus.music.net.Handed
 import org.medianexus.music.net.OfflineSwitch
 import org.medianexus.music.net.Subsonic
@@ -78,7 +79,7 @@ class CopyAtRenewalTest {
             test(account, api)
         } finally {
             hold.get()?.countDown()
-            account.close().join()
+            account.closeAndJoin()
             server.close()
         }
     }

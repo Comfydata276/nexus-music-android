@@ -1825,8 +1825,11 @@ fn check_projection(check: ProjectionCheck, month: Option<String>) -> Result<Val
             return Ok(envelope_allowed(owner.id, active_response_source(&state, source), current_gen, false, Vec::new()));
         }
         let is_current = month.is_none();
-        if is_current && state.queue.generation() != generation {
+        if state.queue.generation() != generation {
             let current_gen = state.queue.generation();
+            if !is_current {
+                return Ok(envelope_allowed(owner.id, source, current_gen, false, Vec::new()));
+            }
             return Ok(json!({
                 "owner": owner.id, "source": source, "generation": current_gen,
                 "allowed": false, "selected": state.queue.selected().is_some(), "effects": [],
@@ -2594,6 +2597,16 @@ mod tests {
                 })).unwrap();
                 assert_ne!(restored["generation"], open["generation"]);
                 assert_eq!(effect(&restored, "show")["browse"], 0);
+
+                // After A → B → A the old tap carries a live sample matching A again.
+                // Core already rejects the old generation. Take out the calendar so
+                // an otherwise invisible rewrite by the bridge can be detected.
+                let slot = registry().lock().unwrap().lookup(owner).unwrap();
+                let calendar = slot.state.lock().unwrap().calendar.take().unwrap();
+                let stale = stats_step_json(boundary.clone()).unwrap();
+                assert_eq!(stale, envelope_allowed(owner, source, restored["generation"].as_u64().unwrap(), false, vec![]));
+                let overwritten = slot.state.lock().unwrap().calendar.replace(calendar);
+                assert!(overwritten.is_none(), "a stale month tap must not install a calendar");
             }
             match index {
                 0 => boundary["live"] = live_day(period, now + 86_400_000, 600),

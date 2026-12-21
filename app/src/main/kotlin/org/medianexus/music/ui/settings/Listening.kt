@@ -60,9 +60,10 @@ internal fun RecordingSetting(graph: Graph) {
     val nexus = graph.nexus ?: return
     val recap by nexus.recapStatus.collectAsStateWithLifecycle()
     val choice by nexus.recapChoice.collectAsStateWithLifecycle()
+    val inFront = !org.medianexus.music.ui.shell.LocalUi.current.nowPlaying
     RecordingSetting(recap, remember(nexus) { NexusRecapTold(nexus) }, seen = graph.recapOffer::seen,
         choice = choice, choose = remember(nexus) { NexusRecapChooser(nexus) },
-        noticeUp = choice?.scope?.let { it == graph.recapOffer.choiceShown } == true)
+        noticeUp = choice?.scope?.let { it == graph.recapOffer.choiceShown } == true, inFront = inFront)
 }
 
 @Composable
@@ -74,10 +75,11 @@ internal fun RecordingSetting(
     choose: RecapChooser = RecapChooser.NONE,
     /** The one-time notice is up over this (its failure line is said there, not here). */
     noticeUp: Boolean = false,
+    inFront: Boolean = true,
 ) {
     // (Told as Settings' About section shows, as Windows tells it, row or no row: core asks only
     // when it has something to ask.)
-    RecapRowWanted(told)
+    if (inFront) RecapRowWanted(told)
     // A2: at a server that takes choices, the two switches and Read, from core's view alone (the
     // old row's words are not drawn there: they speak of the old notice).
     if (choice != null) return RecapChoiceSetting(choice, choose, noticeUp)

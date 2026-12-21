@@ -14,7 +14,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -80,8 +79,10 @@ internal fun DecemberRoute(
     val ui = LocalUi.current
     val nexus = ui.graph.nexus
     val visit = remember(nexus, placeId) { nexus?.listening?.newVisit() ?: 0L }
-    val sessionFlow = remember(nexus) { nexus?.let { n -> n.appSession.map { it?.copy(checking = false) }.distinctUntilChanged() } }
-    val session = sessionFlow?.collectAsStateWithLifecycle(initialValue = nexus?.appSession?.value?.copy(checking = false))?.value
+    val session = nexus?.let {
+        val whole = it.appSession.collectAsStateWithLifecycle()
+        remember(whole) { derivedStateOf { whole.value?.copy(checking = false) } }.value
+    }
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val resumeCount by ui.graph.resumeCount.collectAsStateWithLifecycle()
     val isTop = ui.navigator.visible.lastOrNull()?.let { if (placeId >= 0L) it.id == placeId else it.route == route } == true
@@ -89,7 +90,10 @@ internal fun DecemberRoute(
     val held = nexus?.held?.collectAsStateWithLifecycle()?.value != null && session?.verified == true && !session.offline
     val screen = if (viewOverride == null) nexus?.listening?.decemberState?.collectAsStateWithLifecycle()?.value else null
 
-    val playlists = playlistsOverride ?: if (visible) rememberPageFeed("playlists") { it.playlists() }.value.orEmpty().associateBy { it.id } else emptyMap()
+    val playlistsFeed = if (playlistsOverride == null && visible) rememberPageFeed("playlists") { it.playlists() } else null
+    val playlists = remember(playlistsOverride, playlistsFeed?.value) {
+        playlistsOverride ?: playlistsFeed?.value.orEmpty().associateBy { it.id }
+    }
     val latestPlaylists by rememberUpdatedState(playlists)
     val librarySnap = ui.account?.copy?.state?.collectAsStateWithLifecycle()?.value
     val candidates = remember(librarySnap, playlists) {
@@ -114,8 +118,8 @@ internal fun DecemberRoute(
             if (nexus == null) return@LaunchedEffect
             if (!visible) { if (openedOnce) nexus.listening.hide(visit); return@LaunchedEffect }
             if (session == null || held) { nexus.listening.boundary(); return@LaunchedEffect }
-            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates, visit) }
-            else nexus.listening.restoreDecember(candidates, visit)
+            if (!openedOnce) { openedOnce = true; nexus.listening.openDecember(candidates, visit, placeId) }
+            else nexus.listening.restoreDecember(candidates, visit, placeId)
             val timer = flow { while (true) { delay(20_000); emit(Unit) } }
             var first = true
             merge(nexus.listening.uploads.map { Unit }, timer).conflate().collect {
@@ -126,7 +130,7 @@ internal fun DecemberRoute(
         LaunchedEffect(resumeCount, visible) {
             if (nexus == null || resumeCount == 0L) return@LaunchedEffect
             if (!visible) { if (openedOnce) nexus.listening.hide(visit) }
-            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates, visit)
+            else if (openedOnce && !held) nexus.listening.restoreDecember(candidates, visit, placeId)
         }
         LaunchedEffect(openedOnce, screen?.withdrawn) { if (openedOnce && screen?.withdrawn == true) ui.navigator.removeDecember() }
     }
@@ -147,33 +151,36 @@ internal fun DecemberRoute(
         )
     }
     val matchDispatcher = LocalStatsMatchDispatcher.current
-    val matchedSnap = remember { arrayOfNulls<LibrarySnapshot>(1) }
-    val matchedLib by produceState(DecemberLibrary(playlists = playlists), librarySnap, playlists, targetIds, matchDispatcher) {
-        val lib = if (librarySnap == null) DecemberLibrary(playlists = playlists)
-        else withContext(matchDispatcher) { matchStatsLibrary(librarySnap, playlists, targetIds.first, targetIds.second, targetIds.third) }
-        matchedSnap[0] = librarySnap
-        value = lib
+    val matchedCopy by produceState(null as LibrarySnapshot? to DecemberLibrary(), librarySnap, targetIds, matchDispatcher) {
+        val lib = if (librarySnap == null) DecemberLibrary()
+        else withContext(matchDispatcher) { matchStatsLibrary(librarySnap, emptyMap(), targetIds.first, targetIds.second, targetIds.third) }
+        value = librarySnap to lib
+    }
+    val renderLib = remember(matchedCopy, librarySnap, playlists) {
+        if (librarySnap == null) DecemberLibrary(playlists = playlists)
+        else DecemberLibrary(matchedCopy.second.songs, matchedCopy.second.artists, matchedCopy.second.albums, playlists)
     }
     val liveLibrary: () -> DecemberLibrary = {
         val snap = ui.account?.copy?.state?.value
+        val livePlaylists = playlistsFeed?.value?.associateBy { it.id } ?: latestPlaylists
         when {
-            snap == null -> DecemberLibrary(playlists = latestPlaylists)
-            snap === matchedSnap[0] && latestPlaylists === matchedLib.playlists -> matchedLib
-            else -> matchStatsLibrary(snap, latestPlaylists, targetIds.first, targetIds.second, targetIds.third)
+            snap == null -> DecemberLibrary(playlists = livePlaylists)
+            snap === matchedCopy.first -> DecemberLibrary(matchedCopy.second.songs, matchedCopy.second.artists, matchedCopy.second.albums, livePlaylists)
+            else -> matchStatsLibrary(snap, livePlaylists, targetIds.first, targetIds.second, targetIds.third)
         }
     }
     val likedSet = likedSongs()
     val marks = rememberDownloadMarks()
     val playback = paintedListPlayback()
-    val playableSongs = remember(view, matchedLib) {
+    val playableSongs = remember(view, renderLib) {
         view.blocks.filterIsInstance<DecemberView.Block.Ranked>().filter { it.section == DecemberView.Section.SONGS }
-            .flatMap { it.rows }.mapNotNull { row -> row.target?.takeIf { it.kind == DecemberView.TargetKind.SONG }?.let { matchedLib.songs[it.id] } }
+            .flatMap { it.rows }.mapNotNull { row -> row.target?.takeIf { it.kind == DecemberView.TargetKind.SONG }?.let { renderLib.songs[it.id] } }
     }
     val rowFrom = remember(playback.from, playableSongs) {
         playback.from.placedOnPage(DECEMBER_SOURCE_KEY, playableSongs.size) { playableSongs[it].id }
     }
     val targets = decemberTargets(
-        view = view, library = liveLibrary,
+        view = view, render = renderLib, library = liveLibrary,
         play = { songs, start, ctx -> if (onPlay != null) onPlay(songs, start, ctx, DECEMBER_SOURCE_KEY) else ui.play(songs, start, ctx, DECEMBER_SOURCE_KEY) },
         open = { ui.open(it) }, menu = { ui.menu = SongMenu(it) },
         songState = { song, start ->

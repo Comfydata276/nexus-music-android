@@ -281,7 +281,11 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
             path == "/nexus/api/signin" && refuseSignIn -> "wrong_login"
             path == "/nexus/api/signin" -> "signed_in"
             sessionEnded -> "session_ended"
-            path == "/nexus/api/requests" && request.method == "POST" && requestsStatus(request) -> "requests_ready"
+            path == "/nexus/api/requests" && request.method == "POST" -> when (requestsAsk(request)) {
+                JsonPrimitive("status") -> "requests_ready"
+                JsonPrimitive("queue") -> return feature("requests_queue_empty").newBuilder().setHeader("X-Nexus-Backend", BACKEND_ID).build()
+                else -> return MockResponse.Builder().code(404).build()
+            }
             path == "/nexus/api/devices" -> "devices"
             path == "/nexus/api/music-login" -> "music_login"
             path == "/nexus/api/signout" -> "signed_out"
@@ -293,16 +297,16 @@ class BackendStandIn(val broken: Broken, private val https: Boolean = true) {
         return answered(org.medianexus.music.core.Core.nexusStandIn(asked))
     }
 
-    // The phone checks availability after sign-in. Other requests still need their own fixture.
-    private fun requestsStatus(request: RecordedRequest): Boolean {
-        val body = request.body?.utf8() ?: return false
+    // The phone checks availability and reads the queue. Other requests still need their own fixture.
+    private fun requestsAsk(request: RecordedRequest): JsonPrimitive? {
+        val body = request.body?.utf8() ?: return null
         val message = try {
             Json.parseToJsonElement(body) as? JsonObject
         } catch (_: IllegalArgumentException) {
-            return false
+            return null
         }
         val call = message?.get("call") as? JsonObject
-        return call?.get("ask") == JsonPrimitive("status")
+        return call?.get("ask") as? JsonPrimitive
     }
 
     internal fun feature(

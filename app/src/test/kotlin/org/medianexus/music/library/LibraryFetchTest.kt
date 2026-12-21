@@ -2,15 +2,13 @@ package org.medianexus.music.library
 
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,10 +30,10 @@ import org.medianexus.music.net.Song
  */
 class LibraryFetchTest {
     @get:Rule val folder = TemporaryFolder()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @After
-    fun stop() = scope.cancel()
+    private class PageGate(val page: Int) {
+        val reached = CompletableDeferred<Unit>()
+    }
 
     /** A server listing `ids` (in that order) a page at a time, as Navidrome lists them to an
      *  empty search. `served(page)` runs once each page has been answered: where a test
@@ -48,16 +46,18 @@ class LibraryFetchTest {
         var says: Long? = null
         val pagesAsked = mutableListOf<Int>()
         var served: (Int) -> Unit = {}
-        val gates = HashMap<Int, CompletableDeferred<Unit>>()
-        val reached = HashMap<Int, CompletableDeferred<Unit>>()
+        var gate: PageGate? = null
 
         override suspend fun scanStatus() = ScanStatus(scanning = scanning, count = says ?: ids.size.toLong(), lastScan = "scan-$scans")
 
         override suspend fun page(artists: Int, albums: Int, songs: Int, offset: Int): Found {
             val page = offset / maxOf(artists, albums, songs, 1)
             pagesAsked += page
-            reached.getOrPut(page) { CompletableDeferred() }.complete(Unit)
-            gates[page]?.await()
+            val pause = gate
+            if (pause?.page == page) {
+                pause.reached.complete(Unit)
+                awaitCancellation()
+            }
             val found = Found(songs = ids.drop(offset).take(songs).map { Song(id = it, title = "Song $it") })
             served(page)
             return found
@@ -72,6 +72,19 @@ class LibraryFetchTest {
 
     private fun copy(server: LibraryServer, dir: File = folder.root, notes: MutableList<String> = mutableListOf()) =
         LibraryCopy(dir, server, Dispatchers.IO, now = { 10_000 }, note = { notes += it }, pageSize = 10)
+
+    // Both threads use the gate installed before launch. Join the interrupted fetch before another can start.
+    private suspend fun interruptBefore(server: Server, page: Int) = coroutineScope {
+        val gate = PageGate(page)
+        server.gate = gate
+        val fetch = launch(Dispatchers.IO) { copy(server).check() }
+        try {
+            withTimeout(10_000) { gate.reached.await() }
+        } finally {
+            fetch.cancelAndJoin()
+            server.gate = null
+        }
+    }
 
     private fun ids(copy: LibrarySnapshot?) = copy?.let { c -> (0 until c.songs.size).map { c.songs.id(it) } }
 
@@ -215,12 +228,8 @@ class LibraryFetchTest {
         // different. It is kept with the one once.
         val listed = thirty.toMutableList().also { it[13] = it[12] }
         val server = Server(listed)
-        server.gates[2] = CompletableDeferred()
-        val fetch = scope.async { copy(server).check() }
-        withTimeout(10_000) { server.reached.getOrPut(2) { CompletableDeferred() }.await() }
+        interruptBefore(server, page = 2)
         // The app ended there, with two pages kept.
-        fetch.cancelAndJoin()
-        server.gates.clear()
         server.pagesAsked.clear()
         val again = copy(server)
         assertTrue(again.check())
@@ -234,16 +243,12 @@ class LibraryFetchTest {
     @Test
     fun aResumedFetchUsesOnlyPagesOfTheSameScan() = runBlocking {
         val server = Server(thirty)
-        server.gates[2] = CompletableDeferred()
-        val fetch = scope.async { copy(server).check() }
-        withTimeout(10_000) { server.reached.getOrPut(2) { CompletableDeferred() }.await() }
-        fetch.cancelAndJoin()
+        interruptBefore(server, page = 2)
         // The pages kept were read under one scan; the note of what the fetch began with now
         // names another (written over, and the pages left behind: the folder couldn't be
         // emptied, say). The library under the new scan is different.
         server.change { set(5, "x05") }
         CopyFile.writeBegan(File(folder.root, "fetching/began.bin"), CopyStamp(30, "scan-1", 9_000), 10)
-        server.gates.clear()
         server.pagesAsked.clear()
         val again = copy(server)
         assertTrue(again.check())

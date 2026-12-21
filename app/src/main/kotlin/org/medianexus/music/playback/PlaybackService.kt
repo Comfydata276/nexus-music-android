@@ -1143,10 +1143,15 @@ class PlaybackService : MediaLibraryService() {
     private fun passTo(place: Int) {
         listening.stop(entryOf(exo.currentMediaItem), exo.currentPosition, StopReason.ERROR,
             journalFault ?: DiagnosticFault(DiagnosticPlace.MUSIC_SERVER, DiagnosticShape.UNAVAILABLE))
+        val beforeCursor = player.queue.cursor
+        val meantToPlay = exo.playWhenReady
         player.passTo(place)
         if (graph.sleep.songEnded()) {
             player.pause()
             graph.toasts.show(getString(R.string.sleep_paused))
+        }
+        if (player.queue.cursor != beforeCursor && meantToPlay && linkRouting?.steering != true) {
+            era?.account?.sharingQueue?.songMovedOn()
         }
     }
 
@@ -1894,6 +1899,7 @@ class PlaybackService : MediaLibraryService() {
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
+        if (action.origin.local) cancelPendingSwipeStop()
         linkSide?.startAsked(ticket, action)
         val shared = era?.account?.sharingQueue ?: return
         pendingQueueStart = shared.atPress(action)?.let { ticket to it }
@@ -1933,7 +1939,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
         if (!action.origin.local) return
-        cancelPendingSwipeStop()
+        if (action.kind == PlaybackPress.Kind.Start || action.kind == PlaybackPress.Kind.Pickup) cancelPendingSwipeStop()
         journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
         linkSide?.localPress(action)
@@ -1993,6 +1999,7 @@ class PlaybackService : MediaLibraryService() {
         override suspend fun pickUpSharing(
             songs: List<Song>, index: Int, position: Long, context: String, queued: Int, choice: Long, still: () -> Boolean, accepted: () -> Unit,
         ): Boolean {
+            if (Choices.stands(choice) && still()) cancelPendingSwipeStop()
             val owner = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             val play = playGate.playAsked()
             playGate.preparingPlay(play) { owner?.isActive == true }
@@ -2038,6 +2045,7 @@ class PlaybackService : MediaLibraryService() {
         override fun revision(): Long = queueRevision
 
         override suspend fun replace(songs: List<Song>, cursor: Int, positionMs: Long, stamp: Long, taken: String, choice: Long?, asOf: Long, stampThen: Long, still: () -> Boolean): Boolean {
+            if (choice != null && Choices.stands(choice) && still()) cancelPendingSwipeStop()
             val owner = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             val play = choice?.let { playGate.playAsked() }
             play?.let { playGate.preparingPlay(it) { owner?.isActive == true } }
@@ -3589,7 +3597,10 @@ class PlaybackService : MediaLibraryService() {
             }
             val request = if (isForPlayback) beginPlay(controller, start = null) else null
             if (request != null) transportPlays.remove(controller)?.let(playGate::playSettled)
-            if (request != null) holdForeground(why = "for Play with nothing loaded")
+            if (request != null) {
+                cancelPendingSwipeStop()
+                holdForeground(why = "for Play with nothing loaded")
+            }
             // A Play: its place in the order of choices is taken as it arrives; if anything
             // takes a later one while the saved queue is waited for (a Stop, a choice), it is
             // dropped (order of choices).
@@ -3726,6 +3737,7 @@ class PlaybackService : MediaLibraryService() {
                     return com.google.common.util.concurrent.Futures.immediateFuture(screenChanged())
                 }
                 if (control == AppCommands.Control.PLAY && player.queue.isEmpty) {
+                    cancelPendingSwipeStop()
                     return scope.future {
                         val current = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
                         if (current == null || withTimeoutOrNull(RESUME_WAIT_MILLIS) { current.restoring.await() } == null ||
@@ -3799,6 +3811,7 @@ class PlaybackService : MediaLibraryService() {
                         // anything has taken a later place since (the sound taken away, a choice
                         // in the car, offline mode switched on), it is dropped (order of choices).
                         val place = AppCommands.placeOf(args) { player.beginStart() }
+                        if (Choices.stands(place)) cancelPendingSwipeStop()
                         // A start asked for at the tap (P34 round 3): its ticket is its place, its
                         // time the tap's, which for a menu's Play came before its lookup.
                         // (One-host mode only, and only a report: see LinkSide.playAsked.)

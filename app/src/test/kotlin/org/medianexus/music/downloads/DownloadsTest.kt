@@ -66,6 +66,7 @@ import org.medianexus.music.Reach
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.AccountWiring
 import org.medianexus.music.R
+import org.medianexus.music.closeAndJoin
 import org.medianexus.music.graph
 import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Playlist
@@ -502,7 +503,7 @@ class DownloadsTest {
             assertEquals(keeperCalls, kept.size)
             assertTrue(via(song.id).isEmpty())
         } finally {
-            account.close()
+            run { account.closeAndJoin() }
         }
     }
 
@@ -849,7 +850,7 @@ class DownloadsTest {
         } finally {
             continueRemoval.complete(Unit)
             listening.cancel()
-            account.close()
+            run { account.closeAndJoin() }
         }
     }
 
@@ -900,7 +901,7 @@ class DownloadsTest {
             }
         } finally {
             listening.cancel()
-            account.close()
+            run { account.closeAndJoin() }
         }
     }
 
@@ -939,7 +940,7 @@ class DownloadsTest {
                 assertEquals("the removed row sent a Play command", choice, Choices.latest)
             }
         } finally {
-            account.close()
+            run { account.closeAndJoin() }
         }
     }
 
