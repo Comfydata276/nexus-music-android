@@ -37,6 +37,10 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
         val connected: Boolean,
         val unreadableWithController: Boolean,
         val awaitingConnectRead: Boolean,
+        // Seen.changes at a provider-confirmed projection or a fully witnessed departure.
+        // A controller fallback by itself supplies neither.
+        val projection: Long? = null,
+        val departure: Long? = null,
     ) {
         val confirmed: Boolean get() = connected || unreadableWithController
         val inCharge: Boolean get() = confirmed || awaitingConnectRead
@@ -134,6 +138,10 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
             connected = connected,
             unreadableWithController = failures > 0 && controllers.isNotEmpty(),
             awaitingConnectRead = ask != null && resolvedEdge < connectEdge,
+            projection = seen.value.changes.takeIf { answer == PROJECTION },
+            departure = seen.value.changes.takeIf {
+                answer == NOT_CONNECTED && failures == 0 && controllers.isEmpty() && resolvedEdge == connectEdge
+            },
         )
     }
 

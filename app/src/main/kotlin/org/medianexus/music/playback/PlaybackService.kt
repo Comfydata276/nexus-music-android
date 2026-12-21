@@ -697,6 +697,7 @@ class PlaybackService : MediaLibraryService() {
     private var pendingSwipeStop: Runnable? = null
     private var swipeStopGeneration = 0L
     private var swipeStopReady = false
+    private var swipeDeparture: Long? = null
     private var swipeStopCarWatch: kotlinx.coroutines.Job? = null
 
     private fun automotiveConnected(): Boolean =
@@ -710,8 +711,23 @@ class PlaybackService : MediaLibraryService() {
         pendingSwipeStop?.let(main::removeCallbacks)
         pendingSwipeStop = null
         swipeStopReady = false
+        swipeDeparture = null
         swipeStopCarWatch?.cancel()
         swipeStopCarWatch = null
+    }
+
+    // A swipe during projection must not pause playback or leave the line. Only an
+    // already paused player can be retired, and only on this projection's own departure.
+    private fun stopAfterProjection(projection: Long) {
+        if (automotiveConnected() || exo.playWhenReady || playGate.pendingPlay.value) return
+        cancelPendingSwipeStop()
+        val generation = swipeStopGeneration
+        swipeDeparture = projection + 1
+        swipeStopCarWatch = scope.launch {
+            graph.car.protection.first { it.departure != null }
+            delay(5_000) // Allow a quick replug after positive evidence of departure.
+            finishSwipeStop(generation)
+        }
     }
 
     private fun finishSwipeStop(generation: Long) {
@@ -721,6 +737,12 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val car = graph.car.protection.value
+        // Recheck even on a held key's completion. The change count catches a whole
+        // reconnect and disconnect between two main turns, even if only the last 0 is seen.
+        if (swipeDeparture != null && car.departure != swipeDeparture) {
+            cancelPendingSwipeStop()
+            return
+        }
         if (Recovery.carriesOnWhenSwipedAway(car.inCharge) || callback.hasPendingMediaKey()) {
             swipeStopReady = true
             pendingSwipeStop?.let(main::removeCallbacks)
@@ -732,13 +754,17 @@ class PlaybackService : MediaLibraryService() {
             }
             return
         }
+        val keepPlaying = swipeDeparture != null && (exo.playWhenReady || playGate.pendingPlay.value)
         cancelPendingSwipeStop()
-        stopSelf()
+        if (!keepPlaying) stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val initialCar = graph.car.protection.value
-        if (Recovery.carriesOnWhenSwipedAway(automotiveConnected() || initialCar.confirmed)) return
+        if (Recovery.carriesOnWhenSwipedAway(automotiveConnected() || initialCar.confirmed)) {
+            initialCar.projection?.let(::stopAfterProjection)
+            return
+        }
         if (Recovery.carriesOnWhenSwipedAway(initialCar.awaitingConnectRead)) {
             cancelPendingSwipeStop()
             val generation = swipeStopGeneration
