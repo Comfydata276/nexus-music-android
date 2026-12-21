@@ -94,6 +94,7 @@ import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Http
 import org.medianexus.music.library.columns
 import org.medianexus.music.net.Song
+import org.medianexus.music.sync.NexusQueue
 
 internal fun canStartLinkedPlayback(
     inCall: Boolean, visible: Boolean, foregroundPlayback: Boolean, heldPeerPause: Boolean,
@@ -411,20 +412,37 @@ class PlaybackService : MediaLibraryService() {
             // against whoever's commands are being carried out, until Media3 says they are
             // done (see PlayRequests).
             overtaken = { session.controllerForCurrentRequest?.let(requests::drop) },
-            mayPrepare = { !requests.isDropped(session.controllerForCurrentRequest) },
+            mayPrepare = { !failedResume && !requests.isDropped(session.controllerForCurrentRequest) },
             choosing = ::queueStartAsked,
             chosen = ::queueStartChosen,
             // (Carried on with while it is already playing, nothing starts: the request ends
             // `dropped`, its tap timing nothing; otherwise `loaded`, as a start's.)
-            carried = { ticket -> if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else linkSide?.startLoaded(ticket) },
+            carried = { ticket ->
+                val resume = pendingResume?.takeIf { it.ticket == ticket }
+                if (resume != null) pendingResume = null
+                if (exo.playWhenReady) linkSide?.ticketEnded(ticket) else {
+                    linkSide?.startLoaded(ticket)
+                    if (resume != null) readyPress = resume
+                }
+            },
         )
         player.observeTransport = ::observeTransport
+        player.routePlayPause = callback::routePlayPause
         player.pressed = { playing ->
-            if (linkSide?.applying != true) journalPeerEntry = null
+            if (linkSide?.applying != true) {
+                journalPeerEntry = null
+                // Play was allowed, either directly after restore or after a successful handback.
+                val resume = readyPress
+                readyPress = null
+                if (playing && resume != null && Choices.stands(resume.ticket) && !exo.playWhenReady) {
+                    claimQueue(resume.action, keepOffer = false, resume = resume)
+                    main.removeCallbacks(keepAfterPress)
+                    main.post(keepAfterPress)
+                }
+            }
             linkSide?.soundPressed(playing)
         }
         graph.phoneLink?.let { link ->
-            player.routePlayPause = callback::routePlayPause
             followVolumeKeys(link)
             val volume = LinkVolume(getSystemService(AudioManager::class.java)) { graph.settings.value.linkVolume }
             exo.volume = 1f
@@ -984,7 +1002,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Tests only: what a Play waiting for the saved queue does once it has waited (a gate). */
     @androidx.annotation.VisibleForTesting
-    internal var resumptionWaited: suspend () -> Unit = {}
+    internal var resumptionWaited: suspend (Long?) -> Unit = {}
 
     /** Playing could not be started from where it was asked for: said on the session, in
      *  the player's error line, until the next start that works (see [cannotStart]). */
@@ -1474,7 +1492,7 @@ class PlaybackService : MediaLibraryService() {
             // Putting it back isn't a change to pass on: it keeps the time it last changed.
             if (player.queue.isEmpty) {
                 queueStamp = saved.stamp
-                queueSharingClaim = saved.claimInGeneration(graph.settings.value.syncOffs)
+                queueSharingClaim = if (saved.taken == null) saved.claimInGeneration(graph.settings.value.syncOffs) else null
                 // (A queue marked as handed to another device by the device linking that
                 // earlier builds had is this phone's own: nothing hands a queue on now.)
                 queueTaken = saved.taken.takeUnless { it == HANDED_BY_LINKING }
@@ -1861,7 +1879,9 @@ class PlaybackService : MediaLibraryService() {
     /** Set while a queue is put in place that is not a change made here. */
     private var queueQuiet = false
 
-    private class LinkMark(val revision: Long, val valid: () -> Boolean, val previous: String?) {
+    private class LinkMark(
+        val revision: Long, val valid: () -> Boolean, val previous: String?, val previousClaim: SavedSharingClaim?,
+    ) {
         var owner: String? = null
     }
 
@@ -1873,7 +1893,7 @@ class PlaybackService : MediaLibraryService() {
         save()
         val revision = queueRevision
         fun still() = linkMark?.revision == revision && queueRevision == revision && authorized()
-        val mark = LinkMark(revision, ::still, queueTaken)
+        val mark = LinkMark(revision, ::still, queueTaken, queueSharingClaim)
         val writer = kept.linkWriter(tag, ::still) ?: return null
         linkMark = mark
         return LinkSide.MarkPlan(
@@ -1882,13 +1902,17 @@ class PlaybackService : MediaLibraryService() {
                 if (linkMark === mark && still()) {
                     mark.owner = owner
                     queueTaken = owner
+                    queueSharingClaim = null
                     true
                 } else false
             },
             release = {
                 if (linkMark === mark) {
                     linkMark = null
-                    if (mark.owner != null && queueTaken == mark.owner && queueRevision == revision) queueTaken = mark.previous
+                    if (mark.owner != null && queueTaken == mark.owner && queueRevision == revision) {
+                        queueTaken = mark.previous
+                        queueSharingClaim = mark.previousClaim
+                    }
                 }
             },
         )
@@ -1936,6 +1960,8 @@ class PlaybackService : MediaLibraryService() {
      * write fails the audio is still stopped and the fence still holds for this run.
      */
     private fun handOnLinkQueue(owner: String) {
+        // A choice since retirement has already lifted this stop on the player thread.
+        if (org.medianexus.music.nexus.HostFence.open()) return
         val plan = markLinkQueue("host-${android.os.SystemClock.elapsedRealtime()}") { true } ?: return
         scope.launch {
             val written = try {
@@ -1952,6 +1978,17 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private var queueSharingClaim: SavedSharingClaim? = null
+    // A cold Play can precede the account itself. Keep its time even in that case.
+    private class ResumePress(var ticket: Long, val action: PlaybackPress, shared: NexusQueue?, val from: MediaSession.ControllerInfo? = null) {
+        private val at = System.currentTimeMillis() / 1000
+        private val elapsed = android.os.SystemClock.elapsedRealtime()
+        private val attached = shared != null
+        private val press = shared?.atPress(action)
+        fun forQueue(queue: NexusQueue) = if (attached) press else queue.atPress(action, at = at, tick = elapsed)
+    }
+    private var pendingResume: ResumePress? = null
+    private var readyPress: ResumePress? = null
+    private var failedResume = false
     private var pendingQueueStart: Pair<Long, org.medianexus.music.sync.NexusQueue.Press>? = null
 
     private fun queueStartAsked(ticket: Long, action: PlaybackPress) {
@@ -1993,12 +2030,14 @@ class PlaybackService : MediaLibraryService() {
      * sleep timer, the sound taken away, similar songs arriving, another device's queue put
      * in the player, the last run's queue put back.
      */
-    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) {
+    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean = false) = claimQueue(action, keepOffer, null)
+
+    private fun claimQueue(action: PlaybackPress, keepOffer: Boolean, resume: ResumePress?) {
         if (!action.origin.local) return
         if (action.kind == PlaybackPress.Kind.Start || action.kind == PlaybackPress.Kind.Pickup) cancelPendingSwipeStop()
         journalPeerEntry = null
         org.medianexus.music.nexus.HostFence.chosen()
-        linkSide?.localPress(action)
+        if (resume?.from == null) linkSide?.localPress(action)
         queueTaken = null
         if (player.queue.isEmpty) return
         queueStamp = System.currentTimeMillis() / 1000
@@ -2007,7 +2046,7 @@ class PlaybackService : MediaLibraryService() {
         queueRevision++
         val account = era?.account ?: return
         queueSharingClaim = null
-        account.sharingQueue?.let { it.claimed(it.atPress(action), keepOffer) }
+        account.sharingQueue?.let { it.claimed(if (resume == null) it.atPress(action) else resume.forQueue(it), keepOffer) }
         val step = account.queueStep ?: return
         // What another device was playing was offered as the newer of the two, which it has
         // just stopped being: the person has acted past that offer.
@@ -2046,7 +2085,7 @@ class PlaybackService : MediaLibraryService() {
         override fun sharingStill(revision: Long, cursor: Int): Boolean = revision == queueRevision && cursor == queueSharingCursor
 
         override fun keepSharing(revision: Long, claim: SavedSharingClaim): Boolean {
-            if (sharingState()?.revision != revision) return false
+            if (sharingState()?.revision != revision || queueTaken != null) return false
             queueSharingClaim = claim
             save()
             return true
@@ -3256,6 +3295,11 @@ class PlaybackService : MediaLibraryService() {
 
         fun routePlayPause(play: Boolean): Boolean {
             if (linkSide?.applying == true) return true
+            if (play && failedResume) return false
+            if (play && readyPress?.let { !Choices.stands(it.ticket) } == true) {
+                readyPress = null
+                return false
+            }
             if (!BuildConfig.NEXUS_ONE_HOST) forgetSteeredPause()
             if (linkRouting?.steering != true) {
                 if (BuildConfig.NEXUS_ONE_HOST && !play) forgetSteeredPause()
@@ -3301,7 +3345,11 @@ class PlaybackService : MediaLibraryService() {
                 if (carController(controller) && playerCommand == Player.COMMAND_PLAY_PAUSE) {
                     journalCarEntry = entryOf(exo.currentMediaItem)
                 }
-                claimQueue(PlaybackPress(PlaybackPress.Kind.Transport(playerCommand), pressOrigin(controller, caller)))
+                val action = PlaybackPress(PlaybackPress.Kind.Transport(playerCommand), pressOrigin(controller, caller))
+                if (playerCommand == Player.COMMAND_PLAY_PAUSE) {
+                    readyPress = if (player.queue.isEmpty) ResumePress(Choices.latest, action, account?.sharingQueue, controller) else null
+                }
+                claimQueue(action)
                 // (After the command itself, which is carried out as this returns.)
                 main.removeCallbacks(keepAfterPress)
                 main.post(keepAfterPress)
@@ -3684,7 +3732,13 @@ class PlaybackService : MediaLibraryService() {
             // dropped (order of choices).
             val place = if (isForPlayback) Choices.take() else null
             // One-host mode: its own ticket, from this press to the saved queue going back in.
-            place?.let { linkSide?.resumeAsked(it) }
+            if (place != null) {
+                linkSide?.resumeAsked(place)
+                val action = PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), pressOrigin(controller, callerOf(mediaSession, controller)))
+                pendingResume = readyPress?.takeIf { it.from == controller }?.also { it.ticket = place }
+                    ?: if (player.queue.isEmpty) ResumePress(place, action, account?.sharingQueue) else null
+                readyPress = null
+            }
             return scope.future {
                 // (Answered, its ticket ends `loaded` when Media3 hands the saved queue back to
                 // the player (`carried`); failed or overtaken, it ends here, `dropped`.)
@@ -3692,6 +3746,12 @@ class PlaybackService : MediaLibraryService() {
                 try {
                     resumption(controller, isForPlayback, place).also { failed = false }
                 } finally {
+                    if (failed && place != null) {
+                        if (pendingResume?.ticket == place) pendingResume = null
+                        // Media3 runs its unattributed prepare/play fallback inline on failure.
+                        failedResume = true
+                        main.postAtFrontOfQueue { failedResume = false }
+                    }
                     place?.let { linkSide?.startEnded(it, failed) }
                     request?.let { requestEnded(it, failed) }
                 }
@@ -3704,7 +3764,7 @@ class PlaybackService : MediaLibraryService() {
         private suspend fun resumption(controller: MediaSession.ControllerInfo, isForPlayback: Boolean, place: Long?): MediaItemsWithStartPosition {
             val era = withTimeoutOrNull(RESUME_WAIT_MILLIS) { eraOrNull() }
             val ready = era != null && withTimeoutOrNull(RESUME_WAIT_MILLIS) { era.restoring.await() } != null && era === this@PlaybackService.era
-            resumptionWaited()
+            resumptionWaited(place)
             if (BuildConfig.DEBUG && withContext(Dispatchers.IO) {
                     org.medianexus.music.update.DebugUpdates.installerFault(this@PlaybackService) == "hold-play"
                 }) kotlinx.coroutines.delay(3_000)

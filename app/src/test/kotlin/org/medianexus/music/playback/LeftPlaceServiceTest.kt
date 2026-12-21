@@ -30,6 +30,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -67,6 +68,7 @@ import org.medianexus.music.nexus.BackendStandIn
 import org.medianexus.music.nexus.HostFence
 import org.medianexus.music.nexus.Nexus
 import org.medianexus.music.nexus.PhoneLink
+import org.medianexus.music.sync.QueueHere
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -315,7 +317,7 @@ class LeftPlaceServiceTest {
         }
     }
 
-    private fun signedInServiceWithSharingReady(): PlaybackService {
+    private fun signedInServiceWithSharingReady(held: CompletableDeferred<Unit>? = null): PlaybackService {
         val graph = app.graph
         graph.resumed.value = true
         graph.settings.update { it.copy(sync = true, linkMyDevices = true) }
@@ -350,7 +352,9 @@ class LeftPlaceServiceTest {
                 Thread.sleep(25)
             }
         }
-        val created = Robolectric.buildService(PlaybackService::class.java).create().get().also { service = it }
+        val controller = Robolectric.buildService(PlaybackService::class.java)
+        controller.get().holdingRestore = held
+        val created = controller.create().get().also { service = it }
         syncClockAndIdle()
         val account = checkNotNull(graph.accounts.state.value)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -1812,6 +1816,489 @@ class LeftPlaceServiceTest {
             "onMediaItemTransition must notify sharingQueue.songMovedOn() on MEDIA_ITEM_TRANSITION_REASON_AUTO",
             transition.contains("MEDIA_ITEM_TRANSITION_REASON_AUTO") && transition.contains("songMovedOn()"),
         )
+    }
+
+    private val headset = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+        "com.example.headset", 4_321, 10_124, MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION, 0, true, Bundle.EMPTY, true,
+    )
+    private val account get() = checkNotNull(app.graph.accounts.state.value)
+    private val data get() = account.account.dirs.data
+
+    private fun until(what: String, done: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!done()) {
+            syncClockAndIdle()
+            check(System.nanoTime() < end) { what }
+            Thread.sleep(10)
+        }
+    }
+
+    private fun heldService(held: CompletableDeferred<Unit>, saved: Boolean = true): PlaybackService {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        shadowOf(app.packageManager).setPackagesForUid(10_124, headset.packageName)
+        val svc = signedInServiceWithSharingReady(held)
+        assertTrue(svc.inside().player.queue.isEmpty)
+        if (saved) {
+            val files = account.queueFiles
+            app.graph.queueSaver.save(files, SavedQueue(listOf(songA, songB), listOf(0, 1), 1, 12.5), token = 71)
+            runBlocking { checkNotNull(app.graph.queueSaver.markLink(files, 71, "move", "pc") { true }) }
+        }
+        return svc
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestPlay(inside: PlaybackService.Inside) = with(inside) {
+        assertEquals(0, callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE))
+        callback.onPlaybackResumption(session, headset, true)
+    }
+
+    private fun checkpoint(svc: PlaybackService): SavedQueue {
+        ReflectionHelpers.callInstanceMethod<Unit>(svc, "save")
+        runBlocking { app.graph.queueSaver.flush() }
+        return olderRead(data)
+    }
+
+    @Test
+    fun coldPlayClaimsWhenCarriedAndPublishesTheOriginalPressTime() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val before = System.currentTimeMillis() / 1000
+        val request = requestPlay(inside)
+        val after = System.currentTimeMillis() / 1000
+        until("press and restore must be in different seconds") { System.currentTimeMillis() / 1000 > after }
+        assertFalse(request.isDone)
+        held.complete(Unit)
+        until("resumption reply") { request.isDone }
+        val answer = request.get()
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(saveStarted.poll())
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        inside.player.prepare()
+        inside.player.play()
+        assertTrue(inside.exo.playWhenReady)
+        assertNull(checkpoint(svc).taken)
+        val payload = checkNotNull(awaitWhileSyncingMain(saves, 7_000))
+        assertTrue((payload.getValue("claimed_at") as JsonPrimitive).long in before..after)
+        assertEquals(JsonPrimitive(songB.id), payload.getValue("queue").jsonObject["current"])
+        assertNotNull(olderRead(data).sharingClaim)
+    }
+
+    @Test
+    fun probingAndOvertakenPlayLeaveTheRestoredQueueWithThePc() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val probe = inside.callback.onPlaybackResumption(inside.session, headset, false)
+        val request = requestPlay(inside)
+        Choices.take()
+        held.complete(Unit)
+        until("both answers") { probe.isDone && request.isDone }
+        assertTrue(probe.get().mediaItems.isNotEmpty())
+        assertTrue(runCatching { request.get() }.exceptionOrNull()?.cause is UnsupportedOperationException)
+        val later = inside.callback.onPlaybackResumption(inside.session, headset, true)
+        until("second answer") { later.isDone }
+        val answer = later.get()
+        Choices.take() // even after staging, before Media3 hands the items back
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 250))
+    }
+
+    @Test
+    fun failedColdPlayMakesNoChoice() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held, saved = false)
+        val request = requestPlay(svc.inside())
+        held.complete(Unit)
+        until("empty queue reply") { request.isDone }
+        assertTrue(runCatching { request.get() }.exceptionOrNull()?.cause is UnsupportedOperationException)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 250))
+    }
+
+    @Test
+    fun aWorkerHeldUntilAfterHandOnCannotRestoreTheRetiredClaim() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val shared = checkNotNull(account.sharingQueue)
+        val step = checkNotNull(account.queueStep)
+        val here = checkNotNull(step.here)
+        val sending = ReflectionHelpers.getField<Mutex>(shared, "sending")
+        until("take the writer's turn") { sending.tryLock() }
+        val ids = AtomicLong()
+        ReflectionHelpers.setField(shared, "random", object : java.security.SecureRandom() {
+            override fun nextLong() = ids.incrementAndGet()
+        })
+        var observations = 0
+        try {
+            svc.inside().player.play(listOf(songA, songB), 0, "Harbour", playNow = false)
+            assertNull(checkpoint(svc).sharingClaim)
+            HostFence.retire(71)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                svc, "handOnLinkQueue", ReflectionHelpers.ClassParameter.from(String::class.java, "pc"),
+            )
+            until("hand-on completed") { ReflectionHelpers.getField<Any?>(svc, "linkMark") == null }
+            assertEquals("pc", olderRead(data).taken)
+            step.here = object : QueueHere by here {
+                override fun sharingState() = here.sharingState().also { observations++ }
+            }
+        } finally {
+            sending.unlock()
+        }
+        until("queued worker observed marked player") { observations > 0 }
+        shared.changed()
+        until("next turn after queued save") { observations > 1 }
+        val kept = checkpoint(svc)
+        assertFalse("sharing_claim" in rawPlace(data))
+        assertEquals("pc", kept.taken)
+        assertNull(kept.sharingClaim)
+        assertEquals("no new identity for a retired choice", 0L, ids.get())
+        assertNull(saveStarted.poll())
+        val stale = SavedSharingClaim(JsonObject(emptyMap()), 33uL, JsonObject(emptyMap()))
+        assertFalse(here.keepSharing(checkNotNull(here.sharingState()).revision, stale))
+        step.here = here
+        val inside = svc.inside()
+        assertEquals(0, inside.callback.onPlayerCommandRequest(inside.session, headset, Player.COMMAND_PLAY_PAUSE))
+        inside.player.play()
+        assertNotNull(awaitWhileSyncingMain(saves, 7_000))
+        val fresh = olderRead(data)
+        assertNull(fresh.taken)
+        assertNotNull(fresh.sharingClaim)
+    }
+
+    @Test
+    fun retirementWhileCreatingTheClaimStillStopsTheMainThreadWrite() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val shared = checkNotNull(account.sharingQueue)
+        val step = checkNotNull(account.queueStep)
+        val here = checkNotNull(step.here)
+        val minted = AtomicLong()
+        ReflectionHelpers.setField(shared, "random", object : java.security.SecureRandom() {
+            override fun nextLong(): Long {
+                HostFence.retire(72)
+                return minted.incrementAndGet()
+            }
+        })
+        var observedAfter = false
+        step.here = object : QueueHere by here {
+            override fun sharingState() = here.sharingState().also { observedAfter = minted.get() > 0 }
+        }
+        svc.inside().player.play(listOf(songA, songB), 0, "Harbour", playNow = false)
+        until("choice made before retirement") { minted.get() > 0 }
+        shared.changed()
+        until("worker passed the main-thread check") { observedAfter }
+        assertNull(checkpoint(svc).sharingClaim)
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+    }
+
+    @Test
+    fun aRestartWithTheOldCheckpointDoesNotSendItBeforeThePcReconnects() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held, saved = false)
+        val owner = checkNotNull(app.graph.nexus?.sharingSession?.value).owner
+        val pending = Core.nexusSharing(buildJsonObject {
+            put("step", "saved_queue")
+            put("work", buildJsonObject {
+                put("kind", "chose")
+                put("at", System.currentTimeMillis() / 1000 - 30)
+                put("revision", 0)
+            })
+        }).jsonObject
+        val claim = SavedSharingClaim(owner, 44uL, pending, app.graph.settings.value.syncOffs)
+        val old = SavedQueue(listOf(songA, songB), listOf(0, 1), 1, 12.5, taken = "pc", sharingClaim = claim)
+        app.graph.queueSaver.save(account.queueFiles, old)
+        runBlocking { app.graph.queueSaver.flush() }
+        assertEquals(claim, olderRead(data).sharingClaim)
+        held.complete(Unit)
+        until("restored taken queue") { !svc.inside().player.queue.isEmpty }
+        assertNull(ReflectionHelpers.getField<Any?>(svc, "queueSharingClaim"))
+        assertNull(awaitWhileSyncingMain(saveStarted, 1_000))
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(olderRead(data).sharingClaim)
+    }
+
+    // The main looper only runs when the test turns it. Order comes from the gates below.
+    private fun turnUntil(what: String, done: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!done()) {
+            check(System.nanoTime() < deadline) { what }
+            syncClockAndIdle()
+            Thread.yield()
+        }
+    }
+
+    private fun playAnswer(inside: PlaybackService.Inside, answer: MediaSession.MediaItemsWithStartPosition) {
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+        assertTrue(inside.exo.playWhenReady)
+    }
+
+    private fun currentPress(): org.medianexus.music.sync.NexusQueue.Press? {
+        val local = ReflectionHelpers.getField<Any>(account.sharingQueue, "localChoice")
+        return ReflectionHelpers.getField(local, "press")
+    }
+
+    private fun assertPublished(svc: PlaybackService, elapsed: Long, expected: Song = songB) {
+        val press = checkNotNull(currentPress())
+        assertEquals(elapsed, press.elapsed)
+        assertNull(checkpoint(svc).taken)
+        val payload = checkNotNull(awaitWhileSyncingMain(saves, 7_000))
+        assertEquals(press.at, (payload.getValue("claimed_at") as JsonPrimitive).long)
+        assertEquals(JsonPrimitive(expected.id), payload.getValue("queue").jsonObject["current"])
+        assertNotNull(olderRead(data).sharingClaim)
+    }
+
+    @Test fun roundTwoPlays() = failedPlayThenAnother(stop = false)
+    @Test fun roundStopBeatsTheFailureHelper() = failedPlayThenAnother(stop = true)
+
+    private fun failedPlayThenAnother(stop: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        var arrived = 0
+        val loser = requestPlay(inside)
+        val firstTicket = Choices.latest
+        svc.resumptionWaited = { ticket ->
+            arrived++
+            if (ticket == firstTicket) first.await() else second.await()
+        }
+        var fallback = false
+        // MediaSessionImpl 1.11.1 runs this listener inline on the application looper.
+        loser.addListener({
+            if (runCatching { loser.get() }.isFailure) {
+                androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+                fallback = true
+            }
+        }, { it.run() })
+        syncClockAndIdle()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        val at = SystemClock.elapsedRealtime()
+        val winner = if (stop) null else requestPlay(inside)
+        if (stop) inside.player.stop()
+        held.complete(Unit)
+        turnUntil("restore and waiters") { arrived == if (stop) 1 else 2 }
+        assertEquals("pc", checkpoint(svc).taken)
+        first.complete(Unit)
+        turnUntil("losing Play fallback") { fallback }
+        val playedOnFailure = inside.exo.playWhenReady
+        assertNull(currentPress())
+        if (winner != null) {
+            second.complete(Unit)
+            turnUntil("winning Play") { winner.isDone }
+            playAnswer(inside, winner.get())
+            assertNull("winner must own the restored queue", checkpoint(svc).taken)
+            assertPublished(svc, at)
+        } else {
+            assertEquals("pc", checkpoint(svc).taken)
+        }
+        assertFalse("a failed request must not start the restored player", playedOnFailure)
+    }
+
+    @Test @Config(sdk = [31]) fun roundDirectPlay() = directAfterRestore(play = true)
+    @Test @Config(sdk = [31]) fun roundDirectPause() = directAfterRestore(play = false)
+
+    @Suppress("DEPRECATION")
+    private fun directAfterRestore(play: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val at = SystemClock.elapsedRealtime()
+        assertEquals(0, inside.callback.onPlayerCommandRequest(inside.session, headset, Player.COMMAND_PLAY_PAUSE))
+        val link = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val observed = link.capture().gate.press
+        // The foreground decision on 31/32 returns after restore, so no resumption is requested.
+        held.complete(Unit)
+        turnUntil("restored current item") { inside.player.currentMediaItem != null }
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        if (play) {
+            androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+            assertTrue(inside.exo.playWhenReady)
+            assertNull(checkpoint(svc).taken)
+            assertEquals(observed, link.capture().gate.press)
+            assertPublished(svc, at)
+        } else {
+            inside.player.pause()
+            assertFalse(inside.exo.playWhenReady)
+            assertEquals("pc", checkpoint(svc).taken)
+            assertNull(currentPress())
+        }
+    }
+
+    @Test fun roundProfileOpensBeforeHandback() = profileOpening(before = true)
+    @Test fun roundProfileOpensAfterHandback() = profileOpening(before = false)
+    @Test fun roundPlayBeforeAttachmentAndOpening() = profileOpening(before = false, unattached = true)
+
+    private fun profileOpening(before: Boolean, unattached: Boolean = false) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = holdProfileOpening()
+        val era = ReflectionHelpers.getField<Any>(svc, "era")
+        val at = SystemClock.elapsedRealtime()
+        var locked = true
+        try {
+            if (unattached) ReflectionHelpers.setField(svc, "era", null)
+            val request = try { requestPlay(inside) } finally { ReflectionHelpers.setField(svc, "era", era) }
+            held.complete(Unit)
+            turnUntil("resumption staged") { request.isDone }
+            assertFalse(profile.cutOver)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+            if (!before) playAnswer(inside, request.get())
+            lock.unlock()
+            locked = false
+            runBlocking { profile.open() }
+            assertTrue(profile.cutOver)
+            if (before) playAnswer(inside, request.get())
+            checkNotNull(account.sharingQueue).changed() // AccountGraph.watchSharing after open
+            assertNotNull("a startup press must survive profile opening", currentPress())
+            assertPublished(svc, at)
+        } finally {
+            if (locked) lock.unlock()
+        }
+    }
+
+    @Test
+    fun roundDelayedHandOnCannotTakeANewerSong() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val inside = svc.inside()
+        val side = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val sending = ReflectionHelpers.getField<Mutex>(account.sharingQueue, "sending")
+        turnUntil("writer held") { sending.tryLock() }
+        val at: Long
+        try {
+            inside.player.play(listOf(songA), 0, "First")
+            HostFence.retire(81)
+            inside.player.pause()
+            assertFalse(inside.exo.playWhenReady)
+            val posted = Runnable { side.handedOn("pc") }
+            at = SystemClock.elapsedRealtime()
+            inside.player.play(listOf(songB), 0, "Newer")
+            assertTrue(inside.exo.playWhenReady)
+            posted.run()
+            turnUntil("mark settled") { ReflectionHelpers.getField<Any?>(svc, "linkMark") == null }
+            val saved = checkpoint(svc)
+            assertEquals(songB.id, saved.songs.single().id)
+            assertNull("a late callback marked the newer song", saved.taken)
+        } finally {
+            sending.unlock()
+        }
+        assertPublished(svc, at)
+    }
+
+    @Test
+    fun roundRefusedForegroundLeavesThePcInCharge() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        var refusals = 0
+        svc.foreground = object : PlaybackService.Foreground {
+            override fun isIn() = false
+            override fun enter(notification: android.app.Notification) {
+                refusals++
+                throw IllegalStateException("no foreground")
+            }
+            override fun leave() = Unit
+        }
+        val inside = svc.inside()
+        val request = requestPlay(inside)
+        held.complete(Unit)
+        turnUntil("resumption answer") { request.isDone }
+        val answer = request.get()
+        inside.player.setMediaItems(answer.mediaItems, answer.startIndex, answer.startPositionMs)
+        val before = refusals
+        androidx.media3.common.util.Util.handlePlayButtonAction(inside.player)
+        assertTrue(refusals > before)
+        assertFalse(inside.exo.playWhenReady)
+        assertEquals("pc", checkpoint(svc).taken)
+        assertNull(currentPress())
+    }
+
+    @Test
+    fun roundHandbackCreditsOneLinkPressAndOneClaim() {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val link = ReflectionHelpers.getField<LinkSide>(svc, "linkSide")
+        val minted = AtomicLong()
+        ReflectionHelpers.setField(account.sharingQueue, "random", object : java.security.SecureRandom() {
+            override fun nextLong() = minted.incrementAndGet()
+        })
+        val at = SystemClock.elapsedRealtime()
+        val request = requestPlay(inside)
+        val observed = checkNotNull(link.capture().gate.press)
+        held.complete(Unit)
+        turnUntil("resumption answer") { request.isDone }
+        playAnswer(inside, request.get())
+        assertEquals("one link press", observed, link.capture().gate.press)
+        assertPublished(svc, at)
+        assertEquals(1L, minted.get())
+        assertEquals(1uL, olderRead(data).sharingClaim?.choice)
+    }
+
+    private fun holdProfileOpening(): Mutex {
+        // Reopen the real, already-seeded account file. Hold the same lock as open().
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = ReflectionHelpers.getField<Mutex>(profile, "transition")
+        turnUntil("profile lock") { lock.tryLock() }
+        val phase = ReflectionHelpers.getField<Any>(profile, "phase")
+        ReflectionHelpers.setField(profile, "phase", checkNotNull(phase.javaClass.enumConstants).single { it.toString() == "UNOPENED" })
+        return lock
+    }
+
+    @Test fun loadedPlayWhileProfileOpens() = loadedChoice(selectSong = false)
+    @Test fun loadedSelectionWhileProfileOpens() = loadedChoice(selectSong = true)
+
+    private fun loadedChoice(selectSong: Boolean) {
+        val held = CompletableDeferred<Unit>()
+        val svc = heldService(held)
+        val inside = svc.inside()
+        val profile = checkNotNull(account.sharingProfile)
+        val lock = holdProfileOpening()
+        val at: Long
+        try {
+            held.complete(Unit)
+            turnUntil("marked queue restored") { account.queueStep?.here?.sharingState() != null }
+            assertEquals("pc", checkpoint(svc).taken)
+            val queue = inside.player.queue
+            assertEquals(songB.id, queue.current()?.id)
+            assertFalse(inside.exo.playWhenReady)
+            at = SystemClock.elapsedRealtime()
+            if (selectSong) {
+                val ticket = inside.player.beginStart()
+                ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+                val next = inside.player.prepare(listOf(songA), 0, "New choice", shuffle = false)
+                assertTrue(inside.player.playFor(ticket, next))
+            } else {
+                val screens = MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+                    app.packageName, android.os.Process.myPid(), android.os.Process.myUid(),
+                    androidx.media3.common.MediaLibraryInfo.VERSION_INT, 0, false, Bundle.EMPTY, true,
+                )
+                val args = Bundle().apply {
+                    putString("control", AppCommands.Control.PLAY.name)
+                    AppCommands.aim(this, UpNext(revision = queue.revision, currentEntry = checkNotNull(queue.currentUid())))
+                }
+                val answer = inside.callback.onCustomCommand(inside.session, screens, AppCommands.CONTROL_HERE, args)
+                assertEquals(androidx.media3.session.SessionResult.RESULT_SUCCESS, answer.get().resultCode)
+            }
+            assertTrue(inside.exo.playWhenReady)
+            assertTrue(profile.opening)
+            assertNull(checkpoint(svc).taken)
+            assertNull(saveStarted.poll())
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        } finally {
+            lock.unlock()
+        }
+        runBlocking { profile.open() }
+        assertTrue(profile.cutOver)
+        checkNotNull(account.sharingQueue).changed()
+        assertNotNull("a loaded choice must survive profile opening", currentPress())
+        assertPublished(svc, at, if (selectSong) songA else songB)
     }
 
     private companion object {

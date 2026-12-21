@@ -1,5 +1,6 @@
 package org.medianexus.music.sync
 
+import androidx.media3.common.Player
 import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +54,7 @@ internal class NexusQueue(
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
-    internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive)
+    internal class Press(val action: PlaybackPress, val at: Long, val elapsed: Long, val seen: JsonPrimitive, val generation: Long)
     /** `fence`: one-host mode's writer fence as it stood at the choice ([HostFence]). */
     private class LocalChoice(val press: Press?, val fence: Long = HostFence.mark())
     private class LeavingAttempt(
@@ -105,11 +106,14 @@ internal class NexusQueue(
     }
 
     /** At the press. Numeric scope and claim bytes are attached on the worker. */
-    fun atPress(action: PlaybackPress): Press? {
-        if (!action.origin.local || !profile.cutOver || !enabled()) return null
+    fun atPress(action: PlaybackPress, at: Long = now(), tick: Long = elapsed()): Press? {
+        // Opening the saved profile can finish after Play. Only a cut-over worker can use the press.
+        val start = action.kind == PlaybackPress.Kind.Start ||
+            (action.kind as? PlaybackPress.Kind.Transport)?.command == Player.COMMAND_PLAY_PAUSE
+        if (!action.origin.local || !(start && profile.opening || profile.cutOver) || !enabled()) return null
         val session = nexus.sharingSession.value?.scope
         val revision = seen?.takeIf { it.scope == session }?.revision ?: ZERO
-        return Press(action, now(), elapsed(), revision)
+        return Press(action, at, tick, revision, sharingGeneration())
     }
 
     fun claimed(choice: Press?, keepOffer: Boolean = false) {
@@ -408,12 +412,12 @@ internal class NexusQueue(
         }
         val claim = if (latest != null && savedPress !== latest) {
             if (leavingAttempt != null && !stillValid(leavingAttempt)) return
-            if (state == null || localChoice !== choiceOfQueue) return
+            if (latest.generation != generation || state == null || localChoice !== choiceOfQueue || !HostFence.allows(choiceOfQueue.fence)) return
             val pending = work("chose") { put("at", latest.at); put("revision", latest.seen) } ?: return
             val id = newId()
             val next = SavedSharingClaim(owner, id, pending, generation)
             if (!step.keepSharing(state.here, state.state.revision, next) {
-                    localAllowed() && localChoice === choiceOfQueue && (leavingAttempt == null || stillValid(leavingAttempt))
+                    HostFence.allows(choiceOfQueue.fence) && localAllowed() && localChoice === choiceOfQueue && (leavingAttempt == null || stillValid(leavingAttempt))
                 }
             ) {
                 if (!leavingSave && localChoice === choiceOfQueue && step.here === state.here) later(100)
@@ -424,7 +428,7 @@ internal class NexusQueue(
             choice = id
             lastSend = Long.MIN_VALUE
             next
-        } else saved.claimInGeneration(generation)
+        } else if (saved.taken == null) saved.claimInGeneration(generation) else null
 
         if (turn == null) {
             val waiting = session?.owner == owner && claim != null && claim.owner == owner &&

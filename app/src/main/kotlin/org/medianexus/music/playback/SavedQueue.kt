@@ -164,7 +164,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
         return if (place != null && place.shape == shape && place.sharingEpoch == saved.sharingEpoch && place.cursor in saved.order.indices) {
             saved.copy(
                 cursor = place.cursor, position = place.position, stamp = maxOf(saved.stamp, place.stamp),
-                taken = place.taken, sharingClaim = place.sharingClaim,
+                taken = place.taken,
+                sharingClaim = if (place.taken == null && place.linkMark == null) place.sharingClaim else null,
             )
         } else {
             saved
@@ -232,9 +233,10 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
     ): Boolean {
         val shape = savedShape ?: return false
         if (token == 0L || token != savedToken) return false
-        return writePlace(QueuePlace(shape, cursor, position, stamp, taken, sharingClaim, savedSharingEpoch), sharingClaim != savedSharingClaim).also { kept ->
+        val claim = if (taken == null) sharingClaim else null
+        return writePlace(QueuePlace(shape, cursor, position, stamp, taken, claim, savedSharingEpoch), claim != savedSharingClaim).also { kept ->
             if (kept) {
-                savedSharingClaim = sharingClaim
+                savedSharingClaim = claim
                 if (ask != 0L) written = ask
             }
         }
@@ -255,7 +257,9 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
             return null
         }
         if (!still()) return null
-        return before.takeIf { writePlace(before.copy(taken = owner, linkMark = tag), durable = true) }
+        if (!writePlace(before.copy(taken = owner, linkMark = tag, sharingClaim = null), durable = true)) return null
+        savedSharingClaim = null
+        return before
     }
 
     /** Late compensation cannot replace a newer whole queue or newer mark. */
@@ -264,7 +268,8 @@ class QueueFiles(private val queueFile: File, private val placeFile: File) {
         if (now.linkMark != tag || now.shape != previous.shape || now.sharingEpoch != previous.sharingEpoch ||
             now.shape != savedShape || now.sharingEpoch != savedSharingEpoch
         ) return
-        writePlace(now.copy(taken = previous.taken, linkMark = previous.linkMark), durable = true)
+        val restored = now.copy(taken = previous.taken, linkMark = previous.linkMark, sharingClaim = previous.sharingClaim)
+        if (writePlace(restored, durable = true)) savedSharingClaim = previous.sharingClaim
     }
 
     /**
