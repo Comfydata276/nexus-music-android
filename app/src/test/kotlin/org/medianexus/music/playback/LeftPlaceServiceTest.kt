@@ -1438,6 +1438,169 @@ class LeftPlaceServiceTest {
         )
     }
 
+    private fun playingInProjection(): PlaybackService {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(CarPresence.PROJECTION)
+        return signedInServiceWithSharingReady().also {
+            startLocalPlayback(it)
+            assertTrue("projection confirmed before swipe", app.graph.car.state.value.connected)
+        }
+    }
+
+    private fun PlaybackService.pauseAndSwipe() {
+        ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(this, "exo").pause()
+        shadowOf(Looper.getMainLooper()).idle()
+        onTaskRemoved(null)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("still in the car", shadowOf(this).isStoppedBySelf)
+    }
+
+    // A fresh paused swipe is a positive control after each cancellation.
+    private fun PlaybackService.freshSwipeAndUnplug() {
+        broadcastAutoState(CarPresence.PROJECTION)
+        pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(5_100, TimeUnit.MILLISECONDS)
+        assertTrue("fresh paused swipe must stop after confirmed departure", shadowOf(this).isStoppedBySelf)
+    }
+
+    @Test
+    fun projectedSwipe_waits_for_zero_and_final_browser_unbind_then_clears() {
+        val svc = playingInProjection()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val bind = Intent("android.media.browse.MediaBrowserService")
+        assertNotNull(svc.onBind(bind))
+        val browser = attachCarController(svc, callOnConnect = true)
+        callback.onGetLibraryRoot(session, browser, null).get()
+        waitForCar("browser read") { !app.graph.car.protection.value.awaitingConnectRead }
+        svc.pauseAndSwipe()
+        ShadowSystemClock.advanceBy(Duration.ofHours(1))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("an hour connected cannot expire the swipe", shadowOf(svc).isStoppedBySelf)
+
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("zero alone cannot retire a live browser", shadowOf(svc).isStoppedBySelf)
+        svc.onUnbind(bind)
+        shadowOf(Looper.getMainLooper()).idleFor(4_900, TimeUnit.MILLISECONDS)
+        assertFalse("allow a quick replug after the final unbind", shadowOf(svc).isStoppedBySelf)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        assertTrue("confirmed unplug must retire the paused service", shadowOf(svc).isStoppedBySelf)
+    }
+
+    @Test
+    fun projectedSwipe_play_then_pause_cancels_the_swipe_permanently() {
+        val svc = playingInProjection()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        svc.pauseAndSwipe()
+        exo.play()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("resumed in the car", exo.playWhenReady)
+        exo.pause()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("a later pause cannot revive the swipe", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_active_at_swipe_or_on_automotive_never_arms() {
+        val svc = playingInProjection()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        svc.onTaskRemoved(null)
+        exo.pause()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("active at swipe even if paused later", shadowOf(svc).isStoppedBySelf)
+
+        broadcastAutoState(CarPresence.PROJECTION)
+        val car = attachCarController(svc, callOnConnect = true, packageName = "com.android.car.media")
+        svc.pauseAndSwipe()
+        detachCarController(svc, car)
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("Automotive retains its player", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_quick_replug_cancels_even_if_a_second_unplug_precedes_main() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        assertFalse("keep player during replug interval", shadowOf(svc).isStoppedBySelf)
+        // Two provider answers between main turns. A conflated StateFlow can show only the last.
+        app.graph.car.answered(CarPresence.PROJECTION)
+        app.graph.car.answered(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("a reconnect permanently invalidates the first swipe", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_requires_readable_zero_even_after_the_last_controller_leaves() {
+        val svc = playingInProjection()
+        val car = attachCarController(svc, callOnConnect = true)
+        waitForCar("controller read") { !app.graph.car.protection.value.awaitingConnectRead }
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        broadcastAutoState(null)
+        assertTrue(app.graph.car.protection.value.unreadableWithController)
+        detachCarController(svc, car)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("a stale zero cannot prove departure while unreadable", shadowOf(svc).isStoppedBySelf)
+        broadcastAutoState(CarPresence.NATIVE)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("native is not a zero", shadowOf(svc).isStoppedBySelf)
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertTrue("a readable zero after controller loss clears the player", shadowOf(svc).isStoppedBySelf)
+    }
+
+    @Test
+    fun projectedSwipe_awaits_fresh_controller_read_through_a_binding_gap() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        val car = attachCarController(svc, callOnConnect = true)
+        waitForCar("initial controller read") { !app.graph.car.protection.value.awaitingConnectRead }
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        val gate = TestAutoProvider.enqueueGate(CarPresence.NOT_CONNECTED)
+        val next = attachCarController(svc, callOnConnect = true, uid = 10_126)
+        assertTrue("fresh query held", gate.started.await(4, TimeUnit.SECONDS))
+        detachCarController(svc, car)
+        detachCarController(svc, next)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("await the new connection's answer even across a gap", shadowOf(svc).isStoppedBySelf)
+        gate.release.countDown()
+        waitForCar("fresh zero") { !app.graph.car.protection.value.awaitingConnectRead }
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertTrue("fresh zero after the gap must release the stop", shadowOf(svc).isStoppedBySelf)
+    }
+
+    @Test
+    fun projectedSwipe_rechecks_departure_after_a_held_headset_key() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        val interval = android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
+        shadowOf(Looper.getMainLooper()).idleFor(5_000 - interval / 2, TimeUnit.MILLISECONDS)
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val toggle = Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(
+            Intent.EXTRA_KEY_EVENT,
+            android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE),
+        )
+        callback.onMediaButtonEvent(session, testHeadsetController(), toggle)
+        shadowOf(Looper.getMainLooper()).idleFor(interval / 2 + 1, TimeUnit.MILLISECONDS)
+        assertFalse("key dispatch is still pending", shadowOf(svc).isStoppedBySelf)
+        broadcastAutoState(null)
+        shadowOf(Looper.getMainLooper()).idleFor(interval, TimeUnit.MILLISECONDS)
+        assertFalse("no readable zero when the held key resolves", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
     @Test
     fun projection_with_controller_gap_at_onTaskRemoved_carries_on_without_pausing_or_stopping() {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
