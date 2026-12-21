@@ -6,6 +6,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -241,10 +242,22 @@ class DecemberBridgeTest {
 
     @Test
     fun decemberOpenProjectsCoreViewVerbatimAndPostsOnlyHeard30s() {
-        val (_, listening) = signedInDecember()
-        listening.refreshDecemberEntry()
-        assertTrue("entry shown at noon", listening.decemberEntry.value.shown)
-        assertEquals("Your December 2026", listening.decemberEntry.value.label)
+        val clock = AtomicReference(NOON_BRISBANE.minusMillis(1))
+        val (nexus, listening) = signedInDecember(clock)
+        // A late sign-in reply can queue app_taken behind settleWorker's marker.
+        // Sample both instants in one worker turn so sessionChanged cannot supersede
+        // either refresh between its native decision and the immediate flow read.
+        val (before, noon) = accountWorker(nexus).submit<Pair<DecemberEntryState, DecemberEntryState>> {
+            listening.refreshDecemberEntry()
+            val early = listening.decemberEntry.value
+            clock.set(NOON_BRISBANE)
+            listening.refreshDecemberEntry()
+            early to listening.decemberEntry.value
+        }.get(10, TimeUnit.SECONDS)
+        assertFalse("entry hidden one millisecond before noon", before.shown)
+        assertEquals("next boundary is noon", NOON_BRISBANE.toEpochMilli(), before.nextBoundaryMs)
+        assertTrue("entry shown at noon", noon.shown)
+        assertEquals("Your December 2026", noon.label)
 
         listening.openDecember()
         val ready = waitFor("december ready") {
@@ -411,12 +424,14 @@ class DecemberBridgeTest {
         hold.countDown()
     }
 
-    /** Every HTTP reply in flight has been taken by core and the worker queue is drained. */
+    private fun accountWorker(nexus: Nexus) =
+        Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }.get(nexus) as ScheduledExecutorService
+
+    /** Wait for HTTP calls and a worker marker. A reply can still enqueue work behind that marker. */
     private fun settleWorker(nexus: Nexus) {
         val calls = Nexus::class.java.getDeclaredField("calls").apply { isAccessible = true }
             .get(nexus) as java.util.concurrent.ThreadPoolExecutor
-        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
-            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val worker = accountWorker(nexus)
         runBlocking {
             withTimeout(15_000) {
                 while (true) {
@@ -429,8 +444,7 @@ class DecemberBridgeTest {
     }
 
     private fun wakeNexus(nexus: Nexus) {
-        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
-            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val worker = accountWorker(nexus)
         val wake = Nexus::class.java.getDeclaredMethod("wakeAccount").apply { isAccessible = true }
         worker.submit { wake.invoke(nexus) }.get(10, TimeUnit.SECONDS)
     }
