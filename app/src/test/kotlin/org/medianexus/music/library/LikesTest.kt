@@ -472,4 +472,337 @@ class LikesTest {
         assertTrue(likes.isLiked("b"))
         assertFalse(likes.isLiked("a"))
     }
+
+    // ---- Older Liked list or page arriving after a newer album/playlist page (LIKES-STALE) ----
+
+    @Test
+    fun anOlderLikedListDoesNotDropHeartsShownOnANewerPlaylistOrAlbumPage() = runBlocking {
+        val c = Song(id = "c", title = "C")
+        val d = Song(id = "d", title = "D")
+        server = Found(songs = listOf(a))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a"))
+
+        // Older Liked songs refresh starts at t=2000 (from before Device 2 liked b, c, and al-1;
+        // includes d so we can observe deterministically that this answer has been processed).
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, d))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // Meanwhile, user opens a playlist page (t=3000) and an album page (t=3500) showing
+        // songs b, c and album al-1 newly liked on another device.
+        now = 3_000
+        val bLiked = b.copy(starred = "2026-12-20T00:00:00Z")
+        pages.fresh(PageSpec("playlist:p1", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", songs = listOf(bLiked))
+        })
+        likes.waitFor(setOf("a", "b"))
+
+        now = 3_500
+        val cLiked = c.copy(starred = "2026-12-20T00:00:00Z")
+        pages.fresh(PageSpec("album:al-1", Album.serializer()) {
+            Album(id = "al-1", starred = "2026-12-20T00:00:00Z", songs = listOf(cLiked))
+        })
+        likes.waitFor(setOf("a", "b", "c"))
+        assertTrue(likes.isAlbumLiked("al-1"))
+
+        // Now the older Liked songs answer (asked at t=2000) lands.
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        // Newer playlist/album hearts must survive, both as hearts and in Liked songs.
+        assertTrue("older Liked list dropped playlist song heart", likes.isLiked("b"))
+        assertTrue("older Liked list dropped album song heart", likes.isLiked("c"))
+        assertTrue("older Liked list dropped album heart", likes.isAlbumLiked("al-1"))
+        val shownIds = likes.songsOf(pages.kept(likedSpec))!!.map { it.id }.toSet()
+        assertEquals(setOf("a", "b", "c", "d"), shownIds)
+
+        // A genuinely newer Liked songs refresh (t=4000) still becomes the newest word.
+        now = 4_000
+        server = Found(songs = listOf(a))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a"))
+        assertFalse(likes.isLiked("b"))
+        assertFalse(likes.isLiked("c"))
+        assertFalse(likes.isAlbumLiked("al-1"))
+    }
+
+    @Test
+    fun anOlderLikedListDoesNotRestoreAHeartRemovedOnANewerPlaylistPage() = runBlocking {
+        val d = Song(id = "d", title = "D")
+        server = Found(songs = listOf(a, b))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a", "b"))
+
+        // Older Liked songs refresh starts at t=2000 while b is still liked on the server.
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, b, d))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // Song b is unliked on another device; a newer playlist page (t=3000) reflects that.
+        now = 3_000
+        pages.fresh(PageSpec("playlist:p1", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", songs = listOf(b.copy(starred = null)))
+        })
+        likes.waitFor(setOf("a"))
+
+        // Older Liked songs answer (t=2000, still listing b) lands afterward.
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertFalse("older Liked list restored unliked song heart", likes.isLiked("b"))
+        assertEquals(setOf("a", "d"), likes.songsOf(pages.kept(likedSpec))!!.map { it.id }.toSet())
+
+        // A newer Liked songs refresh (t=4000, re-liked later) brings it back.
+        now = 4_000
+        server = Found(songs = listOf(a, b))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a", "b"))
+        Unit
+    }
+
+    @Test
+    fun anOlderAlbumPageDoesNotOverwriteANewerPlaylistPageForTheSameSong() = runBlocking {
+        val d = Song(id = "d", title = "D")
+        server = Found(songs = listOf(a))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a"))
+
+        // Older album page starts at t=2000 (b unstarred; d starred as completion marker).
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowAlbum = PageSpec("album:al-1", Album.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Album(id = "al-1", songs = listOf(b.copy(starred = null), d.copy(starred = "2026-12-20T00:00:00Z")))
+        }
+        now = 2_000
+        val albumFetch = scope.async { pages.fresh(slowAlbum) }
+        withTimeout(never) { asked.await() }
+
+        // Newer playlist page (t=3000) shows b liked on another device.
+        now = 3_000
+        pages.fresh(PageSpec("playlist:p1", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", songs = listOf(b.copy(starred = "2026-12-20T00:00:00Z")))
+        })
+        likes.waitFor(setOf("a", "b"))
+
+        // Older album page (t=2000) lands afterward: must not drop b's heart.
+        gate.complete(Unit)
+        albumFetch.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertTrue("older album page overwrote newer playlist song heart", likes.isLiked("b"))
+    }
+
+    @Test
+    fun aReLikedSongKeepsItsRowInLikedSongsWhenAnOlderLikedListArrives(): Unit = runBlocking {
+        val d = Song(id = "d", title = "D")
+        // 1. Start with a and b in the phone's last whole Liked list (both in `listed`).
+        server = Found(songs = listOf(a, b))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a", "b"))
+
+        // On the PC unlike b; the phone sees the empty heart on a fresh album page (`listed` still holds b).
+        now = 1_500
+        pages.fresh(PageSpec("album:al-1", Album.serializer()) {
+            Album(id = "al-1", songs = listOf(b.copy(starred = null)))
+        })
+        likes.waitFor(setOf("a"))
+
+        // 2. Slow Liked refresh starts at t=2000 (omits b; adds marker d so arrival is observable).
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, d))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // On the PC undo the unlike; at t=3000 a playlist page shows b liked again.
+        now = 3_000
+        pages.fresh(PageSpec("playlist:p1", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", songs = listOf(b.copy(starred = "2026-12-20T00:00:00Z")))
+        })
+        likes.waitFor(setOf("a", "b"))
+
+        // 3. The older t=2000 Liked list lands: b must stay liked AND appear exactly once in Liked songs.
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertTrue("re-liked song b must stay liked", likes.isLiked("b"))
+        val shown = likes.songsOf(pages.kept(likedSpec))!!.map { it.id }
+        assertEquals("re-liked song b must appear exactly once in Liked songs", 1, shown.count { it == "b" })
+        assertEquals(setOf("a", "b", "d"), shown.toSet())
+
+        // A genuinely newer whole list (t=4000) without b still removes both heart and row.
+        now = 4_000
+        server = Found(songs = listOf(a, d))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a", "d"))
+        assertFalse(likes.isLiked("b"))
+        assertEquals(setOf("a", "d"), likes.songsOf(pages.kept(likedSpec))!!.map { it.id }.toSet())
+    }
+
+    @Test
+    fun aSlowPlaylistReturningAfterANewerLikedListPrunedAnEarlierStampDoesNotUndoTheList(): Unit = runBlocking {
+        val c = Song(id = "c", title = "C")
+        val d = Song(id = "d", title = "D")
+        server = Found(songs = listOf(a))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a"))
+
+        // Earlier playlist at t=2000 stamps b.
+        now = 2_000
+        pages.fresh(PageSpec("playlist:p1", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "p1", songs = listOf(b.copy(starred = "2026-12-20T00:00:00Z")))
+        })
+        likes.waitFor(setOf("a", "b"))
+
+        // Slow playlist starts at t=3000 with b and d liked.
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowPlaylist = PageSpec("playlist:slow", org.medianexus.music.net.Playlist.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            org.medianexus.music.net.Playlist(
+                id = "slow",
+                songs = listOf(b.copy(starred = "2026-12-20T00:00:00Z"), d.copy(starred = "2026-12-20T00:00:00Z")),
+            )
+        }
+        now = 3_000
+        val slow = scope.async { pages.fresh(slowPlaylist) }
+        withTimeout(never) { asked.await() }
+
+        // Newer whole Liked list at t=4000 unlikes b and prunes the t=2000 stamp.
+        now = 4_000
+        server = Found(songs = listOf(a))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a"))
+
+        // Release the t=3000 slow playlist, then flush the ordered `heard` collector with a t=5000 marker.
+        gate.complete(Unit)
+        slow.await()
+        now = 5_000
+        pages.fresh(PageSpec("playlist:marker", org.medianexus.music.net.Playlist.serializer()) {
+            org.medianexus.music.net.Playlist(id = "marker", songs = listOf(c.copy(starred = "2026-12-20T00:00:00Z")))
+        })
+        withTimeout(never) { likes.liked.first { "c" in it } }
+
+        assertFalse("slow playlist asked before pruning whole list must not restore b", likes.isLiked("b"))
+        assertFalse("slow playlist asked before pruning whole list must not add d", likes.isLiked("d"))
+    }
+
+    @Test
+    fun anOlderLikedListCrossingAnAlbumUnlikeDoesNotRestoreTheAlbumHeart(): Unit = runBlocking {
+        val d = Song(id = "d", title = "D")
+        server = Found(songs = listOf(a), albums = listOf(Album(id = "al-1", name = "First Light")))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        withTimeout(never) { likes.state.first { "al-1" in it.albums } }
+
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, d), albums = listOf(Album(id = "al-1", name = "First Light")))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // Album unliked on another device; newer album page (t=3000) shows it unstarred.
+        now = 3_000
+        pages.fresh(PageSpec("album:al-1", Album.serializer()) {
+            Album(id = "al-1", name = "First Light", starred = null)
+        })
+        withTimeout(never) { likes.state.first { "al-1" !in it.albums } }
+
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertFalse("older Liked list must not restore an album heart removed on a newer album page", likes.isAlbumLiked("al-1"))
+    }
+
+    @Test
+    fun aLocalReLikeKeepsItsRowInLikedSongsWhenAnOlderLikedListArrives(): Unit = runBlocking {
+        val d = Song(id = "d", title = "D")
+        // 1. Start with a and b cached in the phone's last whole Liked list.
+        server = Found(songs = listOf(a, b))
+        val (likes, pages) = setUp { _, _, _ -> }
+        likes.load()
+        likes.waitFor(setOf("a", "b"))
+
+        // On the PC unlike b; the phone sees the empty heart on a fresh album page (cached list still holds b).
+        now = 1_500
+        pages.fresh(PageSpec("album:al-1", Album.serializer()) {
+            Album(id = "al-1", songs = listOf(b.copy(starred = null)))
+        })
+        likes.waitFor(setOf("a"))
+
+        // 2. Slow Liked refresh starts at t=2000 (omits b; adds marker d so arrival is observable).
+        val asked = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val slowLiked = PageSpec("liked", Found.serializer()) {
+            asked.complete(Unit)
+            gate.await()
+            Found(songs = listOf(a, d))
+        }
+        now = 2_000
+        val refresh = scope.async { pages.fresh(slowLiked) }
+        withTimeout(never) { asked.await() }
+
+        // On the phone, tap b's heart at t=3000 and let the server accept it before the slow refresh returns.
+        // Because the cached list already contains b, PageCache.update skips the write (leaving its version
+        // unchanged so the older t=2000 refresh is still accepted when it lands).
+        now = 3_000
+        likes.set(b, true)
+        likes.waitFor(setOf("a", "b"))
+        withTimeout(never) { while (likes.pendingSongIds().isNotEmpty()) kotlinx.coroutines.delay(5) }
+
+        // 3. The older t=2000 Liked list lands: b must stay liked AND appear exactly once in Liked songs.
+        gate.complete(Unit)
+        refresh.await()
+        withTimeout(never) { likes.liked.first { "d" in it } }
+
+        assertTrue("locally re-liked song b must stay liked", likes.isLiked("b"))
+        val shown = likes.songsOf(pages.kept(likedSpec))!!.map { it.id }
+        assertEquals("locally re-liked song b must appear exactly once in Liked songs", 1, shown.count { it == "b" })
+        assertEquals(setOf("a", "b", "d"), shown.toSet())
+
+        // A genuinely newer whole list (t=4000) without b still removes both heart and row.
+        now = 4_000
+        server = Found(songs = listOf(a, d))
+        pages.fresh(likedSpec)
+        likes.waitFor(setOf("a", "d"))
+        assertFalse(likes.isLiked("b"))
+        assertEquals(setOf("a", "d"), likes.songsOf(pages.kept(likedSpec))!!.map { it.id }.toSet())
+    }
 }

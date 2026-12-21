@@ -210,11 +210,13 @@ class Likes(
                 songs = songs.keepingNewer(server.songs, StarTarget.SONG, askedAt),
                 albums = albums.keepingNewer(server.albums, StarTarget.ALBUM, askedAt),
             )
+            settledAt.values.removeAll { it < listAskedAt }
             listed = songs
             wholeHeard.value = true
-            // A song with a change still on its way keeps its place at the head: what the
-            // server listed was asked for before that change is settled.
-            justLiked.keys.retainAll { it !in songs || Item(StarTarget.SONG, it) in unsent }
+            // Keep a displayable copy for any song still shown but omitted from this server
+            // list (including one re-liked on a newer page after an unlike), and for any
+            // song with an in-flight change; release extra copies once listed or superseded.
+            justLiked.keys.retainAll { (it !in songs && shown(Item(StarTarget.SONG, it))) || Item(StarTarget.SONG, it) in unsent }
             publish()
         }
     }
@@ -232,8 +234,6 @@ class Likes(
      *  reading of Liked songs asked before it does not undo it. */
     fun heardSong(song: Song, liked: Boolean, askedAt: Long) = synchronized(lock) {
         heardSongsLocked(listOf(song.copy(starred = if (liked) song.starred ?: "" else null)), askedAt)
-        val item = Item(StarTarget.SONG, song.id)
-        settledAt[item] = maxOf(settledAt[item] ?: Long.MIN_VALUE, askedAt)
         publish()
     }
 
@@ -250,15 +250,19 @@ class Likes(
      */
     private fun heardSongsLocked(songs: List<Song>, askedAt: Long) {
         val now = server.songs.toMutableSet()
+        val heldItems = if (justLiked.isEmpty()) emptyMap() else waiting()
         for (song in songs) {
             if (song.id.isEmpty()) continue
-            if (outdated(Item(StarTarget.SONG, song.id), askedAt)) continue
+            val item = Item(StarTarget.SONG, song.id)
+            if (outdated(item, askedAt)) continue
             if (song.starred != null) {
                 now += song.id
-                if (song.id !in listed && song.id !in justLiked) justLiked[song.id] = song.copy(queued = false)
+                if (song.id !in justLiked) justLiked[song.id] = song.copy(queued = false)
             } else {
                 now -= song.id
+                if (item !in unsent && item !in heldItems) justLiked.remove(song.id)
             }
+            settledAt[item] = askedAt
         }
         server = server.copy(songs = now)
     }
@@ -274,6 +278,7 @@ class Likes(
 
     private fun Set<String>.with(item: Item, liked: Boolean, askedAt: Long): Set<String> {
         if (outdated(item, askedAt)) return this
+        settledAt[item] = askedAt
         return if (liked) this + item.id else this - item.id
     }
 
@@ -371,13 +376,6 @@ class Likes(
                 found.songs.any { it.id == id } || song == null -> found
                 else -> found.copy(songs = listOf(song) + found.songs)
             }
-        }
-        // Once kept, it no longer needs to head the list, unless a later tap is still to go,
-        // or the like is only held: the server's own list, which doesn't have it yet, may
-        // replace the kept one before the like is delivered.
-        synchronized(lock) {
-            val item = Item(StarTarget.SONG, id)
-            if (liked && item !in unsent && item !in waiting()) justLiked.remove(id)
         }
     }
 
