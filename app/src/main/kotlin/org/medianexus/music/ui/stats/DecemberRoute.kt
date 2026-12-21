@@ -14,7 +14,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -80,8 +79,10 @@ internal fun DecemberRoute(
     val ui = LocalUi.current
     val nexus = ui.graph.nexus
     val visit = remember(nexus, placeId) { nexus?.listening?.newVisit() ?: 0L }
-    val sessionFlow = remember(nexus) { nexus?.let { n -> n.appSession.map { it?.copy(checking = false) }.distinctUntilChanged() } }
-    val session = sessionFlow?.collectAsStateWithLifecycle(initialValue = nexus?.appSession?.value?.copy(checking = false))?.value
+    val session = nexus?.let {
+        val whole = it.appSession.collectAsStateWithLifecycle()
+        remember(whole) { derivedStateOf { whole.value?.copy(checking = false) } }.value
+    }
     val front by ui.graph.resumed.collectAsStateWithLifecycle()
     val resumeCount by ui.graph.resumeCount.collectAsStateWithLifecycle()
     val isTop = ui.navigator.visible.lastOrNull()?.let { if (placeId >= 0L) it.id == placeId else it.route == route } == true
