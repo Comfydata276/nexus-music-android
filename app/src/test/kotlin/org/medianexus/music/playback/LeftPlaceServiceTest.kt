@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.media3.common.Player
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionCommands
 import java.io.File
 import java.security.MessageDigest
@@ -15,6 +16,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -558,6 +560,409 @@ class LeftPlaceServiceTest {
         assertTrue("playback carries on when a car controller is connected", exo.playWhenReady)
         assertFalse("service does not stop when a car controller is connected", shadowOf(svc).isStoppedBySelf)
         assertNull("no final save is sent when a car controller is connected", saves.poll())
+    }
+
+    @Test
+    fun error_skip_passTo_marks_song_moved_on_and_saves_new_song_on_paused_swipe() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val sharingQueue = checkNotNull(app.graph.accounts.state.value?.sharingQueue)
+
+        // Do not hold the stream: let BackendStandIn serve audio normally and wait for songA's initial save.
+        startLocalPlayback(svc)
+        val initialSave = awaitWhileSyncingMain(saves, 7_000)
+        assertNotNull("initial save for songA must arrive and settle", initialSave)
+        assertEquals("initial save must be songA", "svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < ackUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        assertEquals("cursor must still be on songA before passTo(1)", 0, player.queue.cursor)
+        assertTrue("player must still intend to play before passTo(1)", exo.playWhenReady)
+        assertNull("movedAt must be clear before passTo(1)", ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"))
+
+        // Error-skip via PlaybackService.passTo(1): advances cursor from songA (0) to songB (1)
+        // without a user press and without Media3 AUTO transition.
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "passTo",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
+        )
+        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
+        val movedAt = ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt")
+        val leaving = ReflectionHelpers.getField<Boolean>(sharingQueue, "leaving")
+        val localChoice = ReflectionHelpers.getField<Any>(sharingQueue, "localChoice")
+        val hasPress = ReflectionHelpers.getField<Any?>(localChoice, "press") != null
+        val fence = ReflectionHelpers.getField<Long>(localChoice, "fence")
+        assertNotNull(
+            "passTo(1) must call songMovedOn() and record movedAt " +
+                "(playWhenReady=${exo.playWhenReady} state=${exo.playbackState} playing=${exo.isPlaying} " +
+                "steering=${svc.linkRouting?.steering} leaving=$leaving hasPress=$hasPress fenceAllows=${HostFence.allows(fence)})",
+            movedAt,
+        )
+
+        // Non-press pause (as from sleep timer or audio focus loss) + swipe away:
+        // a leaving save is owed only because passTo marked songMovedOn().
+        exo.playWhenReady = false
+        val settleExoUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (System.nanoTime() < settleExoUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        svc.onTaskRemoved(null)
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        assertNotNull("paused swipe after error-skip passTo must save the skipped-to song", save)
+        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+    }
+
+    @Test
+    fun pause_during_swipe_wait_does_not_cancel_pending_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+        assertFalse("onTaskRemoved must pause playback immediately", exo.playWhenReady)
+
+        // A Pause command arrives during the 2,500 ms wait (as in Walk 2b-3 with KEYCODE_MEDIA_PAUSE).
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "claimQueue",
+            ReflectionHelpers.ClassParameter.from(
+                PlaybackPress::class.java,
+                PlaybackPress(PlaybackPress.Kind.Transport(Player.COMMAND_PLAY_PAUSE), PlaybackPress.Origin.MEDIA_KEY),
+            ),
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("player must remain paused", exo.playWhenReady)
+
+        // Cross the 2,500 ms bound and release the held reply: the paused service must still stop.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertTrue(
+            "a Pause arriving during the swipe wait must not cancel pending stopSelf and leave the paused notification pinned",
+            shadowOf(svc).isStoppedBySelf,
+        )
+    }
+
+    private fun testHeadsetController(): MediaSession.ControllerInfo {
+        shadowOf(app.packageManager).setPackagesForUid(10_124, "com.example.headset")
+        return MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            "com.example.headset",
+            4_321,
+            10_124,
+            MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION,
+            0,
+            true,
+            Bundle.EMPTY,
+            true,
+        )
+    }
+
+    private fun testOwnAppController(): MediaSession.ControllerInfo =
+        MediaSession.ControllerInfo.createTestOnlyControllerInfo(
+            app.packageName,
+            android.os.Process.myPid(),
+            android.os.Process.myUid(),
+            1,
+            0,
+            true,
+            Bundle.EMPTY,
+            true,
+        )
+
+    @Test
+    fun error_skip_passTo_with_end_of_song_timer_pauses_and_still_saves_new_song_on_swipe() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val player = ReflectionHelpers.getField<QueuePlayer>(svc, "player")
+        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val sharingQueue = checkNotNull(app.graph.accounts.state.value?.sharingQueue)
+
+        startLocalPlayback(svc)
+        val initialSave = awaitWhileSyncingMain(saves, 7_000)
+        assertNotNull("initial save for songA must arrive and settle", initialSave)
+        assertEquals("svc-a", (initialSave!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+        val ackUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < ackUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        assertNull("movedAt must be clear before passTo(1)", ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"))
+
+        // Set the exact "End of this song" sleep timer before song 1 errors and passes over.
+        app.graph.sleep.endOfSong()
+        assertEquals(SleepTimer.State.EndOfSong, app.graph.sleep.state.value)
+
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            svc,
+            "passTo",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1),
+        )
+        assertEquals("passTo(1) must advance cursor to songB", 1, player.queue.cursor)
+        assertEquals("End of this song timer must be consumed", SleepTimer.State.Off, app.graph.sleep.state.value)
+        assertFalse("End of this song timer must keep playback paused on songB", exo.playWhenReady)
+        assertNotNull(
+            "passTo(1) with End of this song set must still call songMovedOn() so swipe saves songB",
+            ReflectionHelpers.getField<Long?>(sharingQueue, "movedAt"),
+        )
+
+        val settleExoUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250)
+        while (System.nanoTime() < settleExoUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        svc.onTaskRemoved(null)
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        assertNotNull("swipe after End-of-song error skip must save songB", save)
+        assertEquals("svc-b", (save!!.getValue("queue").jsonObject.getValue("current") as JsonPrimitive).content)
+    }
+
+    @Test
+    fun held_restore_resumption_play_cancels_early_completion_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val headset = testHeadsetController()
+        val restoreGate = CompletableDeferred<Unit>()
+        svc.resumptionWaited = { restoreGate.await() }
+
+        // Swipe away with nothing playing/owed: leaveNow posts early completion stop well before 2.5 s.
+        svc.onTaskRemoved(null)
+        // Headset Play arrives while queue is still restoring (onPlayerCommandRequest + onPlaybackResumption).
+        callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE)
+        @Suppress("DEPRECATION")
+        val resuming = callback.onPlaybackResumption(session, headset, true)
+
+        // Pump with 1:1 clock sync across leaveNow's ~2,025 ms early completion AND past the 2,500 ms bound
+        // while restore is still held.
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
+        while (System.nanoTime() < waitUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        try {
+            assertFalse(
+                "accepted resumption Play waiting on restore must cancel pending swipe stop (early completion and timeout)",
+                shadowOf(svc).isStoppedBySelf,
+            )
+        } finally {
+            restoreGate.complete(Unit)
+            val finishUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+            while (!resuming.isDone && System.nanoTime() < finishUntil) {
+                syncClockAndIdle()
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    @Test
+    fun held_restore_resumption_play_cancels_timeout_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val headset = testHeadsetController()
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        val restoreGate = CompletableDeferred<Unit>()
+        svc.resumptionWaited = { restoreGate.await() }
+        callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE)
+        @Suppress("DEPRECATION")
+        val resuming = callback.onPlaybackResumption(session, headset, true)
+
+        // Cross the 2,500 ms timeout while both save and restore are held, then release the save.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < waitUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        try {
+            assertFalse(
+                "accepted resumption Play waiting on restore must cancel the 2.5 s swipe timeout stop",
+                shadowOf(svc).isStoppedBySelf,
+            )
+        } finally {
+            restoreGate.complete(Unit)
+            val finishUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+            while (!resuming.isDone && System.nanoTime() < finishUntil) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    @Test
+    fun held_restore_resumption_probe_does_not_cancel_pending_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val headset = testHeadsetController()
+        val restoreGate = CompletableDeferred<Unit>()
+        svc.resumptionWaited = { restoreGate.await() }
+
+        // Swipe with nothing owed -> leaveNow early completion stop (~2,025 ms, strictly before 2,500 ms).
+        syncClockAndIdle()
+        val startMs = SystemClock.elapsedRealtime()
+        svc.onTaskRemoved(null)
+        // System resume-card probe (isForPlayback = false) must NOT cancel pending stop.
+        @Suppress("DEPRECATION")
+        val probe = callback.onPlaybackResumption(session, headset, false)
+
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_400)
+        while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < waitUntil) {
+            syncClockAndIdle()
+            Thread.sleep(15)
+        }
+        try {
+            assertTrue(
+                "a resumption probe (isForPlayback=false) must not cancel pending swipe stop",
+                shadowOf(svc).isStoppedBySelf,
+            )
+            assertTrue(
+                "probe must allow early completion stop before 2,500 ms bound (elapsed=${SystemClock.elapsedRealtime() - startMs} ms)",
+                SystemClock.elapsedRealtime() - startMs < 2_500L,
+            )
+        } finally {
+            restoreGate.complete(Unit)
+            val finishUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+            while (!probe.isDone && System.nanoTime() < finishUntil) {
+                syncClockAndIdle()
+                Thread.sleep(10)
+            }
+        }
+    }
+
+    @Test
+    fun pause_during_swipe_wait_does_not_cancel_early_completion_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val headset = testHeadsetController()
+        startLocalPlayback(svc)
+
+        // Do not hold the leaving save: early completion fires well before 2.5 s.
+        svc.onTaskRemoved(null)
+        callback.onPlayerCommandRequest(session, headset, Player.COMMAND_PLAY_PAUSE)
+
+        val save = awaitWhileSyncingMain(saves, 4_000)
+        assertNotNull("leaving save must finish", save)
+        val stopUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800)
+        while (!shadowOf(svc).isStoppedBySelf && System.nanoTime() < stopUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertTrue(
+            "a paused Pause arriving during swipe wait must not cancel the early completion stop",
+            shadowOf(svc).isStoppedBySelf,
+        )
+    }
+
+    @Test
+    fun accepted_app_list_play_with_own_ticket_cancels_pending_stop_while_preparing_off_thread() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val ownApp = testOwnAppController()
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        // App list Play arrives as QueueEdit with its own PLACE ticket (bypassing beginStart)
+        // and prepares its page off the main thread.
+        val prepStarted = CompletableDeferred<Unit>()
+        val prepGate = CompletableDeferred<Unit>()
+        svc.beforeNamedStart = {
+            prepStarted.complete(Unit)
+            prepGate.await()
+        }
+        val args = PlayerConnection.pageArgs("liked", 0, null, "Liked").apply {
+            putLong(AppCommands.PLACE, Choices.take())
+        }
+        callback.onCustomCommand(session, ownApp, SessionCommand(AppActions.PLAY, Bundle.EMPTY), args)
+        val startUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        while (!prepStarted.isCompleted && System.nanoTime() < startUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertTrue("off-thread named start must have begun", prepStarted.isCompleted)
+
+        // Cross 2.5 s timeout and release held save while preparation is still running off-thread.
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        try {
+            assertFalse(
+                "accepted AppActions.PLAY preparing off-thread must cancel pending swipe stop",
+                shadowOf(svc).isStoppedBySelf,
+            )
+        } finally {
+            prepGate.complete(Unit)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun ordinary_queue_edit_during_swipe_wait_does_not_cancel_pending_stop() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val ownApp = testOwnAppController()
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        // Ordinary QueueEdit (removing an entry while paused) must NOT cancel pending swipe stop.
+        val removeArgs = Bundle().apply { putInt("index", 1) }
+        callback.onCustomCommand(session, ownApp, SessionCommand(AppActions.REMOVE, Bundle.EMPTY), removeArgs)
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        val drainUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
+        while (System.nanoTime() < drainUntil) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(15)
+        }
+        assertTrue(
+            "ordinary QueueEdit (shuffle) while paused must not cancel pending swipe stop",
+            shadowOf(svc).isStoppedBySelf,
+        )
     }
 
     @Test

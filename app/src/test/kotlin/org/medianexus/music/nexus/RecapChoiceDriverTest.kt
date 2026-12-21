@@ -1,5 +1,9 @@
 package org.medianexus.music.nexus
 
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -35,8 +39,17 @@ import org.medianexus.music.DatabasesClosed
 import org.medianexus.music.Graph
 import org.medianexus.music.graph
 import org.medianexus.music.store.SecretBox
+import org.medianexus.music.ui.ComposeAwake
+import org.medianexus.music.ui.settings.RecordingSetting
+import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.Navigator
+import org.medianexus.music.ui.shell.Ui
+import org.medianexus.music.ui.theme.NexusTheme
+import org.medianexus.music.ui.theme.THEMES
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSystemClock
 
@@ -50,6 +63,7 @@ import org.robolectric.shadows.ShadowSystemClock
 @Config(application = App::class)
 class RecapChoiceDriverTest {
     @get:Rule val databasesClosed = DatabasesClosed()
+    @get:Rule val composeAwake = ComposeAwake()
 
     companion object {
         @JvmStatic @BeforeClass fun trust() = BackendStandIn.trust()
@@ -503,5 +517,65 @@ class RecapChoiceDriverTest {
         assertEquals("no OK was sent", 0, chosen.count { it == "shown" })
         played(graph, view.scope, "after-on")
         assertEquals("a play after the confirmed On is in the recap form", 1, recapFiles(1))
+    }
+
+    @Test
+    fun aboutStopsPollingRecapChoiceWhileNowPlayingCoversIt() {
+        val (graph, nexus) = signedIn()
+        found("recap choice ready") { nexus.recapChoice.value }
+        settleWorker(nexus)
+        val worker = Nexus::class.java.getDeclaredField("worker").apply { isAccessible = true }
+            .get(nexus) as java.util.concurrent.ScheduledExecutorService
+        val wakeAccount = Nexus::class.java.getDeclaredMethod("wakeAccount").apply { isAccessible = true }
+        fun advanceAndWake() {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(16))
+            worker.submit { wakeAccount.invoke(nexus) }.get(10, TimeUnit.SECONDS)
+            settleWorker(nexus)
+        }
+
+        val ui = Ui(graph, Navigator.fresh())
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                NexusTheme(THEMES[0]) {
+                    CompositionLocalProvider(LocalUi provides ui) {
+                        RecordingSetting(graph)
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            settleWorker(nexus)
+
+            // About is in front (Now Playing closed): the 15 s poll fires.
+            val readsBefore = chosen.count { it == "read" }
+            advanceAndWake()
+            val readsWhileOpen = chosen.count { it == "read" }
+            assertTrue("About in front must re-read recap choice after 15 s", readsWhileOpen > readsBefore)
+
+            // Full-screen Now Playing covers Settings -> About: polling must stop.
+            ui.nowPlaying = true
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            settleWorker(nexus)
+            advanceAndWake()
+            val readsWhileCovered = chosen.count { it == "read" }
+            assertEquals(
+                "About covered by full-screen Now Playing must not poll recap choice after 15 s",
+                readsWhileOpen,
+                readsWhileCovered,
+            )
+
+            // Closing Now Playing brings About back to the front: polling resumes.
+            ui.nowPlaying = false
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            settleWorker(nexus)
+            advanceAndWake()
+            assertTrue(
+                "closing Now Playing over About must resume recap choice refresh",
+                chosen.count { it == "read" } > readsWhileCovered,
+            )
+        } finally {
+            runCatching { if (!controller.get().isDestroyed) controller.pause().stop().destroy() }
+            shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
     }
 }
