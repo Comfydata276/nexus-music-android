@@ -1609,6 +1609,49 @@ class LeftPlaceServiceTest {
     }
 
     @Test
+    fun projectedSwipe_controller_fallback_alone_is_not_a_confirmed_projection() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(null)
+        val svc = signedInServiceWithSharingReady()
+        val car = attachCarController(svc, callOnConnect = true)
+        waitForCar("controller fallback") { app.graph.car.protection.value.unreadableWithController }
+        assertTrue(app.graph.car.state.value.connected)
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        detachCarController(svc, car)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("a controller by itself cannot supply the initial two", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_does_not_arm_over_a_play_preparing_or_stop_over_a_new_one() {
+        val svc = playingInProjection()
+        val gate = org.medianexus.music.update.InstallGate.app
+        val before = gate.playAsked()
+        try {
+            svc.pauseAndSwipe()
+        } finally {
+            gate.playSettled(before)
+        }
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("Play in preparation at swipe", shadowOf(svc).isStoppedBySelf)
+
+        broadcastAutoState(CarPresence.PROJECTION)
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        val after = gate.playAsked()
+        try {
+            shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+            assertFalse("Play in preparation at stop", shadowOf(svc).isStoppedBySelf)
+        } finally {
+            gate.playSettled(after)
+        }
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
     fun projection_with_controller_gap_at_onTaskRemoved_carries_on_without_pausing_or_stopping() {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
         installAutoProvider(CarPresence.PROJECTION)
