@@ -1268,6 +1268,75 @@ class LeftPlaceServiceTest {
     }
 
     @Test
+    fun last_browser_unbind_releases_unreadable_auto_after_a_negative_without_media3_disconnect() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(CarPresence.NOT_CONNECTED)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        startLocalPlayback(svc)
+        val blocker = CountDownLatch(1)
+        holdSave = blocker
+        svc.onTaskRemoved(null)
+        assertNotNull("swipe save must be in flight", awaitWhileSyncingMain(saveStarted, 4_000))
+
+        TestAutoProvider.answer = null
+        val bind = Intent("android.media.browse.MediaBrowserService")
+        val other = Intent(bind).setPackage(svc.packageName)
+        assertNotNull(svc.onBind(bind))
+        assertNotNull(svc.onBind(other))
+        val browser = attachCarController(svc, callOnConnect = true)
+        callback.onGetLibraryRoot(session, browser, null).get()
+        waitForCar("unreadable Auto after NOT_CONNECTED") {
+            val car = app.graph.car.protection.value
+            !car.connected && !car.awaitingConnectRead && car.unreadableWithController
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        blocker.countDown()
+        assertFalse("still bound past the deadline", shadowOf(svc).isStoppedBySelf)
+
+        svc.onUnbind(Intent(MediaLibraryService.SERVICE_INTERFACE))
+        svc.onUnbind(other)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("one browser binding remains", shadowOf(svc).isStoppedBySelf)
+
+        // Media3 keeps the browser listed and sends no onDisconnected when its process exits.
+        svc.onUnbind(Intent(bind))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("the last browser unbind must release the paused swipe stop", shadowOf(svc).isStoppedBySelf)
+        assertTrue(session.connectedControllers.contains(browser))
+        assertFalse(app.graph.car.protection.value.unreadableWithController)
+    }
+
+    @Test
+    fun browser_rebind_with_reused_root_and_separate_auto_transport_preserves_each_owner() {
+        assumeTrue(BuildConfig.NEXUS_ONE_HOST)
+        installAutoProvider(CarPresence.NOT_CONNECTED)
+        val svc = signedInServiceWithSharingReady()
+        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
+        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val bind = Intent("android.media.browse.MediaBrowserService")
+        assertNotNull(svc.onBind(bind))
+        val browser = attachCarController(svc, callOnConnect = true)
+        callback.onGetLibraryRoot(session, browser, null).get()
+        waitForCar("initial read") { !app.graph.car.protection.value.awaitingConnectRead }
+        assertTrue("ask Android to report browser rebinds", svc.onUnbind(bind))
+
+        // The bridge may reuse the old root controller without another admission callback.
+        broadcastAutoState(null)
+        assertFalse(app.graph.car.protection.value.inCharge)
+        svc.onRebind(bind)
+        callback.onGetLibraryRoot(session, browser, null).get()
+        waitForCar("reused browser counts again") { app.graph.car.protection.value.unreadableWithController }
+        val transport = attachCarController(svc, callOnConnect = true, uid = 10_126)
+        svc.onUnbind(bind)
+        waitForCar("transport read") { !app.graph.car.protection.value.awaitingConnectRead }
+        assertTrue("transport is independent of browser binding", app.graph.car.protection.value.unreadableWithController)
+        detachCarController(svc, transport)
+        assertFalse("no browser or transport remains", app.graph.car.protection.value.inCharge)
+    }
+
+    @Test
     fun automotive_controller_keeps_service_alive_even_when_car_presence_is_not_connected() {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
         installAutoProvider(CarPresence.NOT_CONNECTED)
