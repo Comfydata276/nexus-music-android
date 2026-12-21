@@ -479,17 +479,18 @@ class DecemberBridgeTest {
     }
 
     private fun runEntryRace(listening: AccountListening, whilePaused: () -> Unit) {
-        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
         val paused = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val bg = Thread { listening.refreshDecemberEntry() }.apply { isDaemon = true }
         listening.aroundEntryPublishForTests = { state, publish ->
-            if (state.shown && armed.compareAndSet(true, false)) {
+            // Never block the account worker that must process Switch Off.
+            if (state.shown && Thread.currentThread() === bg) {
                 paused.countDown()
                 assertTrue("entry race release timed out", release.await(10, TimeUnit.SECONDS))
             }
             publish()
         }
-        val bg = Thread { listening.refreshDecemberEntry() }.apply { isDaemon = true; start() }
+        bg.start()
         try {
             assertTrue("old shown entry result reached publish barrier", paused.await(10, TimeUnit.SECONDS))
             whilePaused()
@@ -513,14 +514,27 @@ class DecemberBridgeTest {
             scope = AppScope(JsonObject(sessionA.scope.wire + ("account" to JsonPrimitive("ffffffffffffffff")))),
             statsLookback = false,
         )
-        runEntryRace(listening) { listening.sessionChanged(ineligibleB) }
-        assertFalse("late A=shown must not reappear after ineligible replacement B", listening.decemberEntry.value.shown)
+        // These two notifications are synthetic. Nexus is still signed in as A, so its
+        // worker may legitimately republish A at any time. Give only this test the right
+        // to deliver session changes to this adapter. Keeping A as the live scope means
+        // the old publication must be rejected by its token, even without a scope change.
+        val isolated = AccountListening(nexus, clearHistory = {}, say = {})
+        try {
+            isolated.clockNowForTests = listening.clockNowForTests
+            isolated.zoneNowForTests = listening.zoneNowForTests
+            isolated.sessionChanged(sessionA)
+            assertTrue("entry shown before replacement", isolated.decemberEntry.value.shown)
+            runEntryRace(isolated) { isolated.sessionChanged(ineligibleB) }
+            assertFalse("late A=shown must not reappear after ineligible replacement B", isolated.decemberEntry.value.shown)
 
-        // (2) Sign-out while an older A=shown result is paused before publish.
-        listening.refreshDecemberEntry()
-        assertTrue("entry restored for sign-out check", listening.decemberEntry.value.shown)
-        runEntryRace(listening) { listening.sessionChanged(null) }
-        assertFalse("late A=shown must not reappear after sign-out", listening.decemberEntry.value.shown)
+            // (2) Sign-out while an older A=shown result is paused before publish.
+            isolated.sessionChanged(sessionA)
+            assertTrue("entry restored for sign-out check", isolated.decemberEntry.value.shown)
+            runEntryRace(isolated) { isolated.sessionChanged(null) }
+            assertFalse("late A=shown must not reappear after sign-out", isolated.decemberEntry.value.shown)
+        } finally {
+            isolated.shutdown()
+        }
 
         // (3) Switch Off while an older A=shown result is paused before publish.
         listening.refreshDecemberEntry()
