@@ -1144,7 +1144,7 @@ class DecemberRouteTest {
             entry.config[SemanticsActions.OnClick].action!!.invoke()
             waitUi(activity, 360, 640, "first-load standalone Error") {
                 if (listening.decemberState.value.status != "error") return@waitUi null
-                nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+                nodes(activity).firstOrNull { nodeText(it) == DecemberFixtures.ERROR }
             }
             val firstErrNodes = nodes(activity)
             assertNull(
@@ -1171,12 +1171,12 @@ class DecemberRouteTest {
             listening.eventsSent()
             waitUi(activity, 360, 640, "background refresh Error notice") {
                 if (listening.decemberState.value.status != "error") return@waitUi null
-                nodes(activity).firstOrNull { nodeText(it) == "Couldn't get your December plays. Try again." }
+                nodes(activity).firstOrNull { nodeText(it) == DecemberFixtures.ERROR }
             }
             val bgNodes = nodes(activity)
             val bgFigures = bgNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
             assertNotNull("failed background refresh must keep December figures drawn", bgFigures)
-            val bgErrors = bgNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+            val bgErrors = bgNodes.filter { nodeText(it) == DecemberFixtures.ERROR }
             assertEquals("error notice appears exactly once after failed background refresh", 1, bgErrors.size)
             assertTrue("error notice sits above kept figures", bgErrors.single().boundsInRoot.bottom <= bgFigures!!.boundsInRoot.top + 1f)
 
@@ -1195,7 +1195,7 @@ class DecemberRouteTest {
             val manNodes = nodes(activity)
             val manFigures = manNodes.firstOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true }
             assertNotNull("failed manual refresh must keep December figures drawn", manFigures)
-            val manErrors = manNodes.filter { nodeText(it) == "Couldn't get your December plays. Try again." }
+            val manErrors = manNodes.filter { nodeText(it) == DecemberFixtures.ERROR }
             assertEquals("error notice appears exactly once after failed manual refresh", 1, manErrors.size)
             assertTrue("manual error notice sits above kept figures", manErrors.single().boundsInRoot.bottom <= manFigures!!.boundsInRoot.top + 1f)
             settleWorker(nexus)

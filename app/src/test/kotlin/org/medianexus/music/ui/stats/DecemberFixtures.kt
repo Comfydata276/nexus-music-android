@@ -16,14 +16,14 @@ import org.medianexus.music.ui.stats.DecemberView.Status
 import org.medianexus.music.ui.stats.DecemberView.Target
 import org.medianexus.music.ui.stats.DecemberView.TargetKind
 
-/** Core's December views (december.rs at the pin d631b3c1, its own strings), each as the Kotlin
+/** Core's December views (december.rs at the pin 86517f82, its own strings), each as the Kotlin
  *  model and as core's serialized JSON. Fixture words are core's or made up for the test. */
 internal object DecemberFixtures {
     const val TITLE = "Your December 2026"
     private const val SUBTITLE = "1–31 December · Plays recorded on this account"
     private const val RULE = "A play counts once you've heard 30 seconds. Your stats counts every start."
     const val LOADING = "Getting your December plays…"
-    const val ERROR = "Couldn't get your December plays. Try again."
+    const val ERROR = "Couldn't get your December plays. Choose Refresh to try again."
     const val UNREADABLE = "Some history couldn't be read. These figures may be incomplete."
     val ABOUT = DecemberView.About("About these figures", listOf(
         "This uses the history your devices have sent. Plays made offline can arrive later.",
@@ -51,7 +51,7 @@ internal object DecemberFixtures {
             "First song: $title by Juniper Static, on Paper Tracks, $WHEN"),
         listOf(
             Figure("$plays", "plays", "$plays plays"), Figure("2", "minutes listened", "2 minutes listened"),
-            Figure("2", "songs", "2 songs"), Figure("1,234,567", "artists", "1,234,567 artists"),
+            Figure("2", "different songs", "2 different songs"), Figure("1,234,567", "artists", "1,234,567 artists"),
             Figure(null, "No album details", "No album details"), Figure("1", "playlist", "1 playlist"),
         ),
         listOf("Listening time is approximate and includes only these plays."),
