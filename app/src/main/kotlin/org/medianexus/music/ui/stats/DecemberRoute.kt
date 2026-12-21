@@ -136,6 +136,10 @@ internal fun DecemberRoute(
     }
 
     val view = remember(viewOverride, screen?.viewJson) { viewOverride ?: screen?.viewJson?.let(DecemberView::fromCoreJson) }
+    val list = rememberStatsList(
+        session?.scope, period = null,
+        hasResult = view?.status == DecemberView.Status.READY || view?.status == DecemberView.Status.EMPTY,
+    )
     if (view == null) { Box(Modifier.fillMaxSize()); return }
 
     val targetIds = remember(view) {
@@ -147,11 +151,17 @@ internal fun DecemberRoute(
         )
     }
     val matchDispatcher = LocalStatsMatchDispatcher.current
-    val matchedCopy by produceState(null as LibrarySnapshot? to DecemberLibrary(), librarySnap, targetIds, matchDispatcher) {
-        val lib = if (librarySnap == null) DecemberLibrary()
-        else withContext(matchDispatcher) { matchStatsLibrary(librarySnap, emptyMap(), targetIds.first, targetIds.second, targetIds.third) }
-        value = librarySnap to lib
+    // A loading view has no targets. Its empty match must not count as the first result.
+    val source = librarySnap?.takeIf { view.status == DecemberView.Status.READY }
+    val matchedCopy by produceState(null as LibrarySnapshot? to DecemberLibrary(), source, targetIds, matchDispatcher) {
+        val lib = if (source == null) DecemberLibrary()
+        else withContext(matchDispatcher) { matchStatsLibrary(source, emptyMap(), targetIds.first, targetIds.second, targetIds.third) }
+        value = source to lib
     }
+    // A plain song row can be shorter than TrackRow. Measuring it with a restored
+    // offset past its end would advance to the next key before matching finishes.
+    val restoringOffset = remember(list) { list.firstVisibleItemScrollOffset != 0 }
+    val awaitingSongs = restoringOffset && source != null && targetIds.first.isNotEmpty() && matchedCopy.first == null
     val renderLib = remember(matchedCopy, librarySnap, playlists) {
         if (librarySnap == null) DecemberLibrary(playlists = playlists)
         else DecemberLibrary(matchedCopy.second.songs, matchedCopy.second.artists, matchedCopy.second.albums, playlists)
@@ -194,5 +204,8 @@ internal fun DecemberRoute(
             work.launch { try { nexus.listening.refresh(force = true); delay(300) } finally { refreshing = false } }
         }
     }
-    DecemberPage(view = view, refreshing = refreshing, onRefresh = onRefresh, onBack = ui.navigator::backPressed, targets = targets)
+    DecemberPage(
+        view = view, refreshing = refreshing, onRefresh = onRefresh, onBack = ui.navigator::backPressed,
+        targets = targets, list = if (awaitingSongs) null else list,
+    )
 }

@@ -27,13 +27,16 @@ import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.abs
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -430,8 +433,11 @@ class DecemberRouteTest {
         return nexus to listening
     }
 
-    private fun mountShell(w: Int, h: Int, landscape: Boolean = false): ComponentActivity {
-        RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if (landscape) "land" else "port"}-mdpi")
+    private fun mountShell(
+        w: Int, h: Int, landscape: Boolean = false,
+        density: String = "mdpi", matches: CoroutineDispatcher = Dispatchers.Default,
+    ): ComponentActivity {
+        RuntimeEnvironment.setQualifiers("w${w}dp-h${h}dp-${if (landscape) "land" else "port"}-$density")
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controllers += controller
         val activity = controller.get()
@@ -448,6 +454,7 @@ class DecemberRouteTest {
             NexusTheme(THEMES[0]) {
                 CompositionLocalProvider(
                     LocalDensity provides Density(base.density, 1f),
+                    LocalStatsMatchDispatcher provides matches,
                     LocalToasts provides app.graph.toasts,
                 ) {
                     Shell(app.graph)
@@ -1428,6 +1435,192 @@ class DecemberRouteTest {
             (ui.navigator.visible.lastOrNull()?.route as? Route.Playlist)?.takeIf { it.id == "pl-1" }
         }
         assertEquals(Route.Playlist("pl-1", "Night Drive"), openedFromStats)
+    }
+
+    // Use the real entry decorator, hide/leave, and the short loading list at phone height.
+    private inner class ScrollVisit(
+        val december: Boolean, density: String = "mdpi", matches: CoroutineDispatcher = Dispatchers.Default,
+    ) {
+        val nexus: Nexus
+        val activity: ComponentActivity
+        val ui: Ui
+
+        init {
+            serveLivePlaylists(AtomicReference(listOf("pl-1" to "Night Drive")))
+            nexus = signedInDecember().first
+            activity = mountShell(360, 640, density = density, matches = matches)
+            ui = waitUi(activity, 360, 640, "shell") {
+                var screen: Ui? = null
+                LiveScreen.act { screen = it }
+                screen
+            }
+            ui.open(Route.Stats(0))
+            if (december) enterDecember()
+            ready()
+        }
+
+        fun enterDecember() {
+            val entry = waitUi(activity, 360, 640, "December entry") {
+                nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.contains(SemanticsActions.OnClick) }
+            }
+            assertTrue(entry.config[SemanticsActions.OnClick].action!!.invoke())
+        }
+
+        fun settle() {
+            frames(450)
+            layoutWindow(activity, 360, 640)
+        }
+
+        fun status() = if (december) nexus.listening.decemberState.value.status else nexus.listening.state.value.status
+
+        fun ready() {
+            waitUi(activity, 360, 640, "ready with live playlist") {
+                Unit.takeIf { status() == "ready" && latestPlaylistCandidates(nexus.listening).any { it.first == "pl-1" } }
+            }
+            settleWorker(nexus)
+            settle()
+        }
+
+        fun list() = nodes(activity).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+
+        fun firstVisible(): Pair<String, Float> {
+            val list = list()
+            val first = nodes(activity).first {
+                it.boundsInRoot.height > 0 && it.boundsInRoot.top >= list.boundsInRoot.top &&
+                    it.boundsInRoot.top < list.boundsInRoot.bottom && nodeText(it).isNotBlank()
+            }
+            return nodeText(first) to list.config[SemanticsProperties.VerticalScrollAxisRange].value()
+        }
+
+        fun scrollToPlaylist(): SemanticsNode {
+            for (index in 1..40) {
+                assertTrue(list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index))
+                frames(80)
+                layoutWindow(activity, 360, 640)
+                val row = nodes(activity).firstOrNull {
+                    nodeText(it).contains("Night Drive") && it.config.contains(SemanticsActions.OnClick) && it.boundsInRoot.height > 0
+                }
+                if (row != null) {
+                    assertTrue("past the first item", firstVisible().second > 0f)
+                    return row
+                }
+            }
+            throw AssertionError("Night Drive did not scroll into view")
+        }
+
+        fun openAndReturn(refetch: Boolean = false) {
+            val row = scrollToPlaylist()
+            val before = firstVisible()
+            assertTrue(row.config[SemanticsActions.OnClick].action!!.invoke())
+            settle()
+            assertEquals(Route.Playlist("pl-1", "Night Drive"), ui.navigator.visible.last().route)
+            settleWorker(nexus)
+            val reads = lookbackBodies.size
+            if (refetch) change++
+            val answer = checkNotNull(standIn.answer)
+            val arrived = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            standIn.answer = { request ->
+                if (request.url.encodedPath == STATS) {
+                    arrived.countDown()
+                    release.await(12, TimeUnit.SECONDS)
+                }
+                answer(request)
+            }
+            try {
+                ui.navigator.backPressed()
+                waitUi(activity, 360, 640, "loading on Back with summary outstanding") {
+                    Unit.takeIf { arrived.count == 0L && status() == "loading" }
+                }
+                settle()
+                assertEquals("loading list measured at top", 0f, list().config[SemanticsProperties.VerticalScrollAxisRange].value(), 0f)
+            } finally {
+                release.countDown()
+                standIn.answer = answer
+            }
+            ready()
+            if (refetch) assertTrue("new lookback after change", lookbackBodies.size > reads)
+            assertEquals("first visible row and scroll position on Back", before, firstVisible())
+        }
+    }
+
+    @Test fun statsBackKeepsFirstVisibleItem() = ScrollVisit(december = false).openAndReturn()
+
+    @Test fun decemberBackKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn()
+
+    @Test fun decemberRefetchWhileAwayKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn(refetch = true)
+
+    @Test fun decemberArtistBackKeepsClippedSongWhileLibraryMatches() {
+        val pending = ConcurrentLinkedQueue<Runnable>()
+        val hold = AtomicBoolean()
+        val matches = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (hold.get()) pending.add(block) else Dispatchers.Default.dispatch(context, block)
+            }
+        }
+        val page = ScrollVisit(december = true, density = "xhdpi", matches = matches)
+        val account = checkNotNull(page.ui.account)
+        @Suppress("UNCHECKED_CAST")
+        val copy = LibraryCopy::class.java.getDeclaredField("current").apply { isAccessible = true }
+            .get(account.copy) as MutableStateFlow<LibrarySnapshot?>
+        val song = Song(id = "song-1", title = "Harbour Fog", artist = "Lantern Crew", album = "Harbour Lights", duration = 180)
+        copy.value = LibrarySnapshot(
+            songs = SongTable.Builder().apply { add(song) }.build(), albums = emptyList(),
+            artists = listOf(Artist(id = "art-1", name = "Lantern Crew")),
+            stamp = CopyStamp(1, "", 1), complete = true,
+        )
+        fun track() = nodes(page.activity).firstOrNull {
+            it.config.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text == song.title &&
+                it.config.contains(SemanticsActions.OnClick)
+        }
+        fun artist() = nodes(page.activity).firstOrNull {
+            nodeText(it) == "Lantern Crew, 4 plays" && it.config.contains(SemanticsActions.OnClick)
+        }
+        page.settle()
+        for (index in 1..30) {
+            assertTrue(page.list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index))
+            page.settle()
+            if (track()?.boundsInRoot?.top == page.list().boundsInRoot.top) break
+        }
+        val full = checkNotNull(track()).boundsInRoot
+        assertEquals(page.list().boundsInRoot.top, full.top)
+        // Leave only the last 12 px visible, past the height of the unmatched row.
+        assertTrue(page.list().config[SemanticsActions.ScrollBy].action!!.invoke(0f, full.height - 12f))
+        frames(1000)
+        page.settle()
+        val clipped = checkNotNull(track()).boundsInRoot
+        assertEquals(12f, clipped.height, 1f)
+        val row = waitUi(page.activity, 360, 640, "live Lantern Crew artist") { artist() }
+        val top = row.boundsInRoot.top
+        assertTrue(row.config[SemanticsActions.OnClick].action!!.invoke())
+        page.settle()
+        assertEquals(Route.Artist("art-1", "Lantern Crew"), page.ui.navigator.visible.last().route)
+
+        hold.set(true)
+        try {
+            page.ui.navigator.backPressed()
+            page.ready()
+            waitUi(page.activity, 360, 640, "library matching suspended on Back") { pending.peek() }
+            page.settle()
+        } finally {
+            hold.set(false)
+            while (true) (pending.poll() ?: break).run()
+        }
+        waitUi(page.activity, 360, 640, "artist matched again") { artist() }
+        page.settle()
+        assertEquals("artist top after Back and library matching", top, checkNotNull(artist()).boundsInRoot.top)
+        assertEquals("same song and clipped offset", clipped, track()?.boundsInRoot)
+    }
+
+    @Test fun newDecemberVisitStartsAtTop() {
+        val page = ScrollVisit(december = true)
+        val top = page.firstVisible()
+        page.scrollToPlaylist()
+        page.ui.navigator.backPressed()
+        page.settle()
+        page.enterDecember()
+        page.ready()
+        assertEquals("a new December entry starts at the top", top, page.firstVisible())
     }
 
     @Test
