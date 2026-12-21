@@ -1442,13 +1442,20 @@ class LeftPlaceServiceTest {
         assumeTrue(BuildConfig.NEXUS_ONE_HOST)
         installAutoProvider(CarPresence.PROJECTION)
         return signedInServiceWithSharingReady().also {
+            // Model an established Media3 foreground session. The stand-in has no audio
+            // sink to complete startup, whose unrelated seven-second deadline stops it.
+            it.foreground = object : PlaybackService.Foreground {
+                override fun isIn() = true
+                override fun enter(notification: android.app.Notification) = Unit
+                override fun leave() = Unit
+            }
             startLocalPlayback(it)
             assertTrue("projection confirmed before swipe", app.graph.car.state.value.connected)
         }
     }
 
     private fun PlaybackService.pauseAndSwipe() {
-        ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(this, "exo").pause()
+        inside().exo.pause()
         shadowOf(Looper.getMainLooper()).idle()
         onTaskRemoved(null)
         shadowOf(Looper.getMainLooper()).idle()
@@ -1467,8 +1474,8 @@ class LeftPlaceServiceTest {
     @Test
     fun projectedSwipe_waits_for_zero_and_final_browser_unbind_then_clears() {
         val svc = playingInProjection()
-        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
-        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val session = svc.inside().session
+        val callback = svc.inside().callback
         val bind = Intent("android.media.browse.MediaBrowserService")
         assertNotNull(svc.onBind(bind))
         val browser = attachCarController(svc, callOnConnect = true)
@@ -1492,7 +1499,7 @@ class LeftPlaceServiceTest {
     @Test
     fun projectedSwipe_play_then_pause_cancels_the_swipe_permanently() {
         val svc = playingInProjection()
-        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val exo = svc.inside().exo
         svc.pauseAndSwipe()
         exo.play()
         shadowOf(Looper.getMainLooper()).idle()
@@ -1507,7 +1514,7 @@ class LeftPlaceServiceTest {
     @Test
     fun projectedSwipe_active_at_swipe_or_on_automotive_never_arms() {
         val svc = playingInProjection()
-        val exo = ReflectionHelpers.getField<androidx.media3.exoplayer.ExoPlayer>(svc, "exo")
+        val exo = svc.inside().exo
         svc.onTaskRemoved(null)
         exo.pause()
         broadcastAutoState(CarPresence.NOT_CONNECTED)
@@ -1586,8 +1593,8 @@ class LeftPlaceServiceTest {
         broadcastAutoState(CarPresence.NOT_CONNECTED)
         val interval = android.view.ViewConfiguration.getDoubleTapTimeout().toLong()
         shadowOf(Looper.getMainLooper()).idleFor(5_000 - interval / 2, TimeUnit.MILLISECONDS)
-        val session = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession>(svc, "session")
-        val callback = ReflectionHelpers.getField<MediaLibraryService.MediaLibrarySession.Callback>(svc, "callback")
+        val session = svc.inside().session
+        val callback = svc.inside().callback
         val toggle = Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(
             Intent.EXTRA_KEY_EVENT,
             android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE),
