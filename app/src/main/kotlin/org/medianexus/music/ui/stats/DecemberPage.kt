@@ -160,7 +160,7 @@ internal fun DecemberPage(
     onRefresh: () -> Unit,
     onBack: () -> Unit,
     targets: DecemberTargets,
-    list: LazyListState = rememberLazyListState(),
+    list: LazyListState? = rememberLazyListState(),
     announce: ((String) -> Unit)? = null,
 ) {
     val screen = LocalView.current
@@ -174,6 +174,7 @@ internal fun DecemberPage(
             IconButton(R.drawable.ic_refresh_cw, view.refreshLabel, onRefresh, tint = Theme.colors.text)
         }
         Refreshable(refreshing, onRefresh) {
+            if (list == null) return@Refreshable
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
                 // The keyboard's way into the list: Tab from Refresh finds nothing on screen to stop
                 // at (the first library row is below the fold), so the first line takes one stop, as
