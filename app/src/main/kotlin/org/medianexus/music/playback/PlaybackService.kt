@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.service.media.MediaBrowserService
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -585,15 +586,35 @@ class PlaybackService : MediaLibraryService() {
         CarRecordWords.quietly { graph.carLog.cause("$what, to the player") }
     }
 
+    // Android reports the last unbind per matching intent, not per browser. Another app
+    // sharing a binding can delay cleanup, so wait for all the browser bindings to go.
+    private val browserBindings = mutableSetOf<Intent.FilterComparison>()
+
     override fun onBind(intent: Intent?): android.os.IBinder? {
         noteStartedBy(
             when (intent?.action) {
                 SERVICE_INTERFACE, MediaSessionService.SERVICE_INTERFACE -> "a Media3 controller connecting"
-                "android.media.browse.MediaBrowserService" -> "a media browser connecting (a car, or the system)"
+                MediaBrowserService.SERVICE_INTERFACE -> "a media browser connecting (a car, or the system)"
                 else -> "something binding to it"
             },
         )
-        return super.onBind(intent)
+        val binder = super.onBind(intent)
+        if (binder != null && intent?.action == MediaBrowserService.SERVICE_INTERFACE) {
+            browserBindings += Intent.FilterComparison(intent)
+        }
+        return binder
+    }
+
+    override fun onUnbind(intent: Intent): Boolean {
+        val rebind = super.onUnbind(intent)
+        if (!browserBindings.remove(Intent.FilterComparison(intent))) return rebind
+        if (browserBindings.isEmpty()) callback.autoBrowsersGone()
+        return true // Android can reuse the binder without calling onBind again.
+    }
+
+    override fun onRebind(intent: Intent) {
+        super.onRebind(intent)
+        if (intent.action == MediaBrowserService.SERVICE_INTERFACE) browserBindings += Intent.FilterComparison(intent)
     }
 
     private fun notificationProvider(): DefaultMediaNotificationProvider {
@@ -3068,6 +3089,21 @@ class PlaybackService : MediaLibraryService() {
             if (deferredPlay?.controller == controller) deferredPlay = null
         }
 
+        // A legacy transport can outlive the browser from the same package. Only a
+        // library root identifies a browser among the admitted Auto controllers.
+        private val autoControllers = mutableSetOf<MediaSession.ControllerInfo>()
+        private val autoBrowsers = mutableSetOf<MediaSession.ControllerInfo>()
+
+        private fun autoConnected(controller: MediaSession.ControllerInfo) {
+            autoControllers += controller
+            org.medianexus.music.update.CarControllers.connected(controller)
+            graph.car.controller(controller, true)
+        }
+
+        fun autoBrowsersGone() {
+            for (browser in autoBrowsers.toList()) controllerGone(browser)
+        }
+
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             // Media3 sorts callers into trusted (this app, the system, and anything allowed to
             // read notifications or control media, which is what a car's own screens are, and
@@ -3083,10 +3119,7 @@ class PlaybackService : MediaLibraryService() {
             // its controller connected here counts as the car (design D2 4.9). Here and not
             // after connecting: Media3 tells nothing after a car's browser has connected.
             if (controller.packageName == "com.android.car.media") cancelPendingSwipeStop()
-            if (CarPresence.isAndroidAuto(controller.packageName)) {
-                org.medianexus.music.update.CarControllers.connected(controller)
-                graph.car.controller(controller, true)
-            }
+            if (CarPresence.isAndroidAuto(controller.packageName)) autoConnected(controller)
             if (graph.phoneLink != null) checkedCallers[controller] = caller
             // An app the person allowed in Settings gets what a headset gets, and it is
             // narrowed here, for this controller alone: transport and what is playing. No
@@ -3293,6 +3326,10 @@ class PlaybackService : MediaLibraryService() {
             // The legacy bridge can keep the same ControllerInfo on reconnect and does not
             // relay its disconnect. Each legacy root request begins a new browser session.
             if (browser.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) {
+                if (browserBindings.isNotEmpty() && CarPresence.isAndroidAuto(browser.packageName)) {
+                    if (browser !in autoControllers) autoConnected(browser)
+                    autoBrowsers += browser
+                }
                 orderBrowsers.entries.removeAll { (owner, menus) ->
                     owner === browser || (owner.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION && menus.expired())
                 }
@@ -3699,6 +3736,12 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            controllerGone(controller)
+        }
+
+        private fun controllerGone(controller: MediaSession.ControllerInfo) {
+            autoControllers.remove(controller)
+            val browser = autoBrowsers.remove(controller)
             orderBrowsers.remove(controller)
             subscribedFolders.remove(controller)
             org.medianexus.music.update.CarControllers.disconnected(controller)
@@ -3707,7 +3750,7 @@ class PlaybackService : MediaLibraryService() {
             if (swipeStopReady) finishSwipeStop(swipeStopGeneration)
             if (controller.uid != android.os.Process.myUid()) CarRecordWords.quietly {
                 val legacy = controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
-                graph.carLog.clientGone(controller.packageName, carApp(controller), legacyTransport = legacy)
+                graph.carLog.clientGone(controller.packageName, carApp(controller), legacyTransport = legacy && !browser)
             }
             forgetPermission(controller)
             requests.gone(controller)
