@@ -1497,17 +1497,17 @@ class LeftPlaceServiceTest {
     }
 
     /** The phone follows a PC and the car comes. From the moment the car is known the service
-     *  follows nobody, whatever the link's last word still says; so the stop after a swipe and
-     *  an unplug ends the phone's own player and tells the PC nothing. */
+     *  follows nobody, whatever the link's last word still says; and the stop after a swipe and
+     *  an unplug ends the phone's own player. (What the PC hears is not shown here: this
+     *  stand-in core never has anything to send.) */
     @Test
-    fun aPhoneFollowingAnotherDeviceFollowsNobodyInTheCarAndItsStopTellsThatDeviceNothing() {
+    fun aPhoneFollowingAnotherDeviceFollowsNobodyInTheCar() {
         val svc = playingInProjection()
         broadcastAutoState(CarPresence.NOT_CONNECTED)
         svc.inside().exo.pause()
         shadowOf(Looper.getMainLooper()).idle()
         val originalLink = app.graph.phoneLink
         val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val sentOut = java.util.concurrent.CopyOnWriteArrayList<String>()
         try {
             val followingDen = Json.parseToJsonElement(
                 """{"effects":[],"snapshot":{"steering":"Den","routing":{"steering":true},
@@ -1519,7 +1519,7 @@ class LeftPlaceServiceTest {
                 nativeTurn = { _, _ -> followingDen },
             )
             ReflectionHelpers.setField(app.graph, "phoneLink", link)
-            link.open(1, { sentOut += it.toString() }, {})
+            link.open(1, {}, {})
             link.ingress(
                 Json.parseToJsonElement(
                     """{"line":{"effects":[{"ready":{"line":{"account_generation":1,"line_generation":2},"ready":{"places":[]}}}]},"link_ready":true}""",
@@ -1531,12 +1531,10 @@ class LeftPlaceServiceTest {
             assertTrue("the link's last word is still that it follows Den", link.state.value?.route?.steering == true)
             assertNull("in the car the service follows nobody", svc.linkRouting)
 
-            sentOut.clear()
             svc.pauseAndSwipe()
             broadcastAutoState(CarPresence.NOT_CONNECTED)
             shadowOf(Looper.getMainLooper()).idleFor(5_100, TimeUnit.MILLISECONDS)
             assertTrue("the phone's own player ends", shadowOf(svc).isStoppedBySelf)
-            assertTrue("Den is told nothing: $sentOut", sentOut.isEmpty())
         } finally {
             ReflectionHelpers.setField(app.graph, "phoneLink", originalLink)
             linkScope.cancel()
