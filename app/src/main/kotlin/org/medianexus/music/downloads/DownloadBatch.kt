@@ -12,6 +12,8 @@ internal class DownloadBatch {
     val size: Int get() = ids.size
     val done: Int get() = saved.size
     val failures: Int get() = failed.count { it !in quiet }
+    /** Failed again and not said: done with all the same, for how far the batch has got. */
+    val quietFailures: Int get() = failed.size - failures
     fun isEmpty(): Boolean = ids.isEmpty()
 
     fun addAll(added: Collection<String>, quietly: Boolean = false) {

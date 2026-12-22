@@ -165,7 +165,7 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 inline = inline,
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).
-                download = if (!state.busy || state.removing) null else DownloadButton(1, state.batchDone + state.batchFailed, state.batchTotal, state.progress) {
+                download = if (!state.busy || state.removing) null else DownloadButton(1, state.batchSettled, state.batchTotal, state.progress) {
                     ui.askCancelAllDownloads()
                 },
             )

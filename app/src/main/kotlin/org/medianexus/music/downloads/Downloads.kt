@@ -98,6 +98,9 @@ data class DownloadsState(
     val batchTotal: Int = 0,
     val batchDone: Int = 0,
     val batchFailed: Int = 0,
+    /** Of this batch, those the app tried again by itself that failed again: not counted in
+     *  [batchFailed], which the message at its end says, but done with. */
+    val batchFailedQuietly: Int = 0,
     /** Media3's manager has read what was waiting from its list: until then "nothing on its
      *  way" only means "not read yet". */
     val settled: Boolean = false,
@@ -137,16 +140,19 @@ data class DownloadsState(
     val busy: Boolean get() = active.isNotEmpty()
     val batchInProgress: Boolean get() = busy || recordingFailures
 
+    /** How many of the batch's songs are done with, however each ended. */
+    val batchSettled: Int get() = batchDone + batchFailed + batchFailedQuietly
+
     /** How far the whole batch has got, from 0 to 1, counting songs part-way (Windows'
      *  `batch_progress`). */
     val progress: Float
         get() {
             val partial = (active as? ActiveRows)?.partial ?: active.sumOf { ((it.state as? SongState.Fetching)?.fraction?.coerceAtLeast(0f) ?: 0f).toDouble() }
-            return (((batchDone + batchFailed) + partial) / batchTotal.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
+            return ((batchSettled + partial) / batchTotal.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
         }
 
     /** "Downloading 3 of 12" (Windows' sidebar line): the number of the song now arriving. */
-    val at: Int get() = (batchDone + batchFailed + 1).coerceAtMost(batchTotal.coerceAtLeast(1))
+    val at: Int get() = (batchSettled + 1).coerceAtMost(batchTotal.coerceAtLeast(1))
 
     /** The room the downloads take on the phone, as the person is told it: everything in
      *  their folder (see [occupied]); until that has been measured, the downloaded songs. */
@@ -2021,6 +2027,7 @@ class Downloads(
             batchTotal = batch.size,
             batchDone = batch.done,
             batchFailed = batch.failures,
+            batchFailedQuietly = batch.quietFailures,
             settled = initialized,
             occupied = occupied,
             recordingFailures = recordingFailures > 0,
