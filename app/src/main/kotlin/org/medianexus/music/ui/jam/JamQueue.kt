@@ -137,10 +137,10 @@ internal fun JamQueue(now: JamNow) {
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val edge = with(LocalDensity.current) { 72.dp.toPx() }
-    val drag = remember(link) { JamDrag() }
+    val held = remember(link) { JamDrag() }
     var dragOffset by remember { mutableFloatStateOf(0f) }
     // (An entry is a row once: a list's rows are told apart by them.)
-    remember(drag, jam.queue, controls.rows) { drag.show(jam.queue.distinctBy { it.entry }, moves = controls.rows != Can.HIDDEN) }
+    val drag = remember(held, jam.queue, controls.rows) { held.also { it.show(jam.queue.distinctBy { row -> row.entry }, moves = controls.rows != Can.HIDDEN) } }
     var menu by remember { mutableStateOf<RowMenu?>(null) }
     var clearing by remember { mutableStateOf(false) }
 

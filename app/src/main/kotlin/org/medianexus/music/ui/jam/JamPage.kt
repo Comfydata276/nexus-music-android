@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.medianexus.music.R
 import org.medianexus.music.jam.Can
@@ -102,9 +103,10 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     var offlineSaid by remember { mutableStateOf(false) }
     // (What was typed stays beside the machine; an empty box takes what the door has.)
-    remember(link) {
+    val (linkBox, nameBox) = remember(link) {
         if (seen.linkBox.text.isEmpty()) seen.linkBox.setTextAndPlaceCursorAtEnd(door.link)
         if (seen.nameBox.text.isEmpty()) seen.nameBox.setTextAndPlaceCursorAtEnd(door.name)
+        seen.linkBox to seen.nameBox
     }
     fun join(at: String, name: String) {
         // The app's own refusal: nothing is pressed.
@@ -119,7 +121,7 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
         if (joining) TextButton(words[JamWord.CANCEL], { link.press(Press.Leave) })
         TextButton(
             words[if (joining) JamWord.JOINING else JamWord.JOIN],
-            { join(seen.linkBox.text.toString(), seen.nameBox.text.toString()) }, primary = true, enabled = !joining,
+            { join(linkBox.text.toString(), nameBox.text.toString()) }, primary = true, enabled = !joining,
         )
     }
     val wrong = if (offlineSaid && settings.offline) words[JamWord.OFFLINE] else door.wrong
@@ -144,18 +146,18 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
                 Label(words[JamWord.JAM_LINK])
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Field(
-                        seen.linkBox, words[JamWord.JAM_LINK], Modifier.weight(1f), enabled = !joining,
+                        linkBox, words[JamWord.JAM_LINK], Modifier.weight(1f), enabled = !joining,
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                     )
                     // (The clipboard is read at this press and at no other time.)
-                    TextButton(words[JamWord.PASTE], { pasted(context)?.let(seen.linkBox::setTextAndPlaceCursorAtEnd) }, enabled = !joining)
+                    TextButton(words[JamWord.PASTE], { pasted(context)?.let(linkBox::setTextAndPlaceCursorAtEnd) }, enabled = !joining)
                 }
                 Wrong(door.linkWrong)
                 Label(words[JamWord.YOUR_NAME])
                 Field(
-                    seen.nameBox, words[JamWord.YOUR_NAME], enabled = !joining,
+                    nameBox, words[JamWord.YOUR_NAME], enabled = !joining,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, autoCorrectEnabled = false, imeAction = ImeAction.Go),
-                    onKeyboardAction = { join(seen.linkBox.text.toString(), seen.nameBox.text.toString()) },
+                    onKeyboardAction = { join(linkBox.text.toString(), nameBox.text.toString()) },
                 )
                 if (door.nameWrong != null) Wrong(door.nameWrong) else Note(words[JamWord.NAME_RULE])
                 Note(words[JamWord.WHERE_IT_PLAYS])
@@ -335,6 +337,6 @@ private fun pasted(context: android.content.Context): String? {
 /** The address is the machine's, for a Jam this app cannot join. With no browser, nothing. */
 private fun openInBrowser(context: android.content.Context, address: String) {
     runCatching {
-        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(address)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, address.toUri()).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 }

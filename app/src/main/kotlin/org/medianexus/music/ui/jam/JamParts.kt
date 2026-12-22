@@ -163,10 +163,9 @@ internal fun WorkingLine(working: String, modifier: Modifier = Modifier, otherwi
  *  and only while it runs and the screen is in front. */
 @Composable
 internal fun rememberJamPosition(link: JamLink, song: JamSong?): State<Long> {
-    val at = remember { mutableLongStateOf(0L) }
     val now = { song?.position?.now(link.now(), song.durationMs) ?: 0L }
-    // (Also as this is composed: a new view is drawn at its own place at once.)
-    remember(link, song?.song, song?.position, song?.durationMs) { at.longValue = now() }
+    // (A new view is drawn at its own place at once.)
+    val at = remember(link, song?.song, song?.position, song?.durationMs) { mutableLongStateOf(now()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(link, song?.song, song?.position, song?.durationMs, lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
