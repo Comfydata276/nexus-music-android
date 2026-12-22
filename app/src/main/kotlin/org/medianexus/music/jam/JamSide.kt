@@ -1,0 +1,61 @@
+package org.medianexus.music.jam
+
+import androidx.compose.foundation.text.input.TextFieldState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * The app's side of a Jam somebody joins: the one way the screens and the player reach it. With no
+ * [link] there is nothing of a Jam anywhere in the app: no row, no page, no player.
+ */
+class JamSide(val link: StateFlow<JamLink?> = MutableStateFlow(null)) {
+    /** The Jam this person is in now, through a lost line too: the player and the queue on the
+     *  screens are its, and so is every press on them. */
+    val joined: JamLink? get() = link.value?.takeIf { it.shown.value.stage == Stage.IN }
+
+    fun press(press: Press) {
+        link.value?.press(press)
+    }
+
+    private val asking = MutableStateFlow<(() -> Unit)?>(null)
+    /** What waits on "Leave the Jam and play here?": what to play here if so. */
+    val question: StateFlow<(() -> Unit)?> = asking
+
+    fun askToLeave(play: () -> Unit) {
+        asking.value = play
+    }
+
+    fun stay() {
+        asking.value = null
+    }
+
+    /** "Leave and play": out of the Jam first, then this phone's own player. */
+    fun leaveAndPlay() {
+        val play = asking.value ?: return
+        asking.value = null
+        if (joined != null) press(Press.Leave)
+        play()
+    }
+
+    private var beside: Pair<JamLink, JamSeen>? = null
+
+    /** What this phone has already done of that machine's, for as long as the machine lives. (Main
+     *  thread only.) */
+    fun seen(link: JamLink): JamSeen =
+        beside?.takeIf { it.first === link }?.second ?: JamSeen(link.shown.value.door).also { beside = link to it }
+}
+
+/**
+ * Kept beside the machine and never in a page, which is made anew each time it is opened: the last
+ * of its rising numbers acted on, and what is typed on the join page. In memory only: a Jam's link
+ * and a name are not handed to Android to keep.
+ */
+class JamSeen(door: Door) {
+    /** [Find.set], [Own.n] and [Message.n]. */
+    var find = 0L
+    var own = 0L
+    var message = 0L
+
+    val linkBox = TextFieldState(door.link)
+    val nameBox = TextFieldState(door.name)
+}

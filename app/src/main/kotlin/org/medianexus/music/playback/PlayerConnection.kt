@@ -35,6 +35,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import org.medianexus.music.Accounts
 import org.medianexus.music.R
+import org.medianexus.music.jam.JamSide
+import org.medianexus.music.jam.SongId
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SettingsStore
@@ -74,6 +76,9 @@ internal sealed interface PlayerAim {
     /** `summary`: as for [Host]; in steer mode the press acts only through a Full of that
      *  summary's entry, never as a bare row (P64 second closing round, rule A). */
     data class Steered(val row: Long?, val view: Long?, val list: String? = null, val summary: Long? = null) : PlayerAim
+    /** The Jam this person joined, whatever this phone or a device it follows is doing. `song`: the
+     *  one shown, which a seek is of. */
+    data class Jam(val song: SongId?) : PlayerAim
 }
 
 /**
@@ -140,6 +145,8 @@ class PlayerConnection(
     private val screenWords: (String) -> Unit,
 ) {
     internal var phoneLink: PhoneLink? = null
+    /** The Jam this person may be in: while in one, what the screens show is the Jam's. */
+    internal var jams = JamSide()
 
     private var future: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
@@ -511,7 +518,7 @@ class PlayerConnection(
             is PlayerAim.Host -> phoneLink?.checkQueueLookup(aim, read)
                 ?: screenWords(context.getString(R.string.host_transport_changed))
             is PlayerAim.Here -> phoneLink?.takeIf { it.oneHost }?.checkQueueLookup(aim, read) ?: read()
-            is PlayerAim.Steered -> read()
+            is PlayerAim.Steered, is PlayerAim.Jam -> read()
         }
     }
 

@@ -234,6 +234,10 @@ class Graph(
         failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
+    /** A Jam this person joins: none to be had until its machine is joined on (slice P2), but for a
+     *  debug build's stand-in (`DebugJam`), which a release build does not have. */
+    internal val jams = org.medianexus.music.jam.JamSide(org.medianexus.music.jam.DebugJam.link)
+
     internal val phoneLink: org.medianexus.music.nexus.PhoneLink? = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,
@@ -747,6 +751,7 @@ class Graph(
         quality = quality, screenWords = toasts::show,
     ).also { connection ->
         connection.phoneLink = phoneLink
+        connection.jams = jams
         phoneLink?.startHere = { offer ->
             if (offer == null) connection.ownPlay() else scope.launch {
                 // What was tapped, found as a follower's tapped song is found, then played here.
@@ -807,6 +812,7 @@ class Graph(
         quietMedia3(BuildConfig.DEBUG)
         carLog.processBegan(android.os.Process.getStartElapsedRealtime())
         DebugHosts.load(context)
+        org.medianexus.music.jam.DebugJam.load(context)
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }

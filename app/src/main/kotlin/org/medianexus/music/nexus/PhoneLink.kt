@@ -76,6 +76,9 @@ internal class PhoneLink(
     private val onLikeHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
     private val onLikeLineLost: () -> Unit = {},
     private val onPlaylistHint: (ids: List<String>?, all: Boolean) -> Unit = { _, _ -> },
+    /** JAM-P1: this person is in a Jam. What is played or set by a key then is not a followed
+     *  device's. */
+    private val inJam: () -> Boolean = { false },
 ) : HostLink {
     internal data class Snapshot(val wire: JsonObject, val live: Boolean = true) {
         val rows get() = (wire["rows"] as? JsonArray).orEmpty()
@@ -714,7 +717,7 @@ internal class PhoneLink(
     }
 
     private fun screenPress(aim: PlayerAim, deferred: Boolean, lapsed: (() -> Unit)? = null, action: () -> JsonObject): Boolean {
-        if (aim is PlayerAim.Here) return false
+        if (aim is PlayerAim.Here || aim is PlayerAim.Jam) return false
         aimedTurn(deferred, lapsed = lapsed) {
             when (aim) {
                 is PlayerAim.Host -> effect("host_control") {
@@ -731,7 +734,7 @@ internal class PhoneLink(
                     aim.list?.let { put("list", it) }
                     put("action", action())
                 }
-                is PlayerAim.Here -> error("A local press cannot go to the link worker")
+                is PlayerAim.Here, is PlayerAim.Jam -> error("Not a press for the link worker")
             }
         }
         return true

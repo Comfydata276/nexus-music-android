@@ -62,7 +62,7 @@ internal fun remoteListPlayback(aim: PlayerAim, snapshot: PhoneLink.Snapshot?): 
     val aimed = when (aim) {
         is PlayerAim.Host -> aim.copy(list = list)
         is PlayerAim.Steered -> aim.copy(list = list)
-        is PlayerAim.Here -> aim
+        is PlayerAim.Here, is PlayerAim.Jam -> aim
     }
     // The host's shuffle is its Full's, for the version painted (none while only core's
     // summary is painted ahead of it).

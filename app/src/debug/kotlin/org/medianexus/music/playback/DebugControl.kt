@@ -100,6 +100,11 @@ class DebugControl : BroadcastReceiver() {
             resultData = DebugHosts.setCar(context.applicationContext, name)
             return
         }
+        // A stand-in Jam shown as if joined (jam/DebugJam.kt), or "off".
+        intent.getStringExtra("jam")?.let { name ->
+            resultData = org.medianexus.music.jam.DebugJam.set(context.applicationContext, name)
+            return
+        }
         intent.getStringExtra("host")?.let { entry ->
             resultData = DebugHosts.set(context.applicationContext, entry)
             return
