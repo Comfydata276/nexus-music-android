@@ -19,6 +19,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,10 +34,15 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
+import org.medianexus.music.AccountGraph
 import org.medianexus.music.Accounts
 import org.medianexus.music.R
+import org.medianexus.music.jam.JamLink
 import org.medianexus.music.jam.JamSide
+import org.medianexus.music.jam.JamWord
+import org.medianexus.music.jam.Press
 import org.medianexus.music.jam.SongId
+import org.medianexus.music.jam.When
 import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.net.Song
 import org.medianexus.music.store.SettingsStore
@@ -418,6 +424,7 @@ class PlayerConnection(
 
     /** Sends a PLAY made by [playArgs] or [pageArgs]. */
     fun play(args: Bundle) {
+        jams.joined?.let { return playInJam(it, args) }
         val link = phoneLink
         val target = link?.startTarget()
         if (link != null && target != null) {
@@ -425,17 +432,7 @@ class PlayerConnection(
             val account = accounts.state.value
             val drawn = Drawn.take(AppCommands.drawnOf(args))
             scope.launch {
-                val list = drawn?.songs ?: if (args.getBoolean("byPage")) {
-                    account?.library?.keptSongs(args.getString("source").orEmpty()).orEmpty()
-                } else AppCommands.songsOf(args)
-                val order = drawn?.shown
-                val rows = order?.map { list.getOrNull(it) }?.filterNotNull() ?: list
-                val chosen = args.getString("startId")?.takeUnless { args.getBoolean("anyStart") }
-                val start = if (chosen == null) 0 else {
-                    val position = args.getInt("start")
-                    val at = order?.indexOf(position) ?: position
-                    if (rows.getOrNull(at)?.id == chosen) at else rows.indexOfFirst { it.id == chosen }
-                }
+                val (rows, start) = rowsOf(args, drawn, account)
                 if (!Choices.stands(asked) || accounts.state.value !== account) return@launch
                 link.post(PhoneLink.effect("play") {
                     put("row", target)
@@ -451,12 +448,70 @@ class PlayerConnection(
             }
             return
         }
+        playArgsHere(args, tappedAt)
+    }
+
+    /** That PLAY on this phone's own player. */
+    private fun playArgsHere(args: Bundle, tapped: Long?) {
         // Its place in the order of choices is taken here, at the tap, and goes with it: the
         // service plays it only if nothing has taken a later place by the time it lands. So
         // does the tap's time (a menu's Play: before its lookup, see [afterLookup]).
         args.putLong(AppCommands.PLACE, Choices.take())
-        args.putLong(AppCommands.TAPPED_AT, tappedAt ?: android.os.SystemClock.elapsedRealtime())
+        args.putLong(AppCommands.TAPPED_AT, tapped ?: android.os.SystemClock.elapsedRealtime())
         sendPlay(args)
+    }
+
+    /** The rows a PLAY asks for as they were drawn, and the place in them of the song chosen (0 for
+     *  a list started by its button; -1 if it is not there). */
+    private suspend fun rowsOf(args: Bundle, drawn: DrawnList?, account: AccountGraph?): Pair<List<Song>, Int> {
+        val list = drawn?.songs ?: if (args.getBoolean("byPage")) {
+            account?.library?.keptSongs(args.getString("source").orEmpty()).orEmpty()
+        } else AppCommands.songsOf(args)
+        val order = drawn?.shown
+        val rows = order?.map { list.getOrNull(it) }?.filterNotNull() ?: list
+        val chosen = args.getString("startId")?.takeUnless { args.getBoolean("anyStart") } ?: return rows to 0
+        val position = args.getInt("start")
+        val at = order?.indexOf(position) ?: position
+        return rows to if (rows.getOrNull(at)?.id == chosen) at else rows.indexOfFirst { it.id == chosen }
+    }
+
+    /**
+     * Something of the person's own played while in a Jam. A song they chose is asked of the Jam,
+     * by its title and artist: that song only, never the rest of its list. A list started by its
+     * button, a station or a song's radio cannot be: they are asked whether to leave the Jam and
+     * play it here.
+     */
+    private fun playInJam(joined: JamLink, args: Bundle) {
+        val source = args.getString("source").orEmpty()
+        if (args.getBoolean("anyStart") || args.getString("startId") == null || source == Autoplay.RADIO_SOURCE || source == RADIO_STATIONS) {
+            jams.askToLeave { playArgsHere(args, null) }
+            return
+        }
+        val asked = Choices.take()
+        val account = accounts.state.value
+        val drawn = Drawn.take(AppCommands.drawnOf(args))
+        scope.launch {
+            val (rows, start) = rowsOf(args, drawn, account)
+            withContext(Dispatchers.Main.immediate) {
+                if (!Choices.stands(asked) || accounts.state.value !== account) return@withContext
+                val song = rows.getOrNull(start)
+                if (song == null || jams.joined !== joined) screenWords(context.getString(R.string.host_transport_changed))
+                else joined.press(Press.Own(song.title, song.artist, When.NOW))
+            }
+        }
+    }
+
+    /**
+     * A press on a player or a queue, with a Jam on or painted: `press` hands it to the Jam if its
+     * surface showed the Jam and it is still on. Otherwise nothing is done, on no player, and it is
+     * said: the surface showed something else. False: no Jam is concerned.
+     */
+    private fun forJam(aim: PlayerAim?, press: (JamLink, PlayerAim.Jam) -> Unit = { _, _ -> }): Boolean {
+        val joined = jams.joined
+        if (aim !is PlayerAim.Jam && joined == null) return false
+        if (aim is PlayerAim.Jam && joined != null) press(joined, aim)
+        else screenWords(context.getString(R.string.host_transport_changed))
+        return true
     }
 
     /** The tap whose lookup's `act` is running now (main thread only): what a PLAY it makes
@@ -490,6 +545,13 @@ class PlayerConnection(
 
     /** Queues these songs on the player the menu or row showed. */
     internal fun queueSongs(songs: List<Song>, next: Boolean, aim: PlayerAim, applied: () -> Unit) {
+        // (The Jam says itself what became of it: never "Added to queue" at the press.)
+        if (forJam(aim) { joined, _ ->
+                val song = songs.singleOrNull()
+                if (song != null) joined.press(Press.Own(song.title, song.artist, if (next) When.NEXT else When.LATER))
+                else if (songs.isNotEmpty()) screenWords(joined.words[JamWord.ONE_AT_A_TIME])
+            }
+        ) return
         if (aim !is PlayerAim.Here) {
             phoneLink?.queueSongs(songs, next, aim)
             return
@@ -529,7 +591,7 @@ class PlayerConnection(
     /** Moves the entry `uid` to straight after the entry `after` (null: straight after the
      *  song playing), into "Next in queue" (`queued`) or out of it. */
     fun move(uid: Long, after: Long?, queued: Boolean, painted: UpNext) {
-        if (uid == AppCommands.NONE) return
+        if (uid == AppCommands.NONE || forJam(null)) return
         // A change to the queue is the person's choice, at the tap (order of choices): a
         // queue from another device that was on its way into the player ("Continue here",
         // or one taken up unasked) gives way to it, and does not replace what was changed.
@@ -541,7 +603,7 @@ class PlayerConnection(
 
     /** Takes the entry `uid` out of the queue. */
     fun remove(uid: Long, painted: UpNext) {
-        if (uid == AppCommands.NONE) return
+        if (uid == AppCommands.NONE || forJam(null)) return
         // (A choice, at the tap: see [move].)
         val args = Bundle().apply { putLong("uid", uid) }
         if (editOwn(AppCommands.REMOVE, args, painted)) return
@@ -551,6 +613,7 @@ class PlayerConnection(
 
     /** Empties "Next in queue" (`queued`), or the rest of the list after it. */
     fun clear(queued: Boolean, expected: UpNext, changed: (() -> Unit)? = null) {
+        if (forJam(null)) return
         val args = Bundle().apply {
             putBoolean("queued", queued)
             putLong(AppCommands.CLEAR_REVISION, expected.revision)
@@ -568,7 +631,7 @@ class PlayerConnection(
 
     /** Plays the entry `uid` now. */
     fun jump(uid: Long, painted: UpNext) {
-        if (uid == AppCommands.NONE) return
+        if (uid == AppCommands.NONE || forJam(null)) return
         // A choice, at the tap (order of choices): a lookup still out for something older gives way.
         val args = Bundle().apply { putLong("uid", uid) }
         if (editOwn(AppCommands.JUMP, args, painted, reservesStart = true)) return
@@ -587,6 +650,7 @@ class PlayerConnection(
     }
 
     internal fun playPause(aim: PlayerAim, wasPlaying: Boolean, lapsed: (() -> Unit)? = null) {
+        if (forJam(aim) { joined, _ -> joined.press(if (wasPlaying) Press.Pause else Press.Play) }) return
         if (aim !is PlayerAim.Here) {
             phoneLink?.control(PhoneLink.press("play", JsonPrimitive(!wasPlaying)), aim, lapsed)
             return
@@ -602,22 +666,31 @@ class PlayerConnection(
     }
 
     /** One-host mode's offer taken for a tapped song or list: those songs start here, past
-     *  the link's routing (core has already made the deliberate start this is). */
+     *  the link's routing (core has already made the deliberate start this is). Out of a Jam
+     *  first: it means "on this phone". */
     fun playHere(songs: List<Song>, start: Int, context: String) {
+        jams.joined?.press(Press.Leave)
         val args = playArgs(songs, start, context)
         args.putLong(AppCommands.PLACE, Choices.take())
         sendPlay(args)
     }
 
     /** One-host mode's "Play on this phone": this phone's own player starts here, whatever
-     *  the screens are showing (the link has already been told it is this person's choice). */
+     *  the screens are showing (the link has already been told it is this person's choice). Out
+     *  of a Jam first. */
     fun ownPlay() {
+        jams.joined?.press(Press.Leave)
         Choices.tapPlayPause()
         withReservedPlay { c -> if (c.isPlaying) null else dispatchPlay(c) }
     }
 
-    /** Pauses this phone's own player, whatever the screens are showing (joining a jam). */
-    fun pauseOwn() = withController { it.pause() }
+    /** This person's Jam has begun: this phone's own player pauses, whatever the screens are
+     *  showing, and anything chosen before and still on its way to it gives way (see [Choices]).
+     *  The app never starts it again by itself. */
+    fun pauseOwn() {
+        Choices.take()
+        withController { if (it.playWhenReady) it.pause() }
+    }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */
     private fun ownPlayPause(wasPlaying: Boolean) = withReservedPlay { c ->
@@ -637,12 +710,14 @@ class PlayerConnection(
     }
 
     internal fun next(aim: PlayerAim) =
-        transport(JsonPrimitive("next"), aim, AppCommands.Control.NEXT) { withController { it.seekToNext() } }
+        transport(JsonPrimitive("next"), aim, AppCommands.Control.NEXT, Press.Skip) { withController { it.seekToNext() } }
 
     internal fun previous(aim: PlayerAim) =
-        transport(JsonPrimitive("previous"), aim, AppCommands.Control.PREVIOUS) { withController { it.seekToPrevious() } }
+        transport(JsonPrimitive("previous"), aim, AppCommands.Control.PREVIOUS, Press.Back) { withController { it.seekToPrevious() } }
 
     internal fun seek(positionMs: Long, aim: PlayerAim, songId: String? = null) {
+        // (In the Jam's song as it was painted when the finger went down: core knows if it has gone.)
+        if (forJam(aim) { joined, at -> at.song?.let { joined.press(Press.Seek(it, positionMs)) } }) return
         val press = PhoneLink.press("seek", JsonPrimitive(positionMs / 1_000.0))
         if (aim !is PlayerAim.Here) {
             phoneLink?.control(press, aim)
@@ -660,6 +735,7 @@ class PlayerConnection(
     }
 
     internal fun setShuffle(on: Boolean, aim: PlayerAim, lapsed: (() -> Unit)? = null) {
+        if (forJam(aim) { joined, _ -> joined.press(Press.Shuffle(on)) }) return
         if (aim !is PlayerAim.Here) {
             phoneLink?.control(JsonPrimitive("shuffle"), aim, lapsed)
         } else if (phoneLink?.oneHost == true) {
@@ -668,6 +744,7 @@ class PlayerConnection(
     }
 
     internal fun setRepeat(mode: Int, aim: PlayerAim) {
+        if (forJam(aim) { joined, _ -> joined.press(Press.Repeat(mode)) }) return
         if (aim !is PlayerAim.Here) {
             phoneLink?.control(JsonPrimitive("repeat"), aim)
         } else if (phoneLink?.oneHost == true) {
@@ -675,7 +752,8 @@ class PlayerConnection(
         } else withController { it.repeatMode = QueuePlayer.exoRepeat(mode) }
     }
 
-    private fun transport(press: JsonElement, aim: PlayerAim, control: AppCommands.Control, here: () -> Unit) {
+    private fun transport(press: JsonElement, aim: PlayerAim, control: AppCommands.Control, inJam: Press, here: () -> Unit) {
+        if (forJam(aim) { joined, _ -> joined.press(inJam) }) return
         if (aim !is PlayerAim.Here) phoneLink?.control(press, aim)
         else if (phoneLink?.oneHost == true) controlHere(control, aim) else here()
     }
@@ -726,6 +804,7 @@ class PlayerConnection(
     }
 
     internal fun linkedControl(press: JsonElement, aim: PlayerAim) {
+        if (forJam(aim)) return
         phoneLink?.control(press, aim)
     }
 

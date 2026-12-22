@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.combine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.medianexus.music.net.Http
@@ -249,6 +251,7 @@ class Graph(
             find = { ids -> accounts.state.value?.linkedSongs(ids).orEmpty() },
             knowsPlaylist = { id -> accounts.state.value?.knowsPlaylist(id) == true },
             noteFallback = { diagnostics.note(LINK_FALLBACK_NOTE) },
+            inJam = { jams.joined != null },
             noteContract = { clause -> diagnostics.note("Link: the app's report broke the port's contract ($clause)") },
             // (The account whose turn made it, by its folder: written there whoever is signed in.)
             refused = { line, person -> linkRefusals.record(line, person?.let(folders::of)) },
@@ -763,6 +766,14 @@ class Graph(
                     connection.playHere(songs, start.coerceAtLeast(0), offer.context)
                 }
             }
+        }
+    }
+
+    init {
+        // The own music pauses as a Jam is joined: not at the press, and never started again here.
+        scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            jams.link.flatMapLatest { it?.shown ?: flowOf(null) }.map { it?.stage == org.medianexus.music.jam.Stage.IN }
+                .distinctUntilChanged().collect { joined -> if (joined) player.pauseOwn() }
         }
     }
 

@@ -825,7 +825,7 @@ internal class PhoneLink(
     val inCar: Boolean get() = oneHost && car()?.connected == true
 
     fun startTarget(): Long? {
-        if (inCar) return null
+        if (inCar || inJam()) return null
         val route = shown.value?.route ?: return null
         if (route.decide(LinkRouting.Origin.APP, LinkRouting.Input.START).action != LinkRouting.Action.REMOTE_START) return null
         // One-host mode: a start core sends to the host never falls through to this phone's
@@ -839,7 +839,8 @@ internal class PhoneLink(
     }
 
     fun target(captured: Snapshot? = shown.value): Long? {
-        if (inCar || captured == null) return null
+        // (In a Jam the volume keys are this phone's own, never a followed device's.)
+        if (inCar || inJam() || captured == null) return null
         if (!wanted() || !captured.controlsRemote || !live(captured.selected)) return null
         return captured.selectedRow
     }
