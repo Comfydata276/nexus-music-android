@@ -4,7 +4,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 /**
  * Core's `DecemberView` (`core/src/nexus/events/december.rs` at the phone's pin), every field
@@ -23,7 +25,7 @@ internal data class DecemberView(
     val emptyMessage: String?,
     val emptyNotes: List<String>,
     val blocks: List<Block>,
-    /** Core's names of the charts slice 7e adds (`days_bars`, `when_you_listened`): never drawn here. */
+    /** Names of sections core has still to make (it names none at this pin): never drawn. */
     val pendingSections: List<String>,
     val about: About?,
     val accessibleSummary: String,
@@ -52,6 +54,9 @@ internal data class DecemberView(
 
     data class Row(val name: String, val detail: String, val count: String, val target: Target?, val spoken: String)
 
+    /** One of the habit charts; each bar's `text` is core's own words for it, its count included. */
+    data class Chart(val heading: String, val summary: String, val bars: List<HabitBar>)
+
     sealed interface Block {
         data class Overview(val firstSong: FirstSong, val figures: List<Figure>, val notes: List<String>) : Block
 
@@ -64,7 +69,14 @@ internal data class DecemberView(
             val footnotes: List<String>,
         ) : Block
 
-        data class Days(val heading: String, val lines: List<String>, val notes: List<String>, val spoken: String) : Block
+        /** The 31 days, a bar for each (none from a core that sends none: the words alone). */
+        data class Days(
+            val heading: String, val lines: List<String>, val notes: List<String>, val spoken: String,
+            val bars: List<HabitBar> = emptyList(),
+        ) : Block
+
+        /** "When you listened": a chart of the weekdays and one of the hours. */
+        data class Habits(val heading: String, val charts: List<Chart>, val notes: List<String>, val spoken: String) : Block
     }
 
     companion object {
@@ -122,8 +134,19 @@ internal data class DecemberView(
                     texts(block["footnotes"]),
                 )
             }
-            "days" -> Block.Days(text(block["heading"]).orEmpty(), texts(block["lines"]), texts(block["notes"]), text(block["spoken"]).orEmpty())
+            "days" -> Block.Days(text(block["heading"]).orEmpty(), texts(block["lines"]), texts(block["notes"]), text(block["spoken"]).orEmpty(), bars(block["bars"]))
+            // (A chart with nothing to draw is no chart, and a block of none is no block.)
+            "habits" -> objects(block["charts"])
+                .map { Chart(text(it["heading"]).orEmpty(), text(it["summary"]).orEmpty(), bars(it["bars"])) }.filter { it.bars.isNotEmpty() }
+                .takeIf { it.isNotEmpty() }?.let { Block.Habits(text(block["heading"]).orEmpty(), it, texts(block["notes"]), text(block["spoken"]).orEmpty()) }
             else -> null
+        }
+
+        private fun bars(element: JsonElement?): List<HabitBar> = objects(element).map { bar ->
+            HabitBar(
+                tick = text(bar["tick"]).orEmpty(), text = text(bar["spoken"]).orEmpty(), today = false,
+                height = (bar["height"] as? JsonPrimitive)?.intOrNull ?: 0, emphasis = (bar["emphasis"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            )
         }
     }
 }

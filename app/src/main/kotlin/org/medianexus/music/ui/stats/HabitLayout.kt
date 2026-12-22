@@ -15,7 +15,11 @@ internal const val HABIT_BUTTON_MIN_DP = 48f
 internal const val HABIT_BUTTON_GAP_DP = 8f
 
 @Immutable @Serializable internal data class MonthLink(val label: String, val token: String)
-@Immutable @Serializable internal data class HabitBar(val tick: String, val text: String, val height: Int, val today: Boolean)
+@Immutable @Serializable internal data class HabitBar(
+    val tick: String, val text: String, val height: Int, val today: Boolean,
+    /** The tallest of its chart, drawn brighter: December's bars only (Your stats' have none). */
+    val emphasis: Boolean = false,
+)
 @Immutable @Serializable internal data class HabitChart(
     val title: String, val range: String, val scale: String,
     val previous: MonthLink? = null, val next: MonthLink? = null, val bars: List<HabitBar>,

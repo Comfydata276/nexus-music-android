@@ -186,7 +186,7 @@ private fun HabitPlot(bars: List<HabitBar>, selected: Int, onSelect: (Int) -> Un
         for (bar in geometry) {
             val chosen = bar.index == selected
             if (bar.hasBar) {
-                val fill = if (chosen) colors.accentBright else colors.accent
+                val fill = if (chosen || bars[bar.index].emphasis) colors.accentBright else colors.accent
                 drawRect(fill, Offset(bar.slot.barLeft, bar.barTop), Size(bar.slot.barWidth, bar.barHeight))
             }
             if (chosen) {

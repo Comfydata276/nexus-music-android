@@ -27,7 +27,10 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -39,6 +42,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -152,7 +156,7 @@ internal fun decemberFigureColumns(availableWidthDp: Float, fontScale: Float, co
     else -> 1
 }
 
-/** "Your December 2026": core's [DecemberView] drawn as it is. Unreachable until the route unit. */
+/** "Your December 2026": core's [DecemberView] drawn as it is. */
 @Composable
 internal fun DecemberPage(
     view: DecemberView,
@@ -169,6 +173,11 @@ internal fun DecemberPage(
     // never as a stop of its own (on the title or anywhere else) and never on a scroll.
     LaunchedEffect(view.status, view.accessibleSummary) { say(view.accessibleSummary) }
     val large = LocalDensity.current.fontScale > LARGE_TYPE
+    // Each chart's chosen reading, held above the list so it is there when its chart comes back
+    // into view. By the chart's name: a refresh that adds a section does not move them.
+    val readings = view.blocks.flatMap { it.charts() }.associate { chart ->
+        chart.title to key(chart.title) { remember(chart.bars.size) { mutableIntStateOf(0) } }
+    }
     Column(Modifier.fillMaxSize()) {
         TitleBar(view.title, onBack = onBack) {
             IconButton(R.drawable.ic_refresh_cw, view.refreshLabel, onRefresh, tint = Theme.colors.text)
@@ -188,7 +197,7 @@ internal fun DecemberPage(
                         lines("notice", view.notices)
                         view.emptyMessage?.let { item(key = "empty") { Line(it, Modifier.padding(vertical = 24.dp)) } }
                         lines("empty-note", view.emptyNotes)
-                        view.blocks.forEachIndexed { index, block -> drawBlock(index, block, targets, large) }
+                        view.blocks.forEachIndexed { index, block -> drawBlock(index, block, targets, large, readings) }
                         view.about?.let { item(key = "about") { About(it) } }
                     }
                 }
@@ -200,7 +209,14 @@ internal fun DecemberPage(
 private fun LazyListScope.lines(key: String, lines: List<String>) =
     lines.forEachIndexed { index, line -> item(key = "$key/$index") { Line(line) } }
 
-private fun LazyListScope.drawBlock(index: Int, block: Block, targets: DecemberTargets, large: Boolean) {
+/** A block's charts, as Your stats' chart card takes them: the title, then core's line under it. */
+private fun Block.charts(): List<HabitChart> = when (this) {
+    is Block.Days -> if (bars.isEmpty()) emptyList() else listOf(HabitChart(title = heading, range = "", scale = "", bars = bars))
+    is Block.Habits -> charts.map { HabitChart(title = it.heading, range = it.summary, scale = "", bars = it.bars) }
+    else -> emptyList()
+}
+
+private fun LazyListScope.drawBlock(index: Int, block: Block, targets: DecemberTargets, large: Boolean, readings: Map<String, MutableIntState>) {
     when (block) {
         is Block.Overview -> {
             item(key = "first-song/$index") { FirstSongCard(block.firstSong) }
@@ -216,9 +232,21 @@ private fun LazyListScope.drawBlock(index: Int, block: Block, targets: DecemberT
             }
             lines("footnotes/$index", block.footnotes)
         }
-        // 7e draws the 31 day bars inside this block, after its lines, and the Habits block
-        // (weekday and hour, S6's HabitPlot) as its own item straight after it. Nothing here yet.
-        is Block.Days -> item(key = "days/$index") { Days(block) }
+        // In the PC's order (`december.slint`): the heading, the chart, its lines, its notes.
+        is Block.Days -> item(key = "days/$index") {
+            Column(Modifier.fillMaxWidth()) {
+                SpokenHeading(block.heading, block.spoken)
+                for (chart in block.charts()) HabitChartCard(chart.copy(title = ""), onMonth = {}, readings = readings.getValue(chart.title))
+                for (line in block.lines + block.notes) SeenLine(line)
+            }
+        }
+        is Block.Habits -> {
+            item(key = "habits/$index") { SpokenHeading(block.heading, block.spoken) }
+            block.charts().forEachIndexed { number, chart ->
+                item(key = "habits/$index/$number", contentType = "habit") { HabitChartCard(chart, onMonth = {}, readings = readings.getValue(chart.title)) }
+            }
+            block.notes.forEachIndexed { number, note -> item(key = "habits/$index/note/$number") { SeenLine(note) } }
+        }
     }
 }
 
@@ -363,15 +391,14 @@ private fun RankedRow(section: Section, row: DecemberView.Row, targets: December
     }
 }
 
+/** A chart block's heading, heard as core's whole sentence for the block (as on the PC), so
+ *  its lines and notes ([SeenLine]) are not heard again. */
 @Composable
-private fun Days(days: Block.Days) {
-    Column(
-        Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = days.spoken },
-    ) {
-        Heading(days.heading)
-        for (line in days.lines + days.notes) Line(line)
-    }
-}
+private fun SpokenHeading(text: String, spoken: String) =
+    Box(Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = spoken; heading() }) { Heading(text) }
+
+@Composable
+private fun SeenLine(text: String) = Line(text, Modifier.semantics { hideFromAccessibility() })
 
 /** The closing text: heard once, whole, and a keyboard stop so the keyboard can reach the end. */
 @Composable
