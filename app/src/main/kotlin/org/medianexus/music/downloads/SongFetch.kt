@@ -503,7 +503,12 @@ class SongFetch(
             // server to have a flaw: it is trouble that may pass, tried again by the app later.
             // (One the server finished it keeps, and says the length of when next asked.)
             val unfinished = form.converted && arrived.said <= 0
-            if (now != null && now == before && !unfinished) {
+            // **Unless it reads through to a whole ending** and only runs longer or shorter than
+            // the library says: a server that keeps no conversions never says a length, and a
+            // conversion broken off stops inside one of the MP3's frames (all but about one in
+            // four hundred). The same such bytes twice are the song, wrongly timed in the library.
+            val wholeEnding = fault == Fault.WRONG_LENGTH
+            if (now != null && now == before && (!unfinished || wholeEnding)) {
                 // The same bytes as last time, failing the same way: the flaw is in the
                 // server's own copy, and asking again brings nothing else. Kept as it is.
                 CrashPoints.say { "${song.id}: the same bytes twice, failing the same way (${e.reason}): the server's copy has the flaw; kept" }
