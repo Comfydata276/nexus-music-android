@@ -202,7 +202,9 @@ class DownloadsTest {
         }
 
         /** Time that goes by while a request is out. */
-        @Synchronized fun pass(millis: Long) { clock += millis }
+        @Synchronized fun pass(millis: Long) { clock += millis; out += millis }
+        private var out = 0L
+        @Synchronized override fun stopwatch(): Long = out
     }
 
     private val paced = StandInPacing()
@@ -4291,7 +4293,8 @@ class DownloadsTest {
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 30 }
         assertTrue("tries: ${list.tries()}", list.tries().drop(6).all { it == 0 })
         assertTrue("the app tries them again by itself", catalogue.state.value.failed.values.all { it.network })
-        assertTrue(engine.state.value.failed.drop(6).all { it.reason == "The server didn't send the song." })
+        val unasked = engine.state.value.failed.filter { triesAt(it.song.id).isEmpty() }
+        assertTrue("$unasked", unasked.size >= 24 && unasked.all { it.reason == "The server didn't send the song." })
         // Asked again (by the app at its next start, or by hand): it begins afresh.
         answerFor = { _, _ -> null }
         run { engine.retryFailed(onlyNetwork = true) }
@@ -4333,12 +4336,12 @@ class DownloadsTest {
         answerFor = { id, from -> when {
             id in setOf("s1", "s2", "s3") -> conversionFailed()
             // (Its first answer comes once the three have been given up on.)
-            from < 50_000 && !giveUp(3) -> null
-            from < 50_000 -> { paced.pass(30_000); cutAt(id, from, 50_000) }
-            from < 120_000 -> { paced.pass(30_000); cutAt(id, from, 120_000) }
+            from < 600_000 && !giveUp(3) -> null
+            from < 600_000 -> { paced.pass(30_000); cutAt(id, from, 600_000) }
+            from < 1_200_000 -> { paced.pass(30_000); cutAt(id, from, 1_200_000) }
             else -> null
         } }
-        val list = songs(1..6)
+        val list = (1..6).map { song("s$it", 2_000_000) }
         run { engine.download(list) }
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size + engine.state.value.batchDone == 6 }
         assertEquals("${engine.state.value.failed}", listOf("s1", "s2", "s3"), engine.state.value.failed.map { it.song.id }.sorted())
