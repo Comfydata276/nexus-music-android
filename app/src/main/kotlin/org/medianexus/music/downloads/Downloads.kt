@@ -1912,7 +1912,7 @@ class Downloads(
                                 publish(urgent = false)
                             }
                         }
-                        note("downloads: one failed (${if (failure?.network == true) "the server out of reach" else "see the Downloads list"})")
+                        note("downloads: one failed (${if (failure?.network == true) "the app tries it again by itself" else "see the Downloads list"})")
                     }
                 }
                 Download.STATE_REMOVING -> {
