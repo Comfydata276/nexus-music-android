@@ -2357,7 +2357,9 @@ class Downloads(
                     }
                     if (e.reason == SongFetch.NO_ROOM) note("downloads: one was stopped: the phone is nearly out of space")
                     songTries.forget(id)
-                    throw Final(e)
+                    // (The server never finished making it, and may yet: listed as one the app
+                    // tries again by itself, at its next start or when the server is back.)
+                    throw Final(if (e.unfinished) DownloadFailure(e.reason, network = true) else e)
                 } catch (e: InterruptedException) {
                     throw e
                 } catch (e: Exception) {

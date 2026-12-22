@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -66,6 +68,9 @@ class DownloadFailure(
      *  with it: if the next fetch brings the very same bytes, the flaw is the server's own
      *  copy's (see [SongFetch]). */
     val flawed: Flawed? = null,
+    /** With [again]: the server was still making what it sent and stopped too soon, which may
+     *  come right later: if no fetch now brings the song, the app tries it again by itself. */
+    val unfinished: Boolean = false,
 ) : IOException(reason)
 
 /** What is wrong with a file that was to be a download (see [SongFetch.faultOf]). */
@@ -160,7 +165,8 @@ internal data class PartOf(
  *   reading-through, and a second complete fetch brings exactly the same bytes (the same
  *   length and digest) failing the same way, fetching again will bring nothing else: it is
  *   kept, marked downloaded, and the entry says what is wrong with it ([Downloaded.flaw]),
- *   which Diagnostics notes. One that fails differently each time is refused.
+ *   which Diagnostics notes. One that fails differently each time is refused. So is a
+ *   conversion the server never finished, however alike its attempts (see [finish]).
  *
  * **Picking up where it stopped.** The file as it is can be carried on with after the app
  * stopped or the network went, but only as part of the *same* file: the part's own record
@@ -338,8 +344,10 @@ class SongFetch(
             }
             val type = response.header("Content-Type").orEmpty().lowercase()
             if (type.startsWith("text/") || "json" in type || "xml" in type) {
-                // An error page, or the server's own error in place of the song.
-                throw DownloadFailure("The server didn't send the song.")
+                // An error page, or the server's own error in place of the song. (Trouble of its
+                // own may pass: worth trying again, as an answer of HTTP 500 is. That there is
+                // no such song, or that this account may not have it, will not.)
+                throw DownloadFailure("The server didn't send the song.", network = "json" in type && saysItIsInTrouble(response))
             }
             val length = response.body.contentLength()
             val said: Long
@@ -445,6 +453,20 @@ class SongFetch(
         }
     }
 
+    /**
+     * Whether an answer in place of a song is the server saying something went wrong at its
+     * end: Navidrome answers a conversion that failed, a full disk or a music folder that is
+     * away with HTTP 200 and an error of code 0 (Subsonic's "a generic error"; "no such song"
+     * is 70). Read no further than an error could be.
+     */
+    private fun saysItIsInTrouble(response: okhttp3.Response): Boolean = try {
+        val said = json.parseToJsonElement(response.peekBody(MOST_ERROR).string()) as? JsonObject
+        val error = (said?.get("subsonic-response") as? JsonObject)?.get("error") as? JsonObject
+        (error?.get("code") as? JsonPrimitive)?.content == "0"
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
     /** Whether a `206` is exactly the rest of the copy the part is part of. */
     private fun fits(response: okhttp3.Response, from: From, length: Long): Boolean {
         // "bytes 1000-417072/417073"
@@ -474,7 +496,13 @@ class SongFetch(
         } catch (e: DownloadFailure) {
             val fault = e.flawed?.fault
             val now = if (fault != null) runCatching { Flawed(arrived.bytes, digest(part), fault) }.getOrNull() else null
-            if (now != null && now == before) {
+            // **A conversion whose length wasn't said is one the server was still making**: if
+            // it isn't the song, whole, the making of it stopped (the converter failed, the
+            // disk filled, at the same byte each time), and the server's copy has no flaw that
+            // could be kept. It is trouble that may pass, tried again by the app itself later.
+            // (One the server finished it keeps, and says the length of when next asked.)
+            val unfinished = form.converted && arrived.said <= 0
+            if (now != null && now == before && !unfinished) {
                 // The same bytes as last time, failing the same way: the flaw is in the
                 // server's own copy, and asking again brings nothing else. Kept as it is.
                 CrashPoints.say { "${song.id}: the same bytes twice, failing the same way (${e.reason}): the server's copy has the flaw; kept" }
@@ -484,7 +512,7 @@ class SongFetch(
                 // Not the song, whole: nothing of it is kept to be carried on from.
                 CrashPoints.say { "${song.id}: failed its checks (${e.reason})" }
                 discard(part, meta)
-                throw if (now != null) DownloadFailure(e.reason, again = true, flawed = now) else e
+                throw if (now != null || unfinished && e.again) DownloadFailure(e.reason, again = true, flawed = now, unfinished = unfinished) else e
             }
         }
         if (cancelled) throw Cancelled()
@@ -655,6 +683,7 @@ class SongFetch(
         const val NO_ROOM = "The phone is nearly out of space."
 
         private const val BUFFER = 64 * 1024
+        private const val MOST_ERROR = 64 * 1024L
         private const val TELL_EVERY = 128 * 1024L
 
         /** How much may arrive between one sync of the part and the next: what a power cut
