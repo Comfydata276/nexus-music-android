@@ -660,6 +660,7 @@ class Downloads(
         val needed = fresh.sumOf { expectedBytes(it, quality) }
         if ((fresh.isNotEmpty() || proper.any { it.id in asks }) && !ensureQueueIndex()) return Asked.QueueUnavailable
         if (fresh.isNotEmpty()) {
+            songTries.afresh()
             val owed = owed()
             val free = withContext(Dispatchers.IO) { catalogue.dir.usableSpace }
             requireOpen()
@@ -2254,6 +2255,7 @@ class Downloads(
                 var now: SongFetch? = null
                 /** The most of the song this try has had. */
                 var reached = 0L
+                var began = pacing.now()
                 try {
                     if (cancelled) throw Cancelled()
                     // Paced (PD-P2): a song whose last try failed waits its turn, here as in a
@@ -2261,6 +2263,12 @@ class Downloads(
                     val wait = songTries.waitFor(id)
                     if (wait > 0 && pacing.wait(wait, called)) throw Cancelled()
                     if (cancelled) throw Cancelled()
+                    // (Song after song hasn't come, and slowly: this one is not asked for.)
+                    if (songTries.notNow) {
+                        songTries.gaveUp(id)
+                        throw Final(DownloadFailure(SongFetch.NOT_SENT, network = true))
+                    }
+                    began = pacing.now()
                     now = attempt()
                     fetch = now
                     if (cancelled) throw Cancelled()
@@ -2270,7 +2278,7 @@ class Downloads(
                             progressListener?.onProgress(total, got, if (total > 0) 100f * got / total else C.PERCENTAGE_UNSET.toFloat())
                         }
                     }
-                    songTries.forget(id)
+                    songTries.came(id)
                     // Kept knowing something is wrong with it: the same bytes came twice.
                     if (entry.flaw.isNotEmpty() && before != null) {
                         note("downloads: one came twice the same, with the same flaw (${wordsFor(before.fault)}): the server's own copy has it. It is kept as it is, and marked downloaded")
@@ -2330,8 +2338,9 @@ class Downloads(
                             // (The app's own watch on the server is told only of its own route.)
                             if (bound == null) reachedFailed()
                         }
-                        if (songTries.failed(id, answered, reached)) {
-                            note("downloads: one failed $ENOUGH_FAILURES times in a row while the server answered; listed as failed")
+                        val hurried = songTries.hurried
+                        if (songTries.failed(id, answered, reached, pacing.now() - began)) {
+                            note(if (hurried) "downloads: one more failed after $ENOUGH_SONGS songs in a row had; listed as failed" else "downloads: one failed $ENOUGH_FAILURES times in a row while the server answered; listed as failed")
                             throw Final(DownloadFailure(endedWords(e.reason), network = true))
                         }
                         continue
@@ -2350,13 +2359,14 @@ class Downloads(
                     // What arrived was not the song, whole: fetched afresh, a few times, by
                     // itself (the server's next answer may be right). Anything else won't
                     // come right by asking again at once: final.
-                    if (e.again && ++tries < VERIFY_TRIES) {
+                    // (Once only, of a conversion broken off when song after song has been.)
+                    if (e.again && ++tries < VERIFY_TRIES && !(e.unfinished && songTries.hurried)) {
                         before = e.flawed
                         note("downloads: one didn't pass its checks, and is fetched again")
                         continue
                     }
                     if (e.reason == SongFetch.NO_ROOM) note("downloads: one was stopped: the phone is nearly out of space")
-                    songTries.forget(id)
+                    if (e.unfinished) songTries.gaveUp(id, pacing.now() - began) else songTries.forget(id)
                     // (The server never finished making it, and may yet: listed as one the app
                     // tries again by itself, at its next start or when the server is back.)
                     throw Final(if (e.unfinished) DownloadFailure(e.reason, network = true) else e)
@@ -2647,6 +2657,17 @@ class Downloads(
          *  answered** is listed as failed, with Retry (see [SongTries]). */
         const val ENOUGH_FAILURES = 6
 
+        /** This many different songs given all their tries, one after another with none arriving
+         *  between, and it is the server and not the songs: each other song is then asked for
+         *  once, with no waiting, until one arrives or something is asked for afresh. Three,
+         *  because [AT_ONCE] are fetched together: two may be broken songs side by side, and
+         *  while a third is given its minute the other place brings any song that can come.
+         *  (About two minutes, where three hundred songs took nearly three hours.) */
+        const val ENOUGH_SONGS = 3
+
+        /** When even that one try takes this long to fail, the rest are listed without asking. */
+        const val SLOW_TRY_MILLIS = 10_000L
+
         /** The words a song whose connection kept ending before it was whole is listed with
          *  (see [endedWords]): the fetch's own for an answer shorter than it said it was. */
         const val CUT_SHORT = "The download was cut short."
@@ -2738,11 +2759,26 @@ internal object InFlight {
  *   for the server, as it always has. (Still paced.)
  * - **Bytes arriving** begin it all again: a try that brought more of the song than any before
  *   it was getting somewhere, as Media3's own count has it.
+ * - **Song after song**: when [Downloads.ENOUGH_SONGS] different songs in a row have been given
+ *   up on, the others are [hurried]: one try each. (Still one: the songs that failed may be the
+ *   ones that are gone, an album say, and the rest there.) If such a try is slow to fail as
+ *   well, the rest are [notNow]: listed as failed and not asked for. One song arriving, or
+ *   anything asked for afresh (by hand, at a start, when the server is back), ends it.
  */
 internal class SongTries(private val clock: () -> Long) {
     private class Run(var inARow: Int = 0, var all: Int = 0, var nextAt: Long = 0, var most: Long = 0)
 
     private val runs = HashMap<String, Run>()
+
+    /** The songs given up on since one last arrived or something was asked for. */
+    private val givenUp = HashSet<String>()
+
+    /** The rest get one try each, with no waiting. */
+    @get:Synchronized val hurried: Boolean get() = givenUp.size >= Downloads.ENOUGH_SONGS
+
+    /** The rest are not asked for: even one try each is slow, and brings nothing. */
+    @get:Synchronized var notNow = false
+        private set
 
     /** How long the song's next try is to wait from now (0: it may go now). */
     @Synchronized
@@ -2752,10 +2788,11 @@ internal class SongTries(private val clock: () -> Long) {
      * A try at `id` failed on the network. `answered`: the server answered when asked straight
      * after; `reached`: the most of the song that try had (bytes). Returns true if that is the
      * end of it: [Downloads.ENOUGH_FAILURES] in a row while the server answered. (Then the song
-     * is forgotten here, as it is listed as failed, and Retry begins afresh.)
+     * is forgotten here, as it is listed as failed, and Retry begins afresh.) Or the first,
+     * when [hurried]. `took`: how long the try was out.
      */
     @Synchronized
-    fun failed(id: String, answered: Boolean, reached: Long): Boolean {
+    fun failed(id: String, answered: Boolean, reached: Long, took: Long = 0): Boolean {
         val run = runs.getOrPut(id) { Run() }
         if (reached > run.most) {
             run.most = reached
@@ -2764,15 +2801,37 @@ internal class SongTries(private val clock: () -> Long) {
         }
         run.all++
         if (answered) run.inARow++
-        if (run.inARow >= Downloads.ENOUGH_FAILURES) {
-            runs.remove(id)
+        if (run.inARow >= Downloads.ENOUGH_FAILURES || answered && hurried) {
+            gaveUp(id, took)
             return true
         }
         run.nextAt = clock() + Downloads.PACE_MILLIS[minOf(run.all, Downloads.PACE_MILLIS.size) - 1]
         return false
     }
 
-    /** The song came, was listed as failed, or is no longer asked for: nothing more to pace. */
+    /** The song is listed as failed for the server's trouble, not the song's own. */
+    @Synchronized
+    fun gaveUp(id: String, took: Long = 0) {
+        if (hurried && took >= Downloads.SLOW_TRY_MILLIS) notNow = true
+        givenUp += id
+        runs.remove(id)
+    }
+
+    /** The song came: the server can make songs. */
+    @Synchronized
+    fun came(id: String) {
+        runs.remove(id)
+        afresh()
+    }
+
+    /** Something was asked for: whatever the server could not do before, it is asked again. */
+    @Synchronized
+    fun afresh() {
+        givenUp.clear()
+        notNow = false
+    }
+
+    /** The song was listed as failed, or is no longer asked for: nothing more to pace. */
     @Synchronized
     fun forget(id: String) {
         runs.remove(id)

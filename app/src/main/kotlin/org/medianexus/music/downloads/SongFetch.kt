@@ -347,7 +347,7 @@ class SongFetch(
                 // An error page, or the server's own error in place of the song. (Trouble of its
                 // own may pass: worth trying again, as an answer of HTTP 500 is. That there is
                 // no such song, or that this account may not have it, will not.)
-                throw DownloadFailure("The server didn't send the song.", network = "json" in type && saysItIsInTrouble(response))
+                throw DownloadFailure(NOT_SENT, network = "json" in type && saysItIsInTrouble(response))
             }
             val length = response.body.contentLength()
             val said: Long
@@ -684,6 +684,9 @@ class SongFetch(
         const val CANT_REACH = "Can't reach the server."
         const val NOT_A_SONG = "What the server sent isn't a song the phone can play."
         const val NO_DECODER = "This phone has no way to play that kind of file."
+
+        /** An answer came in place of the song. */
+        const val NOT_SENT = "The server didn't send the song."
 
         /** Why a download was stopped, or not begun, for want of room. */
         const val NO_ROOM = "The phone is nearly out of space."
