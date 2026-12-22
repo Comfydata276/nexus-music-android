@@ -370,12 +370,16 @@ class JamShellTest {
         open()
         jam("steering")
         openQueue()
+        // (The queue is a sheet itself.)
+        fun sheets() = ShadowDialog.getShownDialogs().count { it.isShowing }
+        val queueAlone = sheets()
         tap(menuOf("Glasshouse"))
         waitToSee("Remove")
+        assertEquals("the menu is a sheet over it", queueAlone + 1, sheets())
         jam("watching")
         frames(1_000)
         assertFalse(sees("Remove"))
-        assertTrue("no empty menu is left standing", ShadowDialog.getShownDialogs().none { it.isShowing })
+        assertEquals("no empty menu is left standing", queueAlone, sheets())
         // One's own still has "Take back": it stays.
         jam("steering")
         tap(menuOf("Slow Signal"))

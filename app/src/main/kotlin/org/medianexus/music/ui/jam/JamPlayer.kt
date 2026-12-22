@@ -66,6 +66,9 @@ import org.medianexus.music.ui.theme.Theme
 /** What is shown is the last there was (the line is lost, or the host away). */
 internal val Jam.faded: Float get() = if (line == Line.STEADY) 1f else 0.5f
 
+/** Greyed is a look alone: it is pressed all the same, and the Jam says why it does nothing. */
+internal val Can.look: Float get() = if (this == Can.GREY) 0.45f else 1f
+
 /** The mini player: the song and artist, and below them "In a Jam · 3 people here". */
 @Composable
 internal fun JamMiniPlayer(now: JamNow, modifier: Modifier = Modifier) {

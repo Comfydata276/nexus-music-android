@@ -26,6 +26,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalResources
@@ -506,9 +507,10 @@ private fun Buttons(content: @Composable () -> Unit) {
 
 /** One entry of a menu: its icon and words, the whole row a 52dp button. */
 @Composable
-internal fun Entry(@DrawableRes icon: Int, text: String, danger: Boolean = false, onClick: () -> Unit) {
+internal fun Entry(@DrawableRes icon: Int, text: String, danger: Boolean = false, dimmed: Boolean = false, onClick: () -> Unit) {
     Row(
-        Modifier
+        // (Dimmed is a look alone: it is pressed all the same, and what it belongs to answers.)
+        (if (dimmed) Modifier.alpha(0.45f) else Modifier)
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .clickable(role = Role.Button, onClick = onClick)

@@ -116,7 +116,7 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
         keyboard?.hide()
         link.press(Press.Join(at, name))
     }
-    // Back while joining is Cancel; it does not leave the page.
+    // Back while joining, the arrow's or the phone's, is Cancel; it does not leave the page.
     BackHandler(enabled = joining) { link.press(Press.Leave) }
     val action: @Composable () -> Unit = {
         if (joining) TextButton(words[JamWord.CANCEL], { link.press(Press.Leave) })
@@ -129,7 +129,7 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val short = maxHeight < SHORT
         Column(Modifier.fillMaxSize()) {
-            TitleBar(words[JamWord.JOIN_A_JAM], onBack = ui.navigator::backPressed) {
+            TitleBar(words[JamWord.JOIN_A_JAM], onBack = { if (joining) link.press(Press.Leave) else ui.navigator.backPressed() }) {
                 if (short) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { action() }
             }
             Column(
@@ -201,6 +201,8 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
     val words = link.words
     val colors = Theme.colors
     var menu by remember { mutableStateOf<Found?>(null) }
+    // What a tap on a result is: "Play now" where that may be, else adding it.
+    val tap = jam.controls.run { if (next != Can.HIDDEN) next else add }
     Column(Modifier.fillMaxSize()) {
         // Leave is always in sight, with the keyboard up and on its side too.
         TitleBar(words[JamWord.IN_A_JAM], onBack = ui.navigator::backPressed) {
@@ -218,7 +220,7 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
             }
             item(key = "find") { FindBox(link, jam.find, jam.working, jam.room, seen) }
             items(jam.find.results.distinctBy { it.handle }, key = { it.handle.hex }) { found ->
-                FoundRow(found, link, Modifier.alpha(jam.faded), onChoose = { link.press(Press.Choose(found.handle)) }, onMenu = { menu = found })
+                FoundRow(found, link, Modifier.alpha(minOf(jam.faded, tap.look)), onChoose = { link.press(Press.Choose(found.handle)) }, onMenu = { menu = found })
             }
             item(key = "here") {
                 BasicText(
@@ -234,10 +236,10 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
         val controls = jam.controls
         JamMenu(found.title, found.artist, onClose = { menu = null }) { choose ->
             if (controls.next != Can.HIDDEN) {
-                Entry(R.drawable.ic_play_fill, words[JamWord.PLAY_NOW]) { choose { link.press(Press.Add(found.handle, When.NOW)) } }
-                Entry(R.drawable.ic_list_start, words[JamWord.PLAY_NEXT]) { choose { link.press(Press.Add(found.handle, When.NEXT)) } }
+                Entry(R.drawable.ic_play_fill, words[JamWord.PLAY_NOW], dimmed = controls.next == Can.GREY) { choose { link.press(Press.Add(found.handle, When.NOW)) } }
+                Entry(R.drawable.ic_list_start, words[JamWord.PLAY_NEXT], dimmed = controls.next == Can.GREY) { choose { link.press(Press.Add(found.handle, When.NEXT)) } }
             }
-            Entry(R.drawable.ic_list_end, words[JamWord.ADD_TO_QUEUE]) { choose { link.press(Press.Add(found.handle, When.LATER)) } }
+            Entry(R.drawable.ic_list_end, words[JamWord.ADD_TO_QUEUE], dimmed = controls.add == Can.GREY) { choose { link.press(Press.Add(found.handle, When.LATER)) } }
         }
     }
 }
@@ -333,7 +335,7 @@ private fun PersonRow(person: Person, link: JamLink, modifier: Modifier) {
 
 private fun pasted(context: android.content.Context): String? {
     val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return null
-    return clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    return clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { it.text ?: it.uri?.toString() }?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 /** The address is the machine's, for a Jam this app cannot join. With no browser, nothing. */

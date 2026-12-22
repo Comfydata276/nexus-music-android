@@ -301,7 +301,9 @@ fun HostDevicesPane(link: HostLink, signedInAs: String = "", joinAJam: Pair<Stri
         if (host == null) onClose()
         else if (chosen?.let { host.hasMusic(it) } == true) onClose()
     }
-    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.takeAim) }, signedInAs = signedInAs, joinAJam = joinAJam)
+    if (host != null) HostDevicesList(host, onChoose = { row -> chosen = row; link.choose(row, host.takeAim) }, signedInAs = signedInAs,
+        // (The list goes first: the page would open behind it.)
+        joinAJam = joinAJam?.let { (words, open) -> words to { onClose(); open() } })
 }
 
 /** The row has the music and nothing is moving: a choice of it is done. (The music left here

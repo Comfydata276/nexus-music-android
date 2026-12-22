@@ -185,7 +185,7 @@ internal fun JamQueue(now: JamNow) {
                     Modifier.weight(1f).semantics { heading() }, style = Theme.type.label.copy(color = colors.muted),
                 )
                 if (controls.clear != Can.HIDDEN) {
-                    LinkText(words[JamWord.CLEAR_QUEUE], { clearing = true }, Modifier.alpha(if (controls.clear == Can.GREY) 0.45f else 1f))
+                    LinkText(words[JamWord.CLEAR_QUEUE], { clearing = true }, Modifier.alpha(controls.clear.look))
                 }
             }
         }
@@ -193,26 +193,34 @@ internal fun JamQueue(now: JamNow) {
             val lifted = row.entry == drag.lifted
             val place = if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = dragOffset } else Modifier.animateItem(fadeOutSpec = null)
             QueueLine(
-                row, words, controls, lifted, place.alpha(jam.faded),
+                row, words, controls, jam.faded, lifted, place,
                 onPlay = { link.press(Press.Jump(row.entry)) },
                 onMenu = { menu = RowMenu(row, later = false) },
                 handle = if (controls.rows == Can.HIDDEN) null else Modifier.pointerInput(row.entry, drag) {
-                    detectDragGestures(
-                        onDragStart = {
-                            drag.start(row.entry)
-                            dragOffset = 0f
-                        },
-                        onDragEnd = {
-                            dragOffset = 0f
-                            drag.drop()?.let(link::press)
-                        },
-                        onDragCancel = {
+                    try {
+                        detectDragGestures(
+                            onDragStart = {
+                                drag.start(row.entry)
+                                dragOffset = 0f
+                            },
+                            onDragEnd = {
+                                dragOffset = 0f
+                                drag.drop()?.let(link::press)
+                            },
+                            onDragCancel = {
+                                dragOffset = 0f
+                                drag.cancel()
+                            },
+                        ) { change, amount ->
+                            change.consume()
+                            dragBy(amount.y)
+                        }
+                    } finally {
+                        // (The row left the screen under the finger, and no end of the drag is told.)
+                        if (drag.lifted == row.entry) {
                             dragOffset = 0f
                             drag.cancel()
-                        },
-                    ) { change, amount ->
-                        change.consume()
-                        dragBy(amount.y)
+                        }
                     }
                 },
             )
@@ -226,7 +234,7 @@ internal fun JamQueue(now: JamNow) {
         // Guests' songs further down: which place they have is not known, so there is no handle.
         items(jam.later.distinctBy { it.entry }, key = { "later-${it.entry.hex}" }) { row ->
             QueueLine(
-                row, words, controls, lifted = false, Modifier.alpha(jam.faded),
+                row, words, controls, jam.faded, lifted = false, Modifier,
                 onPlay = { link.press(Press.Jump(row.entry)) },
                 onMenu = { menu = RowMenu(row, later = true) },
                 handle = null,
@@ -235,15 +243,18 @@ internal fun JamQueue(now: JamNow) {
     }
 
     menu?.let { open ->
-        JamMenu(open.row.title, open.row.artist, onClose = { menu = null }) { choose ->
+        val grey = controls.rows == Can.GREY
+        // (The host can take the choosing back while it is open: another's row has nothing left then.)
+        if (controls.rows == Can.HIDDEN && open.row.takeBack == Can.HIDDEN) LaunchedEffect(Unit) { menu = null }
+        else JamMenu(open.row.title, open.row.artist, onClose = { menu = null }) { choose ->
             val entry = open.row.entry
             if (controls.rows != Can.HIDDEN) {
-                Entry(R.drawable.ic_play_fill, words[JamWord.PLAY_NOW]) { choose { link.press(Press.Jump(entry)) } }
-                if (open.later) Entry(R.drawable.ic_list_start, words[JamWord.PLAY_NEXT]) { choose { link.press(Press.Move(entry, null)) } }
+                Entry(R.drawable.ic_play_fill, words[JamWord.PLAY_NOW], dimmed = grey) { choose { link.press(Press.Jump(entry)) } }
+                if (open.later) Entry(R.drawable.ic_list_start, words[JamWord.PLAY_NEXT], dimmed = grey) { choose { link.press(Press.Move(entry, null)) } }
             }
             // One's own is taken back, never removed.
-            if (open.row.takeBack != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.TAKE_BACK]) { choose { link.press(Press.TakeBack(entry)) } }
-            else if (controls.rows != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.REMOVE]) { choose { link.press(Press.Remove(entry)) } }
+            if (open.row.takeBack != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.TAKE_BACK], dimmed = open.row.takeBack == Can.GREY) { choose { link.press(Press.TakeBack(entry)) } }
+            else if (controls.rows != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.REMOVE], dimmed = grey) { choose { link.press(Press.Remove(entry)) } }
         }
     }
     if (clearing) {
@@ -260,13 +271,16 @@ internal fun JamQueue(now: JamNow) {
  *  what there is to do with it. */
 @Composable
 private fun QueueLine(
-    row: JamRow, words: JamWords, controls: Controls, lifted: Boolean, modifier: Modifier,
+    row: JamRow, words: JamWords, controls: Controls, faded: Float, lifted: Boolean, modifier: Modifier,
     onPlay: () -> Unit, onMenu: () -> Unit, handle: Modifier?,
 ) {
     val colors = Theme.colors
     val plays = controls.rows != Can.HIDDEN
+    // (What can be done with it stands greyer than its words, unless all of it is faded already.)
+    val own = if (faded < 1f) 1f else controls.rows.look
+    val menu = if (row.takeBack == Can.YES) 1f else own
     Row(
-        modifier.fillMaxWidth().heightIn(min = 64.dp).background(if (lifted) colors.overlay else colors.panel)
+        modifier.alpha(faded).fillMaxWidth().heightIn(min = 64.dp).background(if (lifted) colors.overlay else colors.panel)
             .then(if (plays) Modifier.clickable(role = Role.Button, onClickLabel = words[JamWord.PLAY_NOW], onClick = onPlay) else Modifier)
             .semantics(mergeDescendants = true) {}
             .padding(start = Theme.dimens.pagePad, end = 4.dp),
@@ -275,11 +289,11 @@ private fun QueueLine(
     ) {
         Column(Modifier.weight(1f).padding(vertical = 8.dp)) { RowWords(row.title, row.artist, row.by, words, going = row.going) }
         if (plays || row.takeBack != Can.HIDDEN) {
-            IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, row.title), onMenu, iconSize = 20.dp)
+            IconButton(R.drawable.ic_ellipsis, stringResource(R.string.more_options_for, row.title), onMenu, Modifier.alpha(menu), iconSize = 20.dp)
         }
         if (handle != null) {
             val label = stringResource(R.string.drag_to_move, row.title)
-            Box(handle.size(Theme.dimens.touch).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+            Box(handle.alpha(own).size(Theme.dimens.touch).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
                 Icon(R.drawable.ic_grip_vertical, size = 20.dp, tint = colors.muted)
             }
         }
