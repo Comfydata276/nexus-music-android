@@ -70,7 +70,7 @@ class WaitingForServerCallersTest {
         "ui/menu/SongMenuSheet.kt" to 3,
         // One `ui.open` after the create answer: one per "Create" press (review of P39, small points).
         "ui/mixes/MixPage.kt" to 1,
-        "ui/player/NowPlaying.kt" to 4,
+        "ui/player/NowPlaying.kt" to 3, "ui/player/PlayerFrame.kt" to 1,
         // A toast's action (a tap).
         "ui/requests/Here.kt" to 1,
         "ui/requests/OutsidePages.kt" to 5,
@@ -82,12 +82,14 @@ class WaitingForServerCallersTest {
         "ui/shell/Navigator.kt" to 1,
         "ui/shell/Sheets.kt" to 1,
         "ui/shell/Shell.kt" to 10,
-        // `navigator.open(route)` in `Ui.open`.
-        "ui/shell/Ui.kt" to 1,
+        // `navigator.open` in `Ui.open` and `Ui.openJam`.
+        "ui/shell/Ui.kt" to 2,
         // Stats: Back, artist, album, playlist, genre cards, and December entry row.
         "ui/stats/StatsPage.kt" to 6,
         // December 2026: Back and row targets (artist/album/playlist/genre).
         "ui/stats/DecemberRoute.kt" to 2,
+        // The Jam's page (JAM-P1): its two Backs. (The way to it is `Ui.openJam`.)
+        "ui/jam/JamPage.kt" to 2,
     )
 
     /** A call's surroundings, as made: always a press's handler. */
@@ -148,9 +150,13 @@ class WaitingForServerCallersTest {
         assertEquals("the navigator's callers (open, Back, a tab: each says the person is waiting; add a new one here)",
             navigationCallers, count(navigation))
         val nav = File(main, "ui/shell/Navigator.kt").readText()
-        for (fn in listOf("fun open(route: Route) {", "fun select(chosen: Tab) {", "fun backPressed() {")) {
+        for (fn in listOf("fun open(route: Route, waits: Boolean = true) {", "fun select(chosen: Tab) {", "fun backPressed() {")) {
             assertTrue("$fn says the person is waiting", nav.substringAfter(fn).substringBefore("\n    }").contains("pressed()"))
         }
+        // One page alone is opened without it: a Jam's, which is not this person's server's, and which
+        // the Jam can open by itself ("Find a song").
+        val quiet = kotlinFiles().flatMap { file -> file.readLines().filter { "waits = false" in it }.map { file.relativeTo(main).path to it.substringAfterLast("navigator.").trim() } }.toList()
+        assertEquals(listOf("ui/shell/Ui.kt" to "open(Route.Jam, waits = false)"), quiet)
         assertTrue("back() by itself says nothing", !nav.substringAfter("    fun back() {").substringBefore("\n    }").contains("pressed()"))
     }
 
