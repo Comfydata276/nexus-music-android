@@ -536,6 +536,17 @@ class HostScreensTest {
         assertEquals(1, closed)
     }
 
+    /** The list goes first, or the Jam's page would open behind it. */
+    @Test
+    fun joinAJamClosesTheListAndThenOpens() {
+        val order = mutableListOf<String>()
+        val activity = show { HostDevicesPane(FakeLink(F.here), joinAJam = "Join a Jam" to { order += "opened" }) { order += "closed" } }
+        frames(500)
+        nodes(activity.window.decorView).last { "Join a Jam" in it.said && it.clickable }.click()
+        frames()
+        assertEquals(listOf("closed", "opened"), order)
+    }
+
     /** The rule the list closes by, the moving state included. */
     @Test
     fun aChoiceIsDoneOnlyOnceTheRowHasTheMusicAndNothingMoves() {

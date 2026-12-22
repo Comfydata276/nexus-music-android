@@ -364,6 +364,65 @@ class JamShellTest {
         assertEquals(listOf<Press>(Press.TakeBack(JamStandIns.id(2))), link.presses.toList())
     }
 
+    /** The host takes the choosing back with a menu open: another's row has nothing left in it. */
+    @Test
+    fun aRowsMenuClosesWhenNothingIsLeftInIt() {
+        open()
+        jam("steering")
+        openQueue()
+        tap(menuOf("Glasshouse"))
+        waitToSee("Remove")
+        jam("watching")
+        frames(1_000)
+        assertFalse(sees("Remove"))
+        assertTrue("no empty menu is left standing", ShadowDialog.getShownDialogs().none { it.isShowing })
+        // One's own still has "Take back": it stays.
+        jam("steering")
+        tap(menuOf("Slow Signal"))
+        waitToSee("Take back")
+        jam("watching")
+        frames(1_000)
+        assertTrue(sees("Take back"))
+        assertFalse(sees("Play now"))
+    }
+
+    /** The row under a finger is scrolled off the screen, and its handle with it: no end of the drag
+     *  is heard of, and the queue is not left standing as it was. */
+    @Test
+    fun aLiftedRowThatLeavesTheScreenIsLetGo() {
+        open()
+        val link = jam("steering")
+        val on = JamStandIns.on
+        val many = (100 until 160).map { Row(JamStandIns.id(it), "Song $it", "Fable", null) }
+        show(on.copy(queue = many, later = emptyList()))
+        openQueue()
+        val label = app.getString(org.medianexus.music.R.string.drag_to_move, "Song 101")
+        val handle = waitFor("the handle") { nodes().lastOrNull { label in it.says } }
+        val root = (handle.root as ViewRootForTest).view
+        // (The handle's words are the row's to a screen reader: the handle itself is at its end.)
+        val at = handle.boundsInRoot.let { androidx.compose.ui.geometry.Offset(it.right - 28f, it.center.y) }
+        val began = android.os.SystemClock.uptimeMillis()
+        fun finger(action: Int, dy: Float) {
+            val event = android.view.MotionEvent.obtain(began, android.os.SystemClock.uptimeMillis(), action, at.x, at.y + dy, 0)
+            root.dispatchTouchEvent(event)
+            event.recycle()
+            frames(50)
+        }
+        finger(android.view.MotionEvent.ACTION_DOWN, 0f)
+        for (dy in listOf(10f, 30f, 60f, 80f)) finger(android.view.MotionEvent.ACTION_MOVE, dy)
+        // It is lifted: what the Jam says is held.
+        show(on.copy(queue = many.drop(5), later = emptyList()))
+        assertTrue("the drag is on", sees("Song 101"))
+        nodes().last { it.config.getOrNull(SemanticsActions.ScrollBy) != null }.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 2_500f)
+        frames(1_000)
+        assertFalse("scrolled away", sees("Song 101"))
+        show(on.copy(queue = listOf(Row(JamStandIns.id(200), "Tin Roof", "Ada Quill", null)), later = emptyList(), more = 0))
+        frames(500)
+        assertTrue(sees("Tin Roof"))
+        assertEquals(emptyList<String>(), labels().filter { it.startsWith("Song 1") })
+        assertEquals("nothing was asked for", emptyList<Press>(), link.presses.toList())
+    }
+
     @Test
     fun theQueueOfAStationAndWithNothingWaiting() {
         open()
@@ -430,6 +489,49 @@ class JamShellTest {
         tap("Join a Jam")
         assertFalse("the list closes", open)
         assertEquals(org.medianexus.music.ui.shell.Route.Jam, ui.navigator.visible.last().route)
+    }
+
+    /** The arrow and the phone's own Back are Cancel while joining: nobody walks away from a join
+     *  that then goes on without them. With nothing on its way they leave the page. */
+    @Test
+    fun bothWaysBackCancelAJoinAndStayOnThePage() {
+        val controller = open()
+        val link = jam("door")
+        openJoinPage()
+        val back = app.getString(org.medianexus.music.R.string.back)
+        for ((what, press) in listOf<Pair<String, () -> Unit>>(
+            "the arrow" to { tap(back) },
+            "the phone's Back" to { controller.get().onBackPressedDispatcher.onBackPressed(); frames() },
+        )) {
+            jam("joining")
+            waitToSee("Joining…")
+            link.presses.clear()
+            press()
+            assertEquals(what, listOf<Press>(Press.Leave), link.presses.toList())
+            waitFor("$what: the page, ready to join") { button("Join") }
+        }
+        link.presses.clear()
+        tap(back)
+        assertFalse("the page is left", sees("Jam link"))
+        assertEquals(emptyList<Press>(), link.presses.toList())
+    }
+
+    /** A link copied as text, or as an address (a browser's Share, some chats). */
+    @Test
+    fun pasteTakesALinkCopiedEitherWay() {
+        open()
+        jam("door")
+        openJoinPage()
+        val clipboard = app.getSystemService(android.content.ClipboardManager::class.java)
+        val address = "https://jam.example.org/jam/made-up"
+        for ((n, clip) in listOf(
+            android.content.ClipData.newPlainText("", " $address-1 "),
+            android.content.ClipData.newRawUri("", android.net.Uri.parse("$address-2")),
+        ).withIndex()) {
+            clipboard.setPrimaryClip(clip)
+            tap("Paste")
+            assertEquals("$address-${n + 1}", holds("Jam link"))
+        }
     }
 
     @Test
