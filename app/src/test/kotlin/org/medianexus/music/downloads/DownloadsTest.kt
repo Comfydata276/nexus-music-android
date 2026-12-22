@@ -200,6 +200,9 @@ class DownloadsTest {
             clock += millis
             return called.count == 0L
         }
+
+        /** Time that goes by while a request is out. */
+        @Synchronized fun pass(millis: Long) { clock += millis }
     }
 
     private val paced = StandInPacing()
@@ -4116,10 +4119,11 @@ class DownloadsTest {
     }
 
     /** Downloads are converted (128 kbps), and what arrives runs as long as there is of it: ten
-     *  seconds for the whole 200,000 bytes. */
-    private fun converting() {
+     *  seconds for the whole 200,000 bytes. `cut`: it stops inside one of the MP3's frames, as a
+     *  conversion that was broken off does (one that was finished ends with a whole frame). */
+    private fun converting(cut: Boolean = false) {
         settings.value = settings.value.copy(downloadQuality = 128)
-        check = AudioCheck { file, _, _ -> Inspected("mp3", true, file.length() * 50) }
+        check = AudioCheck { file, _, _ -> Inspected("mp3", true, file.length() * 50, partial = cut && file.length() < 200_000) }
     }
 
     @Test
@@ -4167,7 +4171,7 @@ class DownloadsTest {
     fun aConversionCutShortTheSameWayEachTimeIsNotKeptAsADownload() {
         // The server's disk is nearly full: every conversion stops at the same byte and its
         // answer comes to a clean end. Four of the song's ten seconds, never the song.
-        converting()
+        converting(cut = true)
         val engine = pacedEngine()
         answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000) else null }
         run { engine.download(listOf(song("s1"))) }
@@ -4187,7 +4191,7 @@ class DownloadsTest {
     @Test
     fun aConversionCutShortDifferentlyEachTimeIsTriedAgainByTheApp() {
         // The converter dies somewhere else each time.
-        converting()
+        converting(cut = true)
         val engine = pacedEngine()
         val n = java.util.concurrent.atomic.AtomicInteger()
         answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= Downloads.VERIFY_TRIES) conversion("s1", 100_000 - n.get() * 5_000) else null }
@@ -4215,6 +4219,116 @@ class DownloadsTest {
         assertEquals("The download was cut short.", catalogue.entry("s1")!!.flaw)
         assertEquals(2, triesAt("s1").size)
         assertEquals("no wait", emptyList<Long>(), paced.waits.toList())
+    }
+
+    @Test
+    fun aSongTheLibraryTimesWronglyIsKeptThoughTheServerNeverSaysALength() {
+        // The server keeps no conversions, so it makes the song afresh each time and never says
+        // how long it is. The song is whole (it ends with a whole frame) and runs four seconds
+        // where the library says ten: the same bytes twice are all there is.
+        converting()
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000) else null }
+        run { engine.download(listOf(song("s1"))) }
+        ended(engine)
+        assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
+        assertEquals("The download was cut short.", catalogue.entry("s1")!!.flaw)
+        assertEquals(2, triesAt("s1").size)
+    }
+
+    @Test
+    fun whatIsWrittenDownOfASongThatFailedDoesNotSayTheServerWasOutOfReach() {
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") conversionFailed() else null }
+        run { engine.download(listOf(song("s1"))) }
+        ended(engine)
+        until("said in Diagnostics") { engineNotes.any { "downloads: one failed (" in it } }
+        assertTrue("$engineNotes", engineNotes.none { "out of reach" in it })
+        assertTrue("$engineNotes", "downloads: one failed (the app tries it again by itself)" in engineNotes)
+    }
+
+    // ---- A long list, and a server that can make none of it.
+
+    private fun songs(range: IntRange) = range.map { song("s$it") }
+    private fun List<Song>.tries() = map { triesAt(it.id).size }
+
+    @Test
+    fun aLongListOnAServerThatCanMakeNoneOfItEndsSoonAndComesByItselfLater() {
+        converting()
+        val engine = pacedEngine()
+        answerFor = { _, _ -> conversionFailed() }
+        val list = songs(1..30)
+        run { engine.download(list) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 30 }
+        // Three songs are given all their tries (a fourth may be under way beside the third).
+        // Each of the others is asked for once: the server may be able to make some of them.
+        assertEquals("tries: ${list.tries()}", listOf(6, 6, 6), list.tries().take(3))
+        assertTrue("tries: ${list.tries()}", list.tries()[3] in 1..6)
+        assertEquals("tries: ${list.tries()}", List(26) { 1 }, list.tries().drop(4))
+        assertEquals(30, engine.state.value.batchFailed)
+        assertTrue(engine.state.value.failed.all { it.reason == "The server didn't send the song." })
+        assertTrue("the app tries them again by itself", catalogue.state.value.failed.values.all { it.network })
+        answerFor = { _, _ -> null }
+        run { engine.retryFailed(onlyNetwork = true) }
+        until("came by themselves") { list.all { catalogue.has(it.id) } && !engine.state.value.batchInProgress }
+    }
+
+    @Test
+    fun whenEvenOneTryIsSlowTheRestOfTheListIsNotAskedFor() {
+        // The server takes the request and says nothing for a long time, song after song.
+        converting()
+        val engine = pacedEngine()
+        answerFor = { _, _ -> paced.pass(30_000); busy() }
+        val list = songs(1..30)
+        run { engine.download(list) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 30 }
+        assertTrue("tries: ${list.tries()}", list.tries().drop(6).all { it == 0 })
+        assertTrue("the app tries them again by itself", catalogue.state.value.failed.values.all { it.network })
+        assertTrue(engine.state.value.failed.drop(6).all { it.reason == "The server didn't send the song." })
+        // Asked again (by the app at its next start, or by hand): it begins afresh.
+        answerFor = { _, _ -> null }
+        run { engine.retryFailed(onlyNetwork = true) }
+        until("came by themselves") { list.all { catalogue.has(it.id) } && !engine.state.value.batchInProgress }
+    }
+
+    @Test
+    fun aLostAlbumAtTheHeadOfAListDoesNotKeepTheRestFromArriving() {
+        // Its folder is away; every other song in the list is there.
+        converting()
+        val engine = pacedEngine()
+        val lost = songs(1..12)
+        val there = songs(13..24)
+        answerFor = { id, _ -> if (lost.any { it.id == id }) conversionFailed() else null }
+        run { engine.download(lost + there) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 12 }
+        assertTrue(there.all { catalogue.has(it.id) })
+        assertEquals("tries: ${there.tries()}", List(12) { 1 }, there.tries())
+    }
+
+    @Test
+    fun brokenSongsAmongHealthyOnesEachGetAllTheirTries() {
+        converting()
+        val engine = pacedEngine()
+        val broken = setOf("s1", "s4", "s7", "s10")
+        answerFor = { id, _ -> if (id in broken) conversionFailed() else null }
+        val list = songs(1..12)
+        run { engine.download(list) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 4 }
+        for (song in list) assertEquals(song.id, if (song.id in broken) 6 else 1, triesAt(song.id).size)
+    }
+
+    @Test
+    fun conversionsBrokenOffOneAfterAnotherAreNotEachFetchedThreeTimes() {
+        converting(cut = true)
+        val engine = pacedEngine()
+        answerFor = { id, _ -> conversion(id, 80_000) }
+        val list = songs(1..12)
+        run { engine.download(list) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 12 }
+        assertEquals("tries: ${list.tries()}", listOf(3, 3, 3), list.tries().take(3))
+        assertEquals("tries: ${list.tries()}", List(8) { 1 }, list.tries().drop(4))
+        assertTrue(engine.state.value.failed.all { it.reason == "The download was cut short." })
+        assertTrue(catalogue.state.value.failed.values.all { it.network })
     }
 
     @Test
