@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -205,6 +206,7 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
         TitleBar(words[JamWord.IN_A_JAM], onBack = ui.navigator::backPressed) {
             TextButton(words[JamWord.LEAVE], { link.press(Press.Leave) })
         }
+        // (With the line lost or the host away, who is here and what was found are the last there was.)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "me") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -216,7 +218,7 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
             }
             item(key = "find") { FindBox(link, jam.find, jam.working, jam.room, seen) }
             items(jam.find.results.distinctBy { it.handle }, key = { it.handle.hex }) { found ->
-                FoundRow(found, link, onChoose = { link.press(Press.Choose(found.handle)) }, onMenu = { menu = found })
+                FoundRow(found, link, Modifier.alpha(jam.faded), onChoose = { link.press(Press.Choose(found.handle)) }, onMenu = { menu = found })
             }
             item(key = "here") {
                 BasicText(
@@ -225,7 +227,7 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
                     style = Theme.type.section.copy(color = colors.text),
                 )
             }
-            items(jam.people) { person -> PersonRow(person, link) }
+            items(jam.people) { person -> PersonRow(person, link, Modifier.alpha(jam.faded)) }
         }
     }
     menu?.let { found ->
@@ -283,12 +285,12 @@ private fun FindBox(link: JamLink, find: Find, working: String, room: String, se
 
 /** A song the host has. A tap plays it now or adds it, as the Jam has it (`Choose`). */
 @Composable
-private fun FoundRow(found: Found, link: JamLink, onChoose: () -> Unit, onMenu: () -> Unit) {
+private fun FoundRow(found: Found, link: JamLink, modifier: Modifier, onChoose: () -> Unit, onMenu: () -> Unit) {
     val colors = Theme.colors
     val words = link.words
     val waits = found.stands == Stands.ADDING
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 60.dp)
+        modifier.fillMaxWidth().heightIn(min = 60.dp)
             .clickable(enabled = !waits, role = Role.Button, onClick = onChoose)
             .padding(start = Theme.dimens.pagePad, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -308,11 +310,11 @@ private fun FoundRow(found: Found, link: JamLink, onChoose: () -> Unit, onMenu: 
 }
 
 @Composable
-private fun PersonRow(person: Person, link: JamLink) {
+private fun PersonRow(person: Person, link: JamLink, modifier: Modifier) {
     val words = link.words
     val style = Theme.type.body.copy(color = Theme.colors.text)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = Theme.dimens.pagePad),
+        modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = Theme.dimens.pagePad),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when (person) {
