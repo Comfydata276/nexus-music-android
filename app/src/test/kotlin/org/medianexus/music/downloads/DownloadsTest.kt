@@ -4142,7 +4142,7 @@ class DownloadsTest {
         val n = java.util.concurrent.atomic.AtomicInteger()
         answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= 3) conversionFailed() else null }
         run { engine.download(listOf(song("s1"))) }
-        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        ended(engine)
         assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
         assertEquals(4, triesAt("s1").size)
         assertEquals(listOf(2_000L, 6_000L), paced.waits.toList())
@@ -4159,6 +4159,9 @@ class DownloadsTest {
         assertFalse(catalogue.state.value.failed.getValue("s1").network)
     }
 
+    /** Nothing under way, and how `s1` ended is on the page (it is written down first). */
+    private fun ended(engine: Downloads) = until("s1 ended") { !engine.state.value.batchInProgress && (catalogue.has("s1") || engine.state.value.failed.isNotEmpty()) }
+
     @Test
     fun aConversionCutShortTheSameWayEachTimeIsNotKeptAsADownload() {
         // The server's disk is nearly full: every conversion stops at the same byte and its
@@ -4167,27 +4170,34 @@ class DownloadsTest {
         val engine = pacedEngine()
         answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000) else null }
         run { engine.download(listOf(song("s1"))) }
-        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        ended(engine)
         assertFalse("kept as a download: ${catalogue.entry("s1")}", catalogue.has("s1"))
         assertEquals("The download was cut short.", engine.state.value.failed.single().reason)
-        assertEquals(6, triesAt("s1").size)
-        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L), paced.waits.toList())
-        assertTrue("tried again when the app next starts", catalogue.state.value.failed.getValue("s1").network)
+        assertEquals(Downloads.VERIFY_TRIES, triesAt("s1").size)
         assertTrue(catalogue.dir.listFiles()!!.none { it.name.startsWith("s1") })
+        // Room made at the server: the app's own next try brings it, with nobody pressing Retry.
+        answerFor = { _, _ -> null }
+        run { engine.retryFailed(onlyNetwork = true) }
+        until("came by itself") { catalogue.has("s1") && !engine.state.value.batchInProgress }
+        assertEquals("", catalogue.entry("s1")!!.flaw)
+        assertEquals(200_000L, catalogue.entry("s1")!!.bytes)
     }
 
     @Test
-    fun conversionsCutShortDifferentlyArePacedAndTheWholeOneIsKept() {
+    fun aConversionCutShortDifferentlyEachTimeIsTriedAgainByTheApp() {
+        // The converter dies somewhere else each time.
         converting()
         val engine = pacedEngine()
         val n = java.util.concurrent.atomic.AtomicInteger()
-        answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= 4) conversion("s1", 100_000 - n.get() * 5_000) else null }
+        answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= Downloads.VERIFY_TRIES) conversion("s1", 100_000 - n.get() * 5_000) else null }
         run { engine.download(listOf(song("s1"))) }
-        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
-        assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
-        assertEquals("", catalogue.entry("s1")!!.flaw)
+        ended(engine)
+        assertFalse(catalogue.has("s1"))
+        assertEquals("The download was cut short.", engine.state.value.failed.single().reason)
+        assertTrue("the app tries it again by itself", catalogue.state.value.failed.getValue("s1").network)
+        run { engine.retryFailed(onlyNetwork = true) }
+        until("came by itself") { catalogue.has("s1") && !engine.state.value.batchInProgress }
         assertEquals(200_000L, catalogue.entry("s1")!!.bytes)
-        assertEquals(listOf(2_000L, 6_000L, 20_000L), paced.waits.toList())
     }
 
     @Test
@@ -4199,7 +4209,7 @@ class DownloadsTest {
         val n = java.util.concurrent.atomic.AtomicInteger()
         answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000, cached = n.incrementAndGet() > 1) else null }
         run { engine.download(listOf(song("s1"))) }
-        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        ended(engine)
         assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
         assertEquals("The download was cut short.", catalogue.entry("s1")!!.flaw)
         assertEquals(2, triesAt("s1").size)
