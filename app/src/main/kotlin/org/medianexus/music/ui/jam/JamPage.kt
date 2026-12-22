@@ -333,9 +333,10 @@ private fun PersonRow(person: Person, link: JamLink, modifier: Modifier) {
     }
 }
 
+/** A link copied as text or as an address. A copied picture or file is an address too, and no link. */
 private fun pasted(context: android.content.Context): String? {
     val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return null
-    return clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { it.text ?: it.uri?.toString() }?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    return clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { it.text ?: it.uri?.takeIf { uri -> uri.scheme.equals("https", ignoreCase = true) } }?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 /** The address is the machine's, for a Jam this app cannot join. With no browser, nothing. */

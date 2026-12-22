@@ -51,6 +51,7 @@ import org.medianexus.music.R
 import org.medianexus.music.jam.By
 import org.medianexus.music.jam.Can
 import org.medianexus.music.jam.Controls
+import org.medianexus.music.jam.Jam
 import org.medianexus.music.jam.JamWord
 import org.medianexus.music.jam.JamWords
 import org.medianexus.music.jam.Press
@@ -122,6 +123,12 @@ internal class JamDrag {
 /** The menu of a row, and the row as it was when it was opened: its entry is kept for as long as
  *  the menu is, and core answers for one that has gone meanwhile. */
 private data class RowMenu(val row: JamRow, val later: Boolean)
+
+/** [row] as the Jam has it now, for a menu that stands open meanwhile; as it was once it has gone. */
+internal fun Jam.asItStands(row: JamRow): JamRow = (queue + later).firstOrNull { it.entry == row.entry } ?: row
+
+/** How a row's menu button looks: greyed where all there is in the menu is. */
+internal fun JamRow.menuLook(rows: Can): Float = if (rows == Can.YES || takeBack == Can.YES) 1f else Can.GREY.look
 
 /**
  * The Jam's queue, in the sheet the own queue has: what plays, whose request it was, what comes
@@ -244,8 +251,9 @@ internal fun JamQueue(now: JamNow) {
 
     menu?.let { open ->
         val grey = controls.rows == Can.GREY
+        val takeBack = jam.asItStands(open.row).takeBack
         // (The host can take the choosing back while it is open: another's row has nothing left then.)
-        if (controls.rows == Can.HIDDEN && open.row.takeBack == Can.HIDDEN) LaunchedEffect(Unit) { menu = null }
+        if (controls.rows == Can.HIDDEN && takeBack == Can.HIDDEN) LaunchedEffect(Unit) { menu = null }
         else JamMenu(open.row.title, open.row.artist, onClose = { menu = null }) { choose ->
             val entry = open.row.entry
             if (controls.rows != Can.HIDDEN) {
@@ -253,7 +261,7 @@ internal fun JamQueue(now: JamNow) {
                 if (open.later) Entry(R.drawable.ic_list_start, words[JamWord.PLAY_NEXT], dimmed = grey) { choose { link.press(Press.Move(entry, null)) } }
             }
             // One's own is taken back, never removed.
-            if (open.row.takeBack != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.TAKE_BACK], dimmed = open.row.takeBack == Can.GREY) { choose { link.press(Press.TakeBack(entry)) } }
+            if (takeBack != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.TAKE_BACK], dimmed = takeBack == Can.GREY) { choose { link.press(Press.TakeBack(entry)) } }
             else if (controls.rows != Can.HIDDEN) Entry(R.drawable.ic_x, words[JamWord.REMOVE], dimmed = grey) { choose { link.press(Press.Remove(entry)) } }
         }
     }
@@ -278,7 +286,7 @@ private fun QueueLine(
     val plays = controls.rows != Can.HIDDEN
     // (What can be done with it stands greyer than its words, unless all of it is faded already.)
     val own = if (faded < 1f) 1f else controls.rows.look
-    val menu = if (row.takeBack == Can.YES) 1f else own
+    val menu = if (faded < 1f) 1f else row.menuLook(controls.rows)
     Row(
         modifier.alpha(faded).fillMaxWidth().heightIn(min = 64.dp).background(if (lifted) colors.overlay else colors.panel)
             .then(if (plays) Modifier.clickable(role = Role.Button, onClickLabel = words[JamWord.PLAY_NOW], onClick = onPlay) else Modifier)

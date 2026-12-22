@@ -122,6 +122,13 @@ object JamStandIns {
         controls = steering.copy(clear = Can.HIDDEN), find = Find(),
     )
 
+    /** 8. As many of one's own as may wait, one being taken back, and the rows not to be touched: grey, on a steady line. */
+    val full = on.copy(
+        controls = steering.copy(clear = Can.GREY, rows = Can.GREY, add = Can.GREY, next = Can.GREY),
+        queue = listOf(on.queue[0].copy(takeBack = Can.GREY, going = true)) + on.queue.drop(1),
+        room = long.room,
+    )
+
     val door = Shown(door = Door(name = "Wren"))
     val joining = Shown(Stage.JOINING, door = Door(link = "https://jam.example.org/jam/made-up", name = "Wren"))
     /** After Cancel, or having left: the door again, the boxes as they were. */
@@ -131,7 +138,7 @@ object JamStandIns {
 
     private val all: Map<String, Shown> = linkedMapOf(
         "steering" to inJam(on), "watching" to inJam(offJam), "waiting" to inJam(waiting),
-        "station" to inJam(station), "reconnecting" to inJam(reconnecting), "long" to inJam(long), "empty" to inJam(empty),
+        "station" to inJam(station), "reconnecting" to inJam(reconnecting), "long" to inJam(long), "empty" to inJam(empty), "full" to inJam(full),
         "door" to door, "joining" to joining,
         "refused" to Shown(door = joining.door.copy(
             linkWrong = "That isn't a Jam link.", nameWrong = "That name can't be used here. Pick another.",

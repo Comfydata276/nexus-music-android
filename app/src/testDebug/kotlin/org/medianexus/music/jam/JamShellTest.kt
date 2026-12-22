@@ -536,6 +536,10 @@ class JamShellTest {
             tap("Paste")
             assertEquals("$address-${n + 1}", holds("Jam link"))
         }
+        // A copied picture is an address as well, and no link: the box stays as it was.
+        clipboard.setPrimaryClip(android.content.ClipData.newRawUri("", android.net.Uri.parse("content://media/picker/7")))
+        tap("Paste")
+        assertEquals("$address-2", holds("Jam link"))
     }
 
     @Test
