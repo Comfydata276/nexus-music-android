@@ -4068,6 +4068,34 @@ class DownloadsTest {
     }
 
     @Test
+    fun aSongThatFailsAgainQuietlyStillMovesDownloadingNOfM() {
+        // Listed as failed when the app last ran, still broken, and tried again by the app as
+        // it starts; meanwhile the person asks for two more, so the batch is of three.
+        catalogue.failed(Failed(song("s1"), "The server couldn't send it (HTTP 503).", network = true))
+        val asking = CountDownLatch(1)
+        answerFor = { id, _ -> if (id == "s1") { asking.await(HELD_MINUTES, TimeUnit.MINUTES); busy() } else null }
+        val engine = pacedEngine()
+        until("tried again at the start") { triesAt("s1").isNotEmpty() }
+        val last = gate("s3")
+        run { engine.download(listOf(song("s2"), song("s3"))) }
+        asking.countDown()
+        reached(last)
+        until("one came, one failed again") { catalogue.has("s2") && engine.state.value.failed.isNotEmpty() && engine.state.value.active.size == 1 }
+        val state = engine.state.value
+        assertEquals(3, state.batchTotal)
+        // Two of the three are done with, and the third is arriving: "Downloading 3 of 3".
+        assertEquals("Downloading N of M", 3, state.at)
+        assertTrue("the bar: ${state.progress}", state.progress >= 2f / 3)
+        // It is still not said again when the batch ends.
+        assertEquals(0, state.batchFailed)
+        last.letThrough()
+        until("all done with") { !engine.state.value.busy && catalogue.has("s3") }
+        assertEquals(2, engine.state.value.batchDone)
+        assertEquals(0, engine.state.value.batchFailed)
+        assertEquals(1f, engine.state.value.progress)
+    }
+
+    @Test
     fun aFailedSongOfAListOpenedAgainIsTriedQuietlyAndASongItGainedIsSaid() {
         // An album downloaded whole, one of its songs broken at the server: it fails six times
         // while the server answers, and is said (the person's own batch).
