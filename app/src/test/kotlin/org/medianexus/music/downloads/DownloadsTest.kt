@@ -4095,6 +4095,117 @@ class DownloadsTest {
         assertEquals(1f, engine.state.value.progress)
     }
 
+    // ---- The server is there and cannot make the song now (its converter fails, its disk is
+    // ---- full, its music folder is away). What a real Navidrome (0.64.2, 0.65.0) answers then:
+    // ---- HTTP 200 with its own error, or a conversion that comes to a clean end too soon.
+
+    /** Navidrome's error in place of a song. Code 0 is trouble of the server's own; 70 is
+     *  "there is no such song". */
+    private fun navidromeSays(code: Int, message: String): MockResponse = MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").setHeader("Accept-Ranges", "none")
+        .body("""{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","serverVersion":"0.65.0 (b2debbb3)","openSubsonic":true,"error":{"code":$code,"message":"$message"}}}""").build()
+
+    private fun conversionFailed() = navidromeSays(0, "Internal Server Error: sending transcoded file: copying data to cache: write /data/cache/transcoding/cd/6e/cd6e: no space left on device")
+
+    /** A conversion as the server makes it, `bytes` of it: no length is said of one it is
+     *  still making (`cached`: one it finished and kept, whose length it says). */
+    private fun conversion(id: String, bytes: Int, cached: Boolean = false): MockResponse {
+        val body = Buffer().write(files.getValue(id), 0, bytes)
+        val answer = MockResponse.Builder().code(200).setHeader("Content-Type", "audio/mpeg")
+        return if (cached) answer.setHeader("Accept-Ranges", "bytes").body(body).build() else answer.setHeader("Accept-Ranges", "none").chunkedBody(body, 8192).build()
+    }
+
+    /** Downloads are converted (128 kbps), and what arrives runs as long as there is of it: ten
+     *  seconds for the whole 200,000 bytes. */
+    private fun converting() {
+        settings.value = settings.value.copy(downloadQuality = 128)
+        check = AudioCheck { file, _, _ -> Inspected("mp3", true, file.length() * 50) }
+    }
+
+    @Test
+    fun aConversionTheServerCannotMakeIsPacedAndEndsAfterSix() {
+        converting()
+        val failed = endsAfterSixPaced { conversionFailed() }
+        assertEquals("The server didn't send the song.", failed.reason)
+    }
+
+    @Test
+    fun aFileTheServerCannotReadIsPacedAndEndsAfterSix() {
+        // Not a conversion: its music folder is away (a drive that dropped off).
+        val failed = endsAfterSixPaced { navidromeSays(0, "Internal Server Error: open /music/one.flac: no such file or directory") }
+        assertEquals("The server didn't send the song.", failed.reason)
+    }
+
+    @Test
+    fun aConversionTheServerCanMakeAgainArrivesByItself() {
+        converting()
+        val engine = pacedEngine()
+        val n = java.util.concurrent.atomic.AtomicInteger()
+        answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= 3) conversionFailed() else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
+        assertEquals(4, triesAt("s1").size)
+        assertEquals(listOf(2_000L, 6_000L), paced.waits.toList())
+    }
+
+    @Test
+    fun aSongTheServerNoLongerHasIsFailedAtOnceAndNotTriedAgainByItself() {
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") navidromeSays(70, "data not found") else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("failed") { engine.state.value.failed.isNotEmpty() && !engine.state.value.busy }
+        assertEquals(1, triesAt("s1").size)
+        assertEquals("The server didn't send the song.", engine.state.value.failed.single().reason)
+        assertFalse(catalogue.state.value.failed.getValue("s1").network)
+    }
+
+    @Test
+    fun aConversionCutShortTheSameWayEachTimeIsNotKeptAsADownload() {
+        // The server's disk is nearly full: every conversion stops at the same byte and its
+        // answer comes to a clean end. Four of the song's ten seconds, never the song.
+        converting()
+        val engine = pacedEngine()
+        answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000) else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        assertFalse("kept as a download: ${catalogue.entry("s1")}", catalogue.has("s1"))
+        assertEquals("The download was cut short.", engine.state.value.failed.single().reason)
+        assertEquals(6, triesAt("s1").size)
+        assertEquals(listOf(2_000L, 6_000L, 20_000L, 40_000L), paced.waits.toList())
+        assertTrue("tried again when the app next starts", catalogue.state.value.failed.getValue("s1").network)
+        assertTrue(catalogue.dir.listFiles()!!.none { it.name.startsWith("s1") })
+    }
+
+    @Test
+    fun conversionsCutShortDifferentlyArePacedAndTheWholeOneIsKept() {
+        converting()
+        val engine = pacedEngine()
+        val n = java.util.concurrent.atomic.AtomicInteger()
+        answerFor = { id, _ -> if (id == "s1" && n.incrementAndGet() <= 4) conversion("s1", 100_000 - n.get() * 5_000) else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
+        assertEquals("", catalogue.entry("s1")!!.flaw)
+        assertEquals(200_000L, catalogue.entry("s1")!!.bytes)
+        assertEquals(listOf(2_000L, 6_000L, 20_000L), paced.waits.toList())
+    }
+
+    @Test
+    fun aConversionTheServerFinishedAndStillRunsShortIsKeptAsTheServersOwn() {
+        // The song itself runs shorter than the library says: the server makes the whole
+        // conversion, keeps it, and says its length the second time. That is all there is.
+        converting()
+        val engine = pacedEngine()
+        val n = java.util.concurrent.atomic.AtomicInteger()
+        answerFor = { id, _ -> if (id == "s1") conversion("s1", 80_000, cached = n.incrementAndGet() > 1) else null }
+        run { engine.download(listOf(song("s1"))) }
+        until("settled") { !engine.state.value.busy && triesAt("s1").isNotEmpty() }
+        assertTrue("${engine.state.value.failed}", catalogue.has("s1"))
+        assertEquals("The download was cut short.", catalogue.entry("s1")!!.flaw)
+        assertEquals(2, triesAt("s1").size)
+        assertEquals("no wait", emptyList<Long>(), paced.waits.toList())
+    }
+
     @Test
     fun aFailedSongOfAListOpenedAgainIsTriedQuietlyAndASongItGainedIsSaid() {
         // An album downloaded whole, one of its songs broken at the server: it fails six times
