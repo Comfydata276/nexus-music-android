@@ -4288,7 +4288,7 @@ class DownloadsTest {
     }
 
     @Test
-    fun whenEvenOneTryIsSlowTheRestOfTheListIsNotAskedFor() {
+    fun howeverSlowlyTheServerFailsEachOfTheRestIsAskedForOnce() {
         // The server takes the request and says nothing for a long time, song after song.
         converting()
         val engine = pacedEngine()
@@ -4296,29 +4296,34 @@ class DownloadsTest {
         val list = songs(1..30)
         run { engine.download(list) }
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 30 }
-        assertTrue("tries: ${list.tries()}", list.tries().drop(6).all { it == 0 })
+        threeWithAllTheirTriesAndTheRestOnce(list, all = 6)
         assertTrue("the app tries them again by itself", catalogue.state.value.failed.values.all { it.network })
-        val unasked = engine.state.value.failed.filter { triesAt(it.song.id).isEmpty() }
-        assertTrue("$unasked", unasked.size >= 24 && unasked.all { it.reason == "The server didn't send the song." })
         // Asked again (by the app at its next start, or by hand): it begins afresh.
         answerFor = { _, _ -> null }
         run { engine.retryFailed(onlyNetwork = true) }
         until("came by themselves") { list.all { catalogue.has(it.id) } && !engine.state.value.batchInProgress }
     }
 
-    @Test
-    fun aLostAlbumAtTheHeadOfAListDoesNotKeepTheRestFromArriving() {
-        // Its folder is away; every other song in the list is there.
+    /** An album that is away at the head of a list, each try at it out for `slow` ms; every
+     *  other song is there. They arrive in the same round, each asked for once. */
+    private fun aLostAlbumAtTheHead(slow: Long) {
         converting()
         val engine = pacedEngine()
         val lost = songs(1..12)
         val there = songs(13..24)
-        answerFor = { id, _ -> if (lost.any { it.id == id }) conversionFailed() else null }
+        answerFor = { id, _ -> if (lost.any { it.id == id }) { paced.pass(slow); conversionFailed() } else null }
         run { engine.download(lost + there) }
-        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 12 }
-        assertTrue(there.all { catalogue.has(it.id) })
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size + there.count { catalogue.has(it.id) } >= 24 }
+        assertEquals("not on the phone", emptyList<String>(), there.map { it.id }.filterNot(catalogue::has))
         assertEquals("tries: ${there.tries()}", List(12) { 1 }, there.tries())
+        assertEquals(12, engine.state.value.failed.size)
     }
+
+    @Test
+    fun aLostAlbumAtTheHeadOfAListDoesNotKeepTheRestFromArriving() = aLostAlbumAtTheHead(slow = 0)
+
+    @Test
+    fun aLostAlbumThatIsSlowToFailDoesNotKeepTheRestFromArrivingEither() = aLostAlbumAtTheHead(slow = 30_000)
 
     @Test
     fun brokenSongsAmongHealthyOnesEachGetAllTheirTries() {
