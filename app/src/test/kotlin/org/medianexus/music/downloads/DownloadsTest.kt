@@ -4097,7 +4097,8 @@ class DownloadsTest {
 
     // ---- The server is there and cannot make the song now (its converter fails, its disk is
     // ---- full, its music folder is away). What a real Navidrome (0.64.2, 0.65.0) answers then:
-    // ---- HTTP 200 with its own error, or a conversion that comes to a clean end too soon.
+    // ---- HTTP 200 with its own error, or a conversion cut short, which a proxy that asks it by
+    // ---- HTTP/1.0 (Nginx Proxy Manager's own setting) passes on as an ordinary end.
 
     /** Navidrome's error in place of a song. Code 0 is trouble of the server's own; 70 is
      *  "there is no such song". */

@@ -497,9 +497,10 @@ class SongFetch(
             val fault = e.flawed?.fault
             val now = if (fault != null) runCatching { Flawed(arrived.bytes, digest(part), fault) }.getOrNull() else null
             // **A conversion whose length wasn't said is one the server was still making**: if
-            // it isn't the song, whole, the making of it stopped (the converter failed, the
-            // disk filled, at the same byte each time), and the server's copy has no flaw that
-            // could be kept. It is trouble that may pass, tried again by the app itself later.
+            // it isn't the song, whole, the making of it stopped (the converter failed, the disk
+            // filled; sometimes at the same byte twice). A proxy that asks the server by
+            // HTTP/1.0 passes that on as an ordinary end. There is no finished copy at the
+            // server to have a flaw: it is trouble that may pass, tried again by the app later.
             // (One the server finished it keeps, and says the length of when next asked.)
             val unfinished = form.converted && arrived.said <= 0
             if (now != null && now == before && !unfinished) {
