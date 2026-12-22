@@ -4249,6 +4249,13 @@ class DownloadsTest {
 
     // ---- A long list, and a server that can make none of it.
 
+    /** Waits (on the server's thread) until `count` songs are listed as failed; whether they are. */
+    private fun giveUp(count: Int): Boolean {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (catalogue.state.value.failed.size < count && System.nanoTime() < end) Thread.sleep(5)
+        return catalogue.state.value.failed.size >= count
+    }
+
     private fun songs(range: IntRange) = range.map { song("s$it") }
     private fun List<Song>.tries() = map { triesAt(it.id).size }
 
@@ -4315,6 +4322,27 @@ class DownloadsTest {
         run { engine.download(list) }
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 4 }
         for (song in list) assertEquals(song.id, if (song.id in broken) 6 else 1, triesAt(song.id).size)
+    }
+
+    @Test
+    fun aSongThatGotPartOfTheWayIsCarriedOnWithHoweverManyFailedBeforeIt() {
+        // Three that cannot come, then one whose connection drops part-way, twice, further on
+        // each time (a weak signal): it is on its way, and is neither given up on nor a reason
+        // to leave the rest.
+        val engine = pacedEngine()
+        answerFor = { id, from -> when {
+            id in setOf("s1", "s2", "s3") -> conversionFailed()
+            // (Its first answer comes once the three have been given up on.)
+            from < 50_000 && !giveUp(3) -> null
+            from < 50_000 -> { paced.pass(30_000); cutAt(id, from, 50_000) }
+            from < 120_000 -> { paced.pass(30_000); cutAt(id, from, 120_000) }
+            else -> null
+        } }
+        val list = songs(1..6)
+        run { engine.download(list) }
+        until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size + engine.state.value.batchDone == 6 }
+        assertEquals("${engine.state.value.failed}", listOf("s1", "s2", "s3"), engine.state.value.failed.map { it.song.id }.sorted())
+        assertTrue(listOf("s4", "s5", "s6").all { catalogue.has(it) })
     }
 
     @Test
