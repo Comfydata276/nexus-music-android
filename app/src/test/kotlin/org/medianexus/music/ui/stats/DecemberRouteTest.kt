@@ -1612,6 +1612,22 @@ class DecemberRouteTest {
         assertEquals("same song and clipped offset", clipped, track()?.boundsInRoot)
     }
 
+    /** Core's own page for a server's answer with one day of plays: the 31 days are drawn, that
+     *  day's count can be read, and there are no habits (as on the PC). */
+    @Test fun decemberFromCoreShowsItsDaysAndNoHabitsForOneDay() {
+        val page = ScrollVisit(december = true)
+        var days: SemanticsNode? = null
+        for (index in 1..40) {
+            // (Past the last item it throws: the page's end.)
+            if (runCatching { page.list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index) }.isFailure) break
+            page.settle()
+            assertTrue("no habits for one day", nodes(page.activity).none { nodeText(it) == "When you listened" })
+            days = nodes(page.activity).firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" } ?: days
+            if (nodes(page.activity).any { nodeText(it) == "Tue 8 Dec, 4 plays" }) return assertNotNull("the days are drawn", days)
+        }
+        throw AssertionError("the 8th's four plays are nowhere to be read")
+    }
+
     @Test fun newDecemberVisitStartsAtTop() {
         val page = ScrollVisit(december = true)
         val top = page.firstVisible()

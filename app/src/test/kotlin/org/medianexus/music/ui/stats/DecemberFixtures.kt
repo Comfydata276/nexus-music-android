@@ -79,6 +79,57 @@ internal object DecemberFixtures {
         blocks = listOf(overview(title), songs, artists, genres, days), pending = listOf("days_bars", "when_you_listened"),
         summary = "$TITLE. 3 plays, 2 minutes listened. First song: $title by Juniper Static, on Paper Tracks, $WHEN")
 
+    // ---- Core's own JSON with its charts (december.rs `days_bars`, `weekday_series`, `hour_series`) ----
+
+    val WEEKDAYS = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    private fun plays(n: Int) = if (n == 1) "1 play" else "$n plays"
+    private fun clock(hour: Int) = "${(hour + 11) % 12 + 1} ${if (hour < 12) "am" else "pm"}"
+    fun daySaid(day: Int, n: Int) = "${WEEKDAYS[day % 7].take(3)} $day Dec, ${plays(n)}"
+    fun hourSaid(hour: Int, n: Int) = "${clock(hour)}–${clock((hour + 1) % 24)}, ${plays(n)}"
+
+    /** Bars as core makes them: the tallest is 64 high and marked, one play is at least 1 high. */
+    private fun bars(counts: List<Int>, tick: (Int) -> String, spoken: (Int, Int) -> String): JsonArray {
+        val peak = counts.max()
+        return JsonArray(counts.mapIndexed { i, n ->
+            buildJsonObject {
+                put("tick", tick(i)); put("height", if (n == 0) 0 else ((n * 64 + peak / 2) / peak).coerceIn(1, 64))
+                put("emphasis", n == peak); put("spoken", spoken(i, n))
+            }
+        })
+    }
+
+    /** Three plays on the 1st, five on Friday the 11th, one on the 31st: 12 at 7 pm but for one at midnight. */
+    val DAY_PLAYS = List(31) { when (it + 1) { 1 -> 3; 11 -> 5; 31 -> 1; else -> 0 } }
+    val WEEKDAY_PLAYS = List(7) { day -> DAY_PLAYS.filterIndexed { i, _ -> (i + 1) % 7 == day }.sum() }
+    val HOUR_PLAYS = List(24) { when (it) { 0 -> 1; 19 -> 8; else -> 0 } }
+    const val DAYS_SPOKEN = "Days you listened. 3 days with a play. Most plays on Fri 11 Dec · 5 plays. A gap means no play was recorded for that day."
+    const val HABITS_SPOKEN = "When you listened. By day of the week. Friday · 5 plays. By time of day. 7 pm–8 pm · 8 plays. Each play goes by the local time it started."
+
+    private fun chart(heading: String, summary: String, bars: JsonArray) = buildJsonObject {
+        put("heading", heading); put("summary", summary); put("bars", bars); put("spoken", "$heading. $summary.")
+    }
+
+    /** [several] as core writes it with its charts; without [habits], a month with one day only. */
+    fun charted(habits: Boolean = true): JsonObject {
+        val whole = several()
+        val days = buildJsonObject {
+            put("kind", "days"); put("heading", "Days you listened")
+            put("bars", bars(DAY_PLAYS, { if (it in listOf(0, 7, 14, 21, 30)) "${it + 1}" else "" }) { i, n -> daySaid(i + 1, n) })
+            put("lines", strings(listOf("3 days with a play", "Most plays on Fri 11 Dec · 5 plays")))
+            put("notes", strings(listOf("A gap means no play was recorded for that day."))); put("spoken", DAYS_SPOKEN)
+        }
+        val when_ = buildJsonObject {
+            put("kind", "habits"); put("heading", "When you listened")
+            put("notes", strings(listOf("Each play goes by the local time it started.")))
+            put("charts", JsonArray(listOf(
+                chart("By day of the week", "Friday · 5 plays", bars(WEEKDAY_PLAYS, { WEEKDAYS[it].take(3) }) { i, n -> "${WEEKDAYS[i]}, ${plays(n)}" }),
+                chart("By time of day", "7 pm–8 pm · 8 plays", bars(HOUR_PLAYS, { if (it % 6 == 0) clock(it) else "" }) { i, n -> hourSaid(i, n) }),
+            )))
+            put("spoken", HABITS_SPOKEN)
+        }
+        return json(whole.copy(blocks = whole.blocks.filterNot { it is Block.Days }, pendingSections = emptyList()), listOfNotNull(days, when_.takeIf { habits }))
+    }
+
     /** Core's JSON for [view], with [extra] blocks (kinds this phone does not know) after its own. */
     fun json(view: DecemberView, extra: List<JsonObject> = emptyList()): JsonObject = buildJsonObject {
         put("title", view.title); put("subtitle", view.subtitle); put("rule_note", view.ruleNote)
@@ -125,5 +176,6 @@ internal object DecemberFixtures {
             put("kind", "days"); put("heading", block.heading); put("lines", strings(block.lines))
             put("notes", strings(block.notes)); put("spoken", block.spoken)
         }
+        else -> error("written out by [charted]")
     }
 }

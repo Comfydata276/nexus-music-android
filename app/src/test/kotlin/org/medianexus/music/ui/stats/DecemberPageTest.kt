@@ -14,6 +14,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.layout.width
@@ -334,6 +335,102 @@ class DecemberPageTest {
             reached.boundsInRoot.top < 640 * activity.resources.displayMetrics.density)
         val back = List(rows.size + 2) { press(FocusDirection.Previous)?.let(::said).orEmpty() }
         assertEquals("Shift+Tab comes back out", rows.reversed() + listOf("Refresh", "Back"), back)
+    }
+
+    private fun charted(habits: Boolean = true) = checkNotNull(DecemberView.fromCoreJson(DecemberFixtures.charted(habits)))
+    private fun plots(activity: ComponentActivity) = unmerged(activity).filter { it.config.getOrNull(SemanticsProperties.TestTag) == "habit-plot" }
+    /** The rows of readings, one under each plot, in order: what each says, and which is chosen. */
+    private fun readings(activity: ComponentActivity) = merged(activity)
+        .filter { it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) }
+        .map { row -> nodes(row).filter { it.config.contains(SemanticsProperties.Selected) } }
+    private fun chosen(row: List<SemanticsNode>) = words(row.single { it.config[SemanticsProperties.Selected] })
+
+    /** The PC's page draws the days, then the weekdays and hours; the phone draws the same, in the
+     *  same order and in core's words, with nothing cut, at every width and text size. */
+    @Test fun decemberDrawsItsDayAndHabitChartsInThePcsOrder() {
+        for ((widthDp, scale) in listOf(360 to 1.0f, 360 to 1.3f, 360 to 2.0f, 640 to 1.0f, 640 to 1.3f)) {
+            val tag = "${widthDp}dp@${scale}x"
+            val activity = show(widthDp, 5000, scale, mutableStateOf(charted()))
+            val texts = unmerged(activity)
+            fun one(text: String): SemanticsNode {
+                val node = texts.firstOrNull { words(it) == text }
+                assertNotNull("$tag: '$text' is drawn", node)
+                whole(tag, node!!)
+                return node
+            }
+            val plots = plots(activity)
+            assertEquals("$tag: days, weekdays, hours", 3, plots.size)
+            val down = listOf(
+                one("Days you listened"), plots[0], one("15"), one("3 days with a play"), one("Most plays on Fri 11 Dec · 5 plays"),
+                one("A gap means no play was recorded for that day."),
+                one("When you listened"), one("By day of the week"), one("Friday · 5 plays"), plots[1], one("Wed"),
+                one("By time of day"), one("7 pm–8 pm · 8 plays"), plots[2], one("12 pm"),
+                one("Each play goes by the local time it started."), one("About these figures"),
+            ).map { it.boundsInRoot }
+            for ((above, below) in down.zipWithNext()) assertTrue("$tag: $below is below $above", below.top >= above.bottom - 0.5f)
+            for (plot in plots) assertTrue("$tag: inside the width: ${plot.boundsInRoot}", plot.boundsInRoot.left >= 0f && plot.boundsInRoot.right <= widthDp && plot.boundsInRoot.width > widthDp * 0.8f)
+        }
+    }
+
+    /** Every day, weekday and hour has its exact count to read, in core's words; one chart's
+     *  reading is its own, and is still there when the chart comes back into view. */
+    @Test fun decemberReadingsTellEveryCountAndEachChartKeepsItsOwn() {
+        val activity = show(360, 5000, 1.0f, mutableStateOf(charted()))
+        val rows = readings(activity)
+        assertEquals("a row of readings for each chart", 3, rows.size)
+        assertEquals(DecemberFixtures.DAY_PLAYS.mapIndexed { i, n -> DecemberFixtures.daySaid(i + 1, n) }, rows[0].map(::words))
+        assertEquals(listOf("Friday, 5 plays", "Tuesday, 3 plays", "Thursday, 1 play"), rows[1].map(::words).filterNot { it.endsWith(" 0 plays") }.sortedByDescending { it.filter(Char::isDigit) })
+        assertEquals(DecemberFixtures.HOUR_PLAYS.mapIndexed { i, n -> DecemberFixtures.hourSaid(i, n) }, rows[2].map(::words))
+        assertEquals(listOf("Tue 1 Dec, 3 plays", "Monday, 0 plays", "12 am–1 am, 1 play"), rows.map(::chosen))
+
+        rows[0][10].config[SemanticsActions.OnClick].action!!.invoke()
+        rows[2][19].config[SemanticsActions.OnClick].action!!.invoke()
+        settle(activity)
+        assertEquals(listOf("Fri 11 Dec, 5 plays", "Monday, 0 plays", "7 pm–8 pm, 8 plays"), readings(activity).map(::chosen))
+    }
+
+    @Test fun decemberReadingIsKeptWhileItsChartIsOffScreen() {
+        val activity = show(360, 640, 1.0f, mutableStateOf(charted()))
+        fun list() = merged(activity).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+        fun to(what: String): List<SemanticsNode> {
+            for (index in 0..60) {
+                val found = runCatching { list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index) }.getOrDefault(false)
+                settle(activity)
+                readings(activity).firstOrNull { row -> row.any { words(it).contains(what) } }?.let { return it }
+                if (!found) break
+            }
+            throw AssertionError("no readings with '$what' anywhere on the page")
+        }
+        to("Dec, ")[10].config[SemanticsActions.OnClick].action!!.invoke()
+        settle(activity)
+        assertEquals("Fri 11 Dec, 5 plays", chosen(to("Dec, ")))
+        assertTrue(list().config[SemanticsActions.ScrollToIndex].action!!.invoke(0))
+        settle(activity)
+        assertTrue("the chart is off screen", readings(activity).none { row -> row.any { words(it).contains("Dec, ") } })
+        assertEquals("the same day when it is back", "Fri 11 Dec, 5 plays", chosen(to("Dec, ")))
+    }
+
+    /** The busiest day stands out, as on the PC: the brighter of the two accents. */
+    @Test fun decemberBusiestDayIsTheBrighterBar() {
+        val activity = show(360, 5000, 1.0f, mutableStateOf(charted()))
+        val area = plots(activity).firstOrNull()?.boundsInRoot
+        assertNotNull("the days are drawn", area)
+        val view = composeRoot(activity.window.decorView) as View
+        val image = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+        view.draw(android.graphics.Canvas(image))
+        fun foot(day: Int) = image.getPixel((area!!.left + (day - 0.5f) * area.width / 31).toInt(), (area.top + 60f).toInt())
+        assertEquals("the 11th, five plays", THEMES[0].accentBright.toArgb(), foot(11))
+        // (The 1st is the chosen one, and is bright for that.)
+        assertEquals("the 31st, one play", THEMES[0].accent.toArgb(), foot(31))
+        assertFalse("the 12th, none", foot(12) in listOf(THEMES[0].accent.toArgb(), THEMES[0].accentBright.toArgb()))
+        image.recycle()
+    }
+
+    /** One day only: its bars, and no "When you listened" (core sends none, as the PC shows none). */
+    @Test fun decemberWithOneDayHasItsDaysAndNoHabits() {
+        val activity = show(360, 5000, 1.0f, mutableStateOf(charted(habits = false)))
+        assertEquals(1, plots(activity).size)
+        assertTrue(unmerged(activity).none { words(it) == "When you listened" })
     }
 
     /** The reading `whole` uses still catches text that really is cut: a text given less room
