@@ -76,6 +76,13 @@ class Ui(val graph: Graph, val navigator: Navigator) {
         navigator.open(route)
     }
 
+    /** The Jam's page, over whatever is open: once, however often it is asked for. */
+    fun openJam() {
+        queueOpen = false
+        nowPlaying = false
+        if (navigator.visible.lastOrNull()?.route != Route.Jam) navigator.open(Route.Jam, waits = false)
+    }
+
     /**
      * The person is waiting for the Nexus server (core C32, `Press::WaitingForServer`): said
      * at a press that needs it, before the call the press makes. ONLY from a person's press

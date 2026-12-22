@@ -7,6 +7,8 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
@@ -394,6 +396,29 @@ class JamShellTest {
         jam("refused")
         for (wrong in listOf("That isn't a Jam link.", "That name can't be used here. Pick another.", "This Jam can't be joined from the app.")) waitToSee(wrong)
         assertTrue(button("Open in browser") != null)
+    }
+
+    /** The devices list of a build without one-host linking (with it: HostScreensTest). */
+    @Test
+    fun theDevicesListHasAWayToJoinOnlyWhereThereIsAJamMachine() {
+        val ui = org.medianexus.music.ui.shell.Ui(app.graph, org.medianexus.music.ui.shell.Navigator.fresh())
+        var open by androidx.compose.runtime.mutableStateOf(true)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        made += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(org.medianexus.music.ui.shell.LocalUi provides ui, LocalToasts provides app.graph.toasts) {
+                    if (open) org.medianexus.music.ui.link.ConnectSheet(org.medianexus.music.ui.link.ConnectShows("unavailable", "fixture", "")) { open = false }
+                }
+            }
+        }
+        frames(1_000)
+        waitToSee("Connect")
+        assertFalse(sees("Join a Jam"))
+        jam("door")
+        tap("Join a Jam")
+        assertFalse("the list closes", open)
+        assertEquals(org.medianexus.music.ui.shell.Route.Jam, ui.navigator.visible.last().route)
     }
 
     @Test

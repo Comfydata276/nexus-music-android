@@ -145,6 +145,7 @@ fun AlbumsPage(route: Route.Albums) {
 @Composable
 private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
     val ui = LocalUi.current
+    val jam = org.medianexus.music.ui.jam.jamNow()
     val res = LocalResources.current
     val feed = rememberPageFeed("playlists", own = { true }) { it.playlists() }
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
@@ -192,6 +193,19 @@ private fun Playlists(phone: List<org.medianexus.music.net.Song>?) {
                         Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),
                         contentAlignment = Alignment.Center,
                     ) { Icon(R.drawable.ic_radio, size = 24.dp, tint = Theme.colors.muted) }
+                }
+            }
+            // A Jam to join, or the one this person is in: only where there is a machine for one.
+            if (jam != null) item(key = "jam", contentType = "row") {
+                val joined = jam.shown.stage == org.medianexus.music.jam.Stage.IN
+                ListRow(
+                    jam.link.words[if (joined) org.medianexus.music.jam.JamWord.IN_A_JAM else org.medianexus.music.jam.JamWord.JOIN_A_JAM],
+                    if (joined) jam.shown.jam?.strip.orEmpty() else "", onClick = ui::openJam,
+                ) {
+                    Box(
+                        Modifier.size(56.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(Theme.dimens.rowCoverRadius)).background(Theme.colors.raised),
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(R.drawable.ic_users_round, size = 24.dp, tint = Theme.colors.muted) }
                 }
             }
             // The Nexus account’s listening, across its devices.

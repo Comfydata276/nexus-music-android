@@ -119,7 +119,9 @@ fun Shell(graph: Graph) {
     val sideways = sidewaysPhone()
     val song by graph.player.song.collectAsStateWithLifecycle()
     val reported by graph.player.reported.collectAsStateWithLifecycle()
-    LaunchedEffect(song == null, reported) { if (song == null && reported) ui.nowPlaying = false }
+    // (In a Jam what plays is the Jam's: this phone's own player may well be empty.)
+    val inJam = org.medianexus.music.ui.jam.joinedJam(graph) != null
+    LaunchedEffect(song == null, reported, inJam) { if (song == null && reported && !inJam) ui.nowPlaying = false }
     val access by graph.requestsRouter.access.collectAsStateWithLifecycle()
     val activeRoute = navigator.visible.lastOrNull()?.route
     val requestsOpen = activeRoute == Route.Requests && !ui.nowPlaying
@@ -232,6 +234,7 @@ fun Shell(graph: Graph) {
         // would otherwise take on the state of the one closing, and open hidden.
         ui.sheet?.let { sheet -> androidx.compose.runtime.key(sheet) { SheetHost(sheet, onClose = { if (ui.sheet === sheet) ui.sheet = null }) } }
         ui.confirmations.Host()
+        org.medianexus.music.ui.jam.JamAround()
       }
     }
 }
@@ -291,6 +294,7 @@ private fun Page(graph: Graph, navigator: Navigator, route: Route, placeId: Long
         Route.Downloads -> org.medianexus.music.ui.downloads.DownloadsPage()
         Route.Songs -> org.medianexus.music.ui.lists.SongsPage()
         Route.RecentlyPlayed -> org.medianexus.music.ui.lists.RecentlyPlayedPage()
+        Route.Jam -> org.medianexus.music.ui.jam.JamPage()
         Route.Radio -> org.medianexus.music.ui.lists.RadioPage()
         is Route.Mix -> org.medianexus.music.ui.mixes.MixPage(route)
         is Route.Stats -> org.medianexus.music.ui.stats.StatsPage(route)

@@ -55,6 +55,8 @@ class JamSeen(door: Door) {
     var find = 0L
     var own = 0L
     var message = 0L
+    /** The stage last seen here: how a Jam ended is said once to somebody on another page. */
+    var stage: Stage? = null
 
     val linkBox = TextFieldState(door.link)
     val nameBox = TextFieldState(door.name)

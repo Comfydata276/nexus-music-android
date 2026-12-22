@@ -29,6 +29,7 @@ internal fun paintedPlayer(queue: UpNext, host: HostUi?, snapshot: PhoneLink.Sna
 /** For an action drawn outside a player, such as Add to queue on a library page. */
 @Composable
 internal fun paintedPlayer(): PlayerAim {
+    org.medianexus.music.ui.jam.joinedJam()?.let { return PlayerAim.Jam(it.shown.jam?.song?.song) }
     val queue = LocalUi.current.player.queue.collectAsStateWithLifecycle().value
     val host = if (oneHost) LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value else null
     val snapshot = linkSnapshot()
@@ -41,6 +42,8 @@ internal data class ListPlayback(val aim: PlayerAim, val from: PlayingFrom, val 
 internal fun paintedListPlayback(): ListPlayback {
     val aim = paintedPlayer()
     val player = LocalUi.current.player
+    // In a Jam no list of the person's own is what plays.
+    if (aim is PlayerAim.Jam) return ListPlayback(aim, PlayingFrom(), false)
     // A remote report has a display name and song IDs, which do not identify the source list.
     return if (aim is PlayerAim.Here) {
         val from = player.from.collectAsStateWithLifecycle().value

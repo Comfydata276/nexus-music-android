@@ -36,7 +36,6 @@ import org.medianexus.music.playback.PlayerConnection
 import org.medianexus.music.playback.RADIO_STATIONS
 import org.medianexus.music.playback.Repeat
 import org.medianexus.music.playback.StandInServer
-import org.medianexus.music.playback.UpNext
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment

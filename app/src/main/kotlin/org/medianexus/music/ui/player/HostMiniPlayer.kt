@@ -27,6 +27,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -75,7 +76,7 @@ internal fun HostMiniPlayer(modifier: Modifier = Modifier) {
     val song by player.song.collectAsStateWithLifecycle()
     val now = if (follows) preview ?: remote?.song else song
     var openDevices by rememberSaveable { mutableStateOf(false) }
-    if (openDevices && link != null) HostDevicesSheet(link, org.medianexus.music.ui.link.signedInAs()) { openDevices = false }
+    if (openDevices && link != null) HostDevicesSheet(link, org.medianexus.music.ui.link.signedInAs(), org.medianexus.music.ui.jam.joinAJam()) { openDevices = false }
     if (now == null && !awaitingFull && host?.reconnecting != true) return
 
     val ownPlaying by player.playing.collectAsStateWithLifecycle()
@@ -155,6 +156,12 @@ fun MiniPlayerFace(
     modifier: Modifier = Modifier,
     /** For the screens' tests: the host line's name and words as laid out. */
     hostTextLaidOut: (name: Boolean, androidx.compose.ui.text.TextLayoutResult) -> Unit = { _, _ -> },
+    /** Play is drawn greyed and still pressed (in a Jam, which says why it does nothing). */
+    dimmed: Boolean = false,
+    /** How strongly what plays is drawn: less where it is only the last that was known. */
+    faded: Float = 1f,
+    /** A picture that is not the server's, in the cover's place (a Jam's). */
+    picture: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val colors = Theme.colors
     val follows = host?.another == true
@@ -219,8 +226,9 @@ fun MiniPlayerFace(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Cover(cover, Modifier.size(44.dp), CoverShape.ROW)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val at = Modifier.size(44.dp)
+            if (picture != null) picture(at.alpha(faded)) else Cover(cover, at, CoverShape.ROW)
+            Column(Modifier.weight(1f).alpha(faded), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 // With the host's name on line two, the artist joins the title (as in 3.1).
                 val first = when {
                     title.isEmpty() && reconnecting -> host?.hostName?.takeIf(String::isNotEmpty)
@@ -255,7 +263,7 @@ fun MiniPlayerFace(
                 tint = colors.text,
                 iconSize = 24.dp,
                 enabled = reconnecting || playEnabled && !held,
-                dimmed = held,
+                dimmed = held || dimmed,
             )
         }
     }

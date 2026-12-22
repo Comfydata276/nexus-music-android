@@ -1,12 +1,7 @@
 package org.medianexus.music.ui.player
 
-import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -18,16 +13,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -36,22 +28,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -69,8 +54,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.coroutines.launch
 import org.medianexus.music.R
 import org.medianexus.music.playback.Repeat
 import org.medianexus.music.playback.Steered
@@ -82,6 +65,8 @@ import org.medianexus.music.ui.link.linkSnapshot
 import org.medianexus.music.ui.link.HostDevicesSheet
 import org.medianexus.music.ui.link.HostTroubleLine
 import org.medianexus.music.ui.link.HostUi
+import org.medianexus.music.ui.jam.JamNowPlaying
+import org.medianexus.music.ui.jam.joinedJam
 import org.medianexus.music.ui.link.LocalHostLink
 import org.medianexus.music.ui.link.PlayerDeviceLine
 import org.medianexus.music.ui.link.another
@@ -104,6 +89,8 @@ import org.medianexus.music.ui.theme.Theme
  */
 @Composable
 fun NowPlaying(onClose: () -> Unit) {
+    // In a Jam it is the Jam's, whatever this phone or a device it follows is doing.
+    joinedJam()?.let { return JamNowPlaying(it, onClose) }
     val ui = LocalUi.current
     val player = ui.player
     val snapshot = linkSnapshot()
@@ -132,66 +119,11 @@ fun NowPlaying(onClose: () -> Unit) {
         if (!connect) connectOpen = false
     }
     if (connectOpen && connect) ConnectSheet { connectOpen = false }
-    if (connectOpen && hostLink != null) HostDevicesSheet(hostLink, org.medianexus.music.ui.link.signedInAs()) { connectOpen = false }
+    if (connectOpen && hostLink != null) HostDevicesSheet(hostLink, org.medianexus.music.ui.link.signedInAs(), org.medianexus.music.ui.jam.joinAJam()) { connectOpen = false }
     val colors = Theme.colors
-    val scope = rememberCoroutineScope()
-    val drag = remember { Animatable(0f) }
-    var backProgress by remember { mutableFloatStateOf(0f) }
-
-    // Only while it's open: while it slides away a second Back is for the page underneath.
-    // (A second Back can arrive before the screen has been redrawn without this handler; it
-    // is passed on to the page from here.)
-    val activity = androidx.activity.compose.LocalActivity.current
-    var closing by remember { mutableStateOf(false) }
     // The lyrics in the cover's place (Windows' lyrics button), until turned off again.
     var lyrics by LyricsChoice::shown
-    PredictiveBackHandler(enabled = ui.nowPlaying && !ui.queueOpen) { progress ->
-        try {
-            progress.collect { backProgress = it.progress }
-            if (closing) {
-                if (ui.navigator.canGoBack) ui.navigator.backPressed() else activity?.finish()
-            } else {
-                closing = true
-                onClose()
-            }
-        } catch (e: CancellationException) {
-            backProgress = 0f
-            throw e
-        }
-    }
-
-    val accent = colors.accent
-    Box(
-        Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                translationY = drag.value + backProgress * 160.dp.toPx()
-                val shrink = 1f - backProgress * 0.08f
-                scaleX = shrink
-                scaleY = shrink
-            }
-            .background(colors.base)
-            .drawBehind {
-                // A wash of the accent behind the cover, as the sign-in screen has.
-                drawRect(Brush.radialGradient(listOf(accent.copy(alpha = 0.22f), accent.copy(alpha = 0f)), center = Offset(size.width / 2, size.height * 0.25f), radius = size.width * 0.9f))
-            }
-            .pointerInput(Unit) {
-                detectVerticalDragGestures(
-                    onDragEnd = {
-                        if (drag.value > 120.dp.toPx()) onClose() else scope.launch { drag.animateTo(0f, tween(200)) }
-                    },
-                    onDragCancel = { scope.launch { drag.animateTo(0f, tween(200)) } },
-                ) { change, amount ->
-                    change.consume()
-                    scope.launch { drag.snapTo((drag.value + amount).coerceAtLeast(0f)) }
-                }
-            }
-            // Nothing pressed here reaches the page underneath. A plain catch of taps, not a
-            // click: a click would be offered to screen readers as something to do, and would
-            // gather everything on the screen (the seek bar's own actions too) into one.
-            .pointerInput(Unit) { detectTapGestures { } }
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-    ) {
+    PlayerFrame(onClose) {
         val now = song
         val from by player.from.collectAsStateWithLifecycle()
         // "Playing from" names the album when the queue came from it: then it is the link.

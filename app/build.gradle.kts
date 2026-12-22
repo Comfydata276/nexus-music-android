@@ -264,7 +264,11 @@ tasks.withType<Test>().configureEach {
     // The release build's unit tests are the ones about the release build alone
     // (src/testRelease/): `:app:testReleaseUnitTest` runs exactly them (the gate's and
     // scripts/release-beta's proof that a release build can point its updater nowhere but GitHub).
-    if (name == "testReleaseUnitTest") filter.includeTestsMatching("org.medianexus.music.update.ReleaseChecksGitHubTest")
+    // And until P2 joins it on, that a release build has no Jam machine.
+    if (name == "testReleaseUnitTest") {
+        filter.includeTestsMatching("org.medianexus.music.update.ReleaseChecksGitHubTest")
+        filter.includeTestsMatching("org.medianexus.music.jam.ReleaseHasNoJamTest")
+    }
     dependsOn(buildCore)
     // The library the tests load is what they test: a change to it (native/src, or the
     // commit of the Windows repository it is pinned to) runs them again. Handed over only

@@ -139,6 +139,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
     } else localName
     val steering = snapshot?.steering
     val selected = snapshot?.selected?.text("device")
+    val joinAJam = org.medianexus.music.ui.jam.joinAJam()
     ToastSheet(onDismissRequest = onClose, sheetState = sheet, containerColor = colors.base, contentColor = colors.text) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 620.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
@@ -228,6 +229,7 @@ internal fun ConnectSheet(shows: ConnectShows?, onClose: () -> Unit) {
                 )
             }
             }
+            joinAJam?.let { (words, open) -> item { org.medianexus.music.ui.jam.JoinAJamRow(words) { onClose(); open() } } }
         }
     }
 }

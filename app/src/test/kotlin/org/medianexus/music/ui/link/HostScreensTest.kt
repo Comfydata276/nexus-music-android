@@ -415,6 +415,23 @@ class HostScreensTest {
         frames()
     }
 
+    /** "Join a Jam" stands at the foot of the list, and only where there is one to be had. */
+    @Test
+    fun joinAJamIsTheLastRowAndOnlyWhereThereIsOne() {
+        val chosen = mutableListOf<Long>()
+        var opened = 0
+        val jam = mutableStateOf<Pair<String, () -> Unit>?>(null)
+        val activity = show { HostDevicesList(F.there, onChoose = { chosen += it }, joinAJam = jam.value) }
+        assertNull(nodes(activity.window.decorView).saying("Join a Jam"))
+        jam.value = "Join a Jam" to { opened++ }
+        frames()
+        val row = nodes(activity.window.decorView).last { it.clickable }
+        assertTrue("Join a Jam" in row.said)
+        row.click()
+        assertEquals(1, opened)
+        assertEquals("no device is chosen by it", emptyList<Long>(), chosen)
+    }
+
     @Test
     fun aFollowerCanOnlyTakeTheMusicInStageA() {
         val chosen = mutableListOf<Long>()

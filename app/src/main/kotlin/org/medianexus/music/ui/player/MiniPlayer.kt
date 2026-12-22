@@ -60,6 +60,8 @@ import org.medianexus.music.ui.theme.Theme
  */
 @Composable
 fun MiniPlayer(modifier: Modifier = Modifier) {
+    // In a Jam it is the Jam's, whatever this phone or a device it follows is doing.
+    org.medianexus.music.ui.jam.joinedJam()?.let { return org.medianexus.music.ui.jam.JamMiniPlayer(it, modifier) }
     if (org.medianexus.music.ui.link.oneHost) {
         HostMiniPlayer(modifier)
         return

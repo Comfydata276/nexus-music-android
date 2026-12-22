@@ -38,6 +38,8 @@ import org.medianexus.music.ui.theme.Theme
 fun ContinueStrip(modifier: Modifier = Modifier) {
     // One-host mode: gone; the offer is the queue's one quiet row (design D2 3.1).
     if (org.medianexus.music.ui.link.oneHost) return
+    // In a Jam the player on show is the Jam's, and nothing of the own queue is offered.
+    if (org.medianexus.music.ui.jam.joinedJam() != null) return
     val ui = LocalUi.current
     val step = ui.account?.queueStep
     val offered by (step?.elsewhere ?: remember { MutableStateFlow(null) }).collectAsStateWithLifecycle()

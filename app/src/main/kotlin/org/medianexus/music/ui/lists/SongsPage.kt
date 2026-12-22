@@ -311,7 +311,8 @@ fun RecentlyPlayedPage() {
     val ui = LocalUi.current
     val account = ui.account
     val played by (account?.recent ?: remember { MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
-    val playing by ui.player.song.collectAsStateWithLifecycle()
+    // (In a Jam the player shows the Jam's song, not this phone's own.)
+    val playing = ui.player.song.collectAsStateWithLifecycle().value.takeIf { org.medianexus.music.ui.jam.joinedJam() == null }
     val marks = rememberDownloadMarks()
     val likedSet = likedSongs()
     val songs = remember(played, playing?.id) {
@@ -359,7 +360,8 @@ fun RadioPage() {
     val res = LocalResources.current
     val feed = org.medianexus.music.ui.shell.rememberPageFeed("radio") { it.stations() }
     val offline = org.medianexus.music.ui.downloads.reachNow().offline
-    val playing by ui.player.song.collectAsStateWithLifecycle()
+    // (In a Jam the player shows the Jam's song, not this phone's own.)
+    val playing = ui.player.song.collectAsStateWithLifecycle().value.takeIf { org.medianexus.music.ui.jam.joinedJam() == null }
     Column(Modifier.fillMaxSize()) {
         TitleBar(stringResource(R.string.radio), onBack = ui.navigator::backPressed)
         val stations = feed.value

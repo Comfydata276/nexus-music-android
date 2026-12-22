@@ -134,6 +134,8 @@ private val ROW = 64.dp
 
 @Composable
 internal fun QueueList() {
+    // In a Jam the queue is the Jam's.
+    org.medianexus.music.ui.jam.joinedJam()?.let { return org.medianexus.music.ui.jam.JamQueue(it) }
     val ui = LocalUi.current
     val player = ui.player
     val colors = Theme.colors

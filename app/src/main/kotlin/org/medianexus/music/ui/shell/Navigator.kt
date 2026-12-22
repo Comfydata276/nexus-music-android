@@ -56,6 +56,9 @@ sealed interface Route {
     @Serializable data class Stats(val period: Int = 0) : Route
     /** "Your December 2026": child route opened from Your stats. */
     @Serializable data object December : Route
+    /** A Jam somebody else hosts: joining it, being in it (`ui/jam/JamPage`). Reached only where
+     *  there is a Jam machine. */
+    @Serializable data object Jam : Route
     /** Requests: an artist as the wider world knows them (Lidarr's name for them), with what
      *  the card or row it was opened from said of them. */
     @Serializable data class OutsideArtist(val id: String, val name: String = "", val cover: String = "") : Route
@@ -143,8 +146,9 @@ class Navigator private constructor(saved: Saved?) {
      *  programmatically ([back] alone). */
     var pressed: () -> Unit = {}
 
-    fun open(route: Route) {
-        pressed()
+    /** `waits`: false for a page that is not this person's server's (a Jam). */
+    fun open(route: Route, waits: Boolean = true) {
+        if (waits) pressed()
         // No way to requests in a build where they don't exist.
         motion = Motion.PUSH
         stacks.getValue(tab) += Place(route, next++)
