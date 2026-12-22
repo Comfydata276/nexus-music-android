@@ -58,6 +58,9 @@ import org.robolectric.shadows.ShadowDialog
 /**
  * The whole app signed in, with one of the Jam paper's stand-ins shown (JAM-P1): what a person sees
  * and what their presses send. Every sentence looked for is the stand-in's own.
+ *
+ * In src/testDebug: the stand-ins are the debug build's alone, and the shared tests are compiled
+ * for the release build too.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class, qualifiers = "w360dp-h640dp-mdpi")
@@ -202,6 +205,14 @@ class JamShellTest {
     private fun openJoinPage() {
         tap("Library")
         tap("Playlists")
+        waitToSee(app.getString(org.medianexus.music.R.string.recently_played))
+        // (On its side the row is further down the list.)
+        repeat(6) {
+            if (button("Join a Jam") == null) {
+                nodes().last { it.config.getOrNull(SemanticsActions.ScrollBy) != null }.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 150f)
+                frames()
+            }
+        }
         tap("Join a Jam")
         waitToSee("Jam link")
     }
@@ -249,12 +260,12 @@ class JamShellTest {
             val jam = link.shown.value.jam!!
             waitToSee("Paper Lanterns")
             waitToSee("Picked by")
-            for (press in listOf("Shuffle", "Previous", "Pause", "Next", "Repeat one song")) tap(press)
+            for (press in listOf("Shuffle", "Previous", "Pause", "Next", "Repeat one")) tap(press)
             assertEquals("a greyed one is pressed too ($name)", listOf(
                 Press.Shuffle(true), Press.Back, Press.Pause, Press.Skip, Press.Repeat(Repeat.ONE),
             ), link.presses.toList())
             // Nothing moved at the press: what is shown is what the Jam last said.
-            assertTrue(sees("Shuffle") && sees("Pause") && sees("Repeat one song"))
+            assertTrue(sees("Shuffle") && sees("Pause") && sees("Repeat one"))
             // What a Jam has none of.
             for (never in listOf("Lyrics", "Sleep timer", "Add to Liked songs")) assertFalse("$never ($name)", sees(never))
             val bar = nodes().any { it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) != null && app.getString(org.medianexus.music.R.string.seek) in it.says }
@@ -271,7 +282,7 @@ class JamShellTest {
         // Over: this phone's own player is back; with nothing in it, Now Playing closes.
         jam("ended")
         waitFor("Now Playing closed") { true.takeIf { !sees(closePlayer) || sees(app.getString(org.medianexus.music.R.string.nothing_playing)) } }
-        assertFalse(sees("Paper Lanterns"))
+        assertFalse(sees("Picked by") || sees("Harbour Lights"))
     }
 
     @Test
@@ -408,7 +419,7 @@ class JamShellTest {
         controller.get().setContent {
             NexusTheme(THEMES[0]) {
                 CompositionLocalProvider(org.medianexus.music.ui.shell.LocalUi provides ui, LocalToasts provides app.graph.toasts) {
-                    if (open) org.medianexus.music.ui.link.ConnectSheet(org.medianexus.music.ui.link.ConnectShows("unavailable", "fixture", "")) { open = false }
+                    if (open) org.medianexus.music.ui.link.ConnectSheet(org.medianexus.music.nexus.ConnectShows("unavailable", "fixture", "")) { open = false }
                 }
             }
         }
@@ -595,7 +606,8 @@ class JamShellTest {
         openJoinPage()
         type("Jam link", "https://jam.example.org/jam/secret-made-up")
         type("Your name", "Finch")
-        fun saved(): Bundle = Bundle().also { controller.saveInstanceState(it) }
+        // (As Android has it: put away, kept, and brought back.)
+        fun saved(): Bundle = Bundle().also { controller.pause().stop().saveInstanceState(it).restart().start().resume(); frames() }
         fun said(bundle: Bundle): String {
             val parcel = android.os.Parcel.obtain()
             try {
@@ -634,7 +646,8 @@ class JamShellTest {
             jam("steering")
             waitToSee("You're in as Wren.")
             inSight("Leave")
-            jam("off")
+            DebugJam.set(app, "off")
+            frames()
         }
     }
 }

@@ -50,6 +50,9 @@ import org.robolectric.annotation.Config
  *
  * The playback service is real, with a queue of the person's own in it, paused, and the presses
  * reach it the way the screens' do.
+ *
+ * In src/testDebug: the stand-ins are the debug build's alone, and the shared tests are compiled
+ * for the release build too.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)

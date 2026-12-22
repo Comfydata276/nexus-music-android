@@ -33,7 +33,7 @@ class ComposeAwake : ExternalResource() {
 class ComposeAwakeEverywhereTest {
     @Test
     fun everyClassThatDrawsWithComposeHasTheRule() {
-        val drawing = File("src/test/kotlin").walk().filter { it.name.endsWith("Test.kt") && "setContent {" in it.readText() }
+        val drawing = (File("src/test/kotlin").walk() + File("src/testDebug/kotlin").walk()).filter { it.name.endsWith("Test.kt") && "setContent {" in it.readText() }
         assertEquals(emptyList<String>(), drawing.filter { "ComposeAwake()" !in it.readText() }.map { it.name }.toList())
     }
 }

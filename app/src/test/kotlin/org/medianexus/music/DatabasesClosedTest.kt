@@ -24,7 +24,7 @@ class DatabasesClosedTest {
     fun noTestChoosesItsOwnSqlite() {
         val tests = File("src/test/kotlin")
         assertTrue("run from the app's folder: ${File(".").absolutePath}", tests.isDirectory)
-        val choosing = tests.walk().filter { it.extension == "kt" && it.name != "DatabasesClosedTest.kt" && "SQLiteMode(" in it.readText() }.map { it.name }.toList()
+        val choosing = (tests.walk() + File("src/testDebug/kotlin").walk()).filter { it.extension == "kt" && it.name != "DatabasesClosedTest.kt" && "SQLiteMode(" in it.readText() }.map { it.name }.toList()
         assertEquals("tests choosing their own SQLite (see robolectric.properties)", emptyList<String>(), choosing)
     }
 
