@@ -202,9 +202,7 @@ class DownloadsTest {
         }
 
         /** Time that goes by while a request is out. */
-        @Synchronized fun pass(millis: Long) { clock += millis; out += millis }
-        private var out = 0L
-        @Synchronized override fun stopwatch(): Long = out
+        @Synchronized fun pass(millis: Long) { clock += millis }
     }
 
     private val paced = StandInPacing()

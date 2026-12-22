@@ -83,8 +83,8 @@ class SongTriesTest {
     }
 
     /** Fails `id` until it is given up on. */
-    private fun giveUpOn(id: String, took: Long = 0) {
-        while (!tries.failed(id, answered = true, reached = 0, took = took)) clock += tries.waitFor(id)
+    private fun giveUpOn(id: String) {
+        while (!tries.failed(id, answered = true, reached = 0)) clock += tries.waitFor(id)
     }
 
     @Test
@@ -105,19 +105,8 @@ class SongTriesTest {
     @Test
     fun aTryThatBroughtMoreOfTheSongIsNeverTheOneTry() {
         for (id in listOf("s1", "s2", "s3")) giveUpOn(id)
-        assertFalse("on its way", tries.failed("s4", answered = true, reached = 50_000, took = 30_000))
-        assertFalse("further on", tries.failed("s4", answered = true, reached = 120_000, took = 30_000))
-        assertFalse("a weak signal is no reason to leave the rest", tries.notNow)
+        assertFalse("on its way", tries.failed("s4", answered = true, reached = 50_000))
+        assertFalse("further on", tries.failed("s4", answered = true, reached = 120_000))
         assertTrue("no further", tries.failed("s4", answered = true, reached = 120_000))
-    }
-
-    @Test
-    fun aSlowOneTryLeavesTheRestUntilSomethingIsAskedFor() {
-        for (id in listOf("s1", "s2", "s3")) giveUpOn(id, took = 30_000)
-        assertFalse(tries.notNow)
-        assertTrue(tries.failed("s4", answered = true, reached = 0, took = Downloads.SLOW_TRY_MILLIS))
-        assertTrue(tries.notNow)
-        tries.afresh()
-        assertFalse(tries.notNow || tries.hurried)
     }
 }
