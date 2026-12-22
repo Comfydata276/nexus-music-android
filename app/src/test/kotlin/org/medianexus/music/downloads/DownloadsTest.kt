@@ -4261,6 +4261,14 @@ class DownloadsTest {
     private fun songs(range: IntRange) = range.map { song("s$it") }
     private fun List<Song>.tries() = map { triesAt(it.id).size }
 
+    /** Three songs had `all` their tries; a fourth, fetched beside them, had some of them
+     *  (whichever of the two fetches was slower); every other song was asked for once. */
+    private fun threeWithAllTheirTriesAndTheRestOnce(list: List<Song>, all: Int) {
+        val tries = list.tries()
+        assertTrue("tries: $tries", tries.take(4).count { it == all } >= 3 && tries.take(4).all { it in 1..all })
+        assertEquals("tries: $tries", List(list.size - 4) { 1 }, tries.drop(4))
+    }
+
     @Test
     fun aLongListOnAServerThatCanMakeNoneOfItEndsSoonAndComesByItselfLater() {
         converting()
@@ -4269,11 +4277,8 @@ class DownloadsTest {
         val list = songs(1..30)
         run { engine.download(list) }
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 30 }
-        // Three songs are given all their tries (a fourth may be under way beside the third).
         // Each of the others is asked for once: the server may be able to make some of them.
-        assertEquals("tries: ${list.tries()}", listOf(6, 6, 6), list.tries().take(3))
-        assertTrue("tries: ${list.tries()}", list.tries()[3] in 1..6)
-        assertEquals("tries: ${list.tries()}", List(26) { 1 }, list.tries().drop(4))
+        threeWithAllTheirTriesAndTheRestOnce(list, all = 6)
         assertEquals(30, engine.state.value.batchFailed)
         assertTrue(engine.state.value.failed.all { it.reason == "The server didn't send the song." })
         assertTrue("the app tries them again by itself", catalogue.state.value.failed.values.all { it.network })
@@ -4356,8 +4361,7 @@ class DownloadsTest {
         val list = songs(1..12)
         run { engine.download(list) }
         until("the list is done with") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 12 }
-        assertEquals("tries: ${list.tries()}", listOf(3, 3, 3), list.tries().take(3))
-        assertEquals("tries: ${list.tries()}", List(8) { 1 }, list.tries().drop(4))
+        threeWithAllTheirTriesAndTheRestOnce(list, all = 3)
         assertTrue(engine.state.value.failed.all { it.reason == "The download was cut short." })
         assertTrue(catalogue.state.value.failed.values.all { it.network })
     }
