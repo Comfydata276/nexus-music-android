@@ -561,6 +561,38 @@ class JamShellTest {
         assertFalse(sees("Offline mode is on. Turn it off to join a Jam."))
     }
 
+    /** On its side Join is at the top and there is room for two boxes: the page goes to what is said. */
+    @Test
+    fun aRefusalIsBroughtIntoSightWithThePhoneOnItsSide() {
+        open(640, 360)
+        jam("door")
+        openJoinPage()
+        fun inSight(text: String) = waitFor("in sight: $text") {
+            nodes().firstOrNull { text in it.says && it.size.height > 0 && it.boundsInRoot.height >= it.size.height - 1 }
+        }
+        fun refuses(door: Door) {
+            (app.graph.jams.link.value as StandInJam).show(JamStandIns.joining)
+            frames()
+            (app.graph.jams.link.value as StandInJam).show(JamStandIns.left.copy(door = door))
+        }
+        val offline = "Offline mode is on. Turn it off to join a Jam."
+        app.graph.settings.update { it.copy(offline = true) }
+        frames()
+        try {
+            tap("Join")
+            inSight(offline)
+        } finally {
+            app.graph.settings.update { it.copy(offline = false) }
+            frames()
+        }
+        refuses(Door(linkWrong = "That isn't a Jam link."))
+        inSight("That isn't a Jam link.")
+        refuses(Door(nameWrong = "That name can't be used here. Pick another."))
+        inSight("That name can't be used here. Pick another.")
+        refuses(Door(wrong = "This Jam can't be joined from the app."))
+        inSight("This Jam can't be joined from the app.")
+    }
+
     @Test
     fun inTheJamItsPageHasLeavePeopleAndFindASong() {
         open()

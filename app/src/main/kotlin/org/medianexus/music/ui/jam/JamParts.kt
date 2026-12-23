@@ -155,7 +155,7 @@ internal fun WorkingLine(working: String, modifier: Modifier = Modifier, otherwi
         working.ifEmpty { otherwise },
         modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
         style = Theme.type.rowDetail.copy(color = if (working.isEmpty()) Theme.colors.muted else Theme.colors.accentBright),
-        minLines = 1, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        minLines = 1, maxLines = 3, overflow = TextOverflow.Ellipsis,
     )
 }
 

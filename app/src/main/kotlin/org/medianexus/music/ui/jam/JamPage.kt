@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardOptions
@@ -31,6 +33,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -110,10 +113,10 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
         seen.linkBox to seen.nameBox
     }
     fun join(at: String, name: String) {
+        keyboard?.hide()
         // The app's own refusal: nothing is pressed.
         offlineSaid = settings.offline
         if (offlineSaid) return
-        keyboard?.hide()
         link.press(Press.Join(at, name))
     }
     // Back while joining, the arrow's or the phone's, is Cancel; it does not leave the page.
@@ -130,7 +133,7 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
         val short = maxHeight < SHORT
         Column(Modifier.fillMaxSize()) {
             TitleBar(words[JamWord.JOIN_A_JAM], onBack = { if (joining) link.press(Press.Leave) else ui.navigator.backPressed() }) {
-                if (short) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { action() }
+                if (short) Row(Modifier.padding(end = barEnd), horizontalArrangement = Arrangement.spacedBy(8.dp)) { action() }
             }
             Column(
                 Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = Theme.dimens.pagePad, vertical = 8.dp),
@@ -190,9 +193,18 @@ private fun Label(text: String) = BasicText(text, style = Theme.type.label.copy(
 @Composable
 private fun Note(text: String) = BasicText(text, style = Theme.type.rowDetail.copy(color = Theme.colors.muted))
 
+/** What a title bar leaves at its end, made up to the page's own edge: a button there has one to line up with. */
+private val barEnd @Composable get() = Theme.dimens.pagePad - 4.dp
+
+/** What is wrong, scrolled to as it is said: with little room it stands below what is in sight. */
 @Composable
 private fun Wrong(text: String?) {
-    if (text != null) BasicText(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = Theme.colors.warm))
+    if (text == null) return
+    val place = remember { BringIntoViewRequester() }
+    // (There is nowhere to go before it has been laid out.)
+    var placed by remember { mutableStateOf(false) }
+    LaunchedEffect(text, placed) { if (placed) place.bringIntoView() }
+    BasicText(text, Modifier.bringIntoViewRequester(place).onGloballyPositioned { placed = true }.semantics { liveRegion = LiveRegionMode.Polite }, style = Theme.type.body.copy(color = Theme.colors.warm))
 }
 
 @Composable
@@ -206,7 +218,7 @@ private fun JoinedPage(link: JamLink, jam: Jam, seen: JamSeen) {
     Column(Modifier.fillMaxSize()) {
         // Leave is always in sight, with the keyboard up and on its side too.
         TitleBar(words[JamWord.IN_A_JAM], onBack = ui.navigator::backPressed) {
-            TextButton(words[JamWord.LEAVE], { link.press(Press.Leave) })
+            TextButton(words[JamWord.LEAVE], { link.press(Press.Leave) }, Modifier.padding(end = barEnd))
         }
         // (With the line lost or the host away, who is here and what was found are the last there was.)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
