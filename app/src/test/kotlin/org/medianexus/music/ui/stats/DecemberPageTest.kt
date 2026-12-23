@@ -192,8 +192,8 @@ class DecemberPageTest {
 
             val title = texts.firstOrNull { words(it).startsWith("Glass Lantern Glass Lantern") }
             assertNotNull("$tag: the first song's title is drawn", title)
-            assertTrue("$tag: title at most two lines", layout(title!!).lineCount <= 2)
-            assertTrue("$tag: title shortened with an ellipsis", words(title).endsWith("\u2026") && words(title).length < LONG_TITLE.length)
+            assertEquals("$tag: the title in full", LONG_TITLE, words(title!!))
+            whole(tag, title)
             val time = texts.single { words(it) == WHEN }
             whole(tag, time)
             assertTrue("$tag: the time inside the width", time.boundsInRoot.right <= widthPx + 0.5f)
@@ -235,6 +235,24 @@ class DecemberPageTest {
             assertNotNull("$tag: and can be chosen", genreRow.config.getOrNull(SemanticsActions.OnClick))
             assertNull("$tag: a row not in the library is no button", plain.config.getOrNull(SemanticsProperties.Role))
             assertNull("$tag: and cannot be chosen", plain.config.getOrNull(SemanticsActions.OnClick))
+        }
+    }
+
+    /** PHONE-FIX2 C: the first song's title stands whole on its card, however long, and an ordinary
+     *  one takes one line as before; its row in the list below is still shortened. */
+    @Test fun decemberFirstSongsLongTitleIsWholeOnItsCard() {
+        val long = List(16) { "Harbour Lantern" }.joinToString(" ").take(200).trim()
+        for (scale in listOf(1.0f, 1.3f)) {
+            val tag = "360dp@${scale}x"
+            val texts = unmerged(show(360, 4000, scale, mutableStateOf(DecemberFixtures.several(long))))
+            val title = texts.firstOrNull { words(it).startsWith("Harbour Lantern Harbour") }
+            assertNotNull("$tag: the title is drawn", title)
+            assertEquals("$tag: in full", long, words(title!!))
+            whole(tag, title)
+            assertTrue("$tag: and what follows is below it", texts.single { words(it) == WHEN }.boundsInRoot.top >= title.boundsInRoot.bottom)
+
+            val short = unmerged(show(360, 4000, scale, mutableStateOf(DecemberFixtures.several("Harbour Lantern")))).first { words(it) == "Harbour Lantern" }
+            assertEquals("$tag: an ordinary title on one line", 1, layout(short).lineCount)
         }
     }
 
