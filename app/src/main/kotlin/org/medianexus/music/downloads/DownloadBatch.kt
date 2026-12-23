@@ -55,3 +55,59 @@ internal class DownloadBatch {
         edited.clear()
     }
 }
+
+/**
+ * Songs listed as failed that the app is trying again by itself. The catalogue's own list lets
+ * go of a failure as its song is asked for; these are kept here (in memory) for as long as
+ * nothing has come of it, so that the person goes on seeing what they saw: a song that
+ * couldn't be downloaded, with Retry, not a download they never asked for. Main thread.
+ */
+internal class SecondTries {
+    private val listed = LinkedHashMap<String, Failed>()
+    /** Failed again, and that not written yet: still shown, no longer under way. */
+    private val ending = HashSet<String>()
+
+    /** The last listed first, as the catalogue's failures are shown. */
+    var rows: List<Failed> = emptyList()
+        get() {
+            if (changed) field = listed.values.toList().asReversed()
+            changed = false
+            return field
+        }
+        private set
+    private var changed = false
+
+    /** [rows], less any already back in the catalogue's list, `failed`: no song is shown twice. */
+    fun besides(failed: Map<String, Failed>): List<Failed> =
+        if (ending.none(failed::containsKey)) rows else rows.filterNot { it.song.id in failed }
+
+    operator fun contains(id: String): Boolean = id in listed && id !in ending
+
+    /** Whether they are all there is among the `asked` songs under way. */
+    fun areAll(asked: Int): Boolean = asked > 0 && listed.size - ending.size == asked
+
+    fun begin(again: Collection<Failed>) {
+        for (failed in again) {
+            ending -= failed.song.id
+            listed[failed.song.id] = failed
+            changed = true
+        }
+    }
+
+    /** It came, was cancelled or removed, or the person has asked for it. */
+    fun end(id: String) {
+        ending -= id
+        if (listed.remove(id) != null) changed = true
+    }
+
+    fun failedAgain(id: String) {
+        if (id in listed) ending += id
+    }
+
+    /** Its failure is in the catalogue's list again. (Asked for once more meanwhile, it stays.) */
+    fun written(id: String) {
+        if (id in ending) end(id)
+    }
+
+    fun keepOnly(asked: Set<String>) = listed.keys.filterNot(asked::contains).forEach(::end)
+}

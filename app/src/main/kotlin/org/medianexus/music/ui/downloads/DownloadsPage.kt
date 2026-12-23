@@ -165,7 +165,7 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 inline = inline,
                 // While anything is on its way, the batch, and the button cancels it all (as
                 // Windows' button does on its Downloads page).
-                download = if (!state.busy || state.removing) null else DownloadButton(1, state.batchSettled, state.batchTotal, state.progress) {
+                download = if (!state.downloading || state.removing) null else DownloadButton(1, state.batchSettled, state.batchTotal, state.progress) {
                     ui.askCancelAllDownloads()
                 },
             )
@@ -193,7 +193,7 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
             Held.ANDROID -> res.getString(R.string.waiting_for_android)
             Held.NOTHING -> null
         }
-        if (state.busy) {
+        if (state.downloading) {
             item(key = "busy", contentType = "heading") {
                 Column(Modifier.fillMaxWidth()) {
                     ListHeading(stringResource(R.string.downloading_now), action = stringResource(R.string.cancel_all), onAction = {
@@ -231,11 +231,12 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                 More(res.getQuantityString(R.plurals.more_waiting, waiting.more, waiting.more), stringResource(R.string.show_all)) { allActiveState.value = true }
             }
         }
-        if (state.failed.isNotEmpty()) {
+        val couldntBe = state.couldntBe
+        if (couldntBe.isNotEmpty()) {
             item(key = "failed", contentType = "heading") {
                 Column(Modifier.fillMaxWidth()) {
                     ListHeading(stringResource(R.string.couldnt_download_heading))
-                    DownloadPages.trouble(context, state.failed)?.let { trouble ->
+                    DownloadPages.trouble(context, couldntBe)?.let { trouble ->
                         BasicText(trouble, Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp), style = Theme.type.body.copy(color = colors.text))
                     }
                     FlowRow(Modifier.padding(horizontal = Theme.dimens.pagePad, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,14 +261,14 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
                     }
                 }
             }
-            val failures = Folded.of(state.failed, allFailed)
+            val failures = Folded.of(couldntBe, allFailed)
             if (allFailed && failures.shown.size > Folded.MOST + 1) item(key = "failed-fewer", contentType = "more") { More("", stringResource(R.string.show_fewer)) { allFailedState.value = false } }
             itemsIndexed(failures.shown, key = { _, it -> "failed/${it.song.id}" }, contentType = { _, _ -> "song" }) { index, failed ->
                 val song = failed.song
                 val row = remember(song) { rowOf(song) }
                 TrackRow(
                     row.copy(liked = song.id in liked),
-                    onClick = { ui.play(state.failed.map { it.song }, index, title) },
+                    onClick = { ui.play(couldntBe.map { it.song }, index, title) },
                     queueSong = song,
                     onMore = { ui.menu = SongMenu(song) },
                     mark = RowMark(SongState.Failed(failed.reason), unavailable = marks.offline && !marks.playsNow(song)),
@@ -279,7 +280,7 @@ private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
             }
         }
         when {
-            view.songs.isEmpty() && !state.busy && state.failed.isEmpty() -> item(key = "empty", contentType = "empty") {
+            view.songs.isEmpty() && !state.downloading && couldntBe.isEmpty() -> item(key = "empty", contentType = "empty") {
                 Box(Modifier.fillMaxWidth().heightIn(min = 280.dp)) {
                     PageStatus(PageState.Empty(stringResource(R.string.nothing_downloaded), stringResource(R.string.downloads_empty), R.drawable.ic_download))
                 }
@@ -378,6 +379,6 @@ internal fun summary(res: android.content.res.Resources, state: DownloadsState):
     val count = state.downloaded.size
     val base = if (count == 0 && !state.hasRemovableFiles) res.getString(R.string.nothing_downloaded)
         else res.getQuantityString(R.plurals.downloads_summary, count, count, Downloads.sizeLabel(state.bytes))
-    val waiting = state.active.size
+    val waiting = if (state.downloading) state.active.size else 0
     return if (waiting == 0) base else res.getQuantityString(R.plurals.on_their_way, waiting, base, waiting)
 }

@@ -198,7 +198,13 @@ object DownloadKeeper {
             context, 1, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val title = if (state.busy) context.getString(R.string.downloading_n_of, state.at, state.batchTotal) else context.getString(R.string.downloads)
+        val title = when {
+            state.downloading -> context.getString(R.string.downloading_n_of, state.at, state.batchTotal)
+            // Only the app trying again what is already listed as failed: Android wants a
+            // notification while it does, but there is no download of the person's to count.
+            state.busy -> context.getString(R.string.downloading_now)
+            else -> context.getString(R.string.downloads)
+        }
         val text = when (state.held) {
             Held.WIFI -> context.getString(R.string.waiting_for_wifi)
             Held.NETWORK -> context.getString(R.string.waiting_for_network)
@@ -217,7 +223,7 @@ object DownloadKeeper {
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setProgress(1000, (state.progress * 1000).toInt(), state.held == Held.NOTHING && state.active.none { it.state is SongState.Fetching } && state.busy)
+            .setProgress(if (state.onlySecondTries) 0 else 1000, (state.progress * 1000).toInt(), !state.onlySecondTries && state.held == Held.NOTHING && state.active.none { it.state is SongState.Fetching } && state.busy)
             .build()
     }
 }

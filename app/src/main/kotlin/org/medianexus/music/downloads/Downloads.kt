@@ -91,6 +91,11 @@ data class DownloadsState(
     /** On their way, in the order they'll arrive. */
     val active: List<Active> = emptyList(),
     val failed: List<Failed> = emptyList(),
+    /** Songs that were in [failed] and that the app is trying again by itself. */
+    val secondTries: List<Failed> = emptyList(),
+    /** Every song under way is one of [secondTries]: nothing the person asked for is arriving,
+     *  so it isn't shown as a download (see [downloading] and [couldntBe]). */
+    val onlySecondTries: Boolean = false,
     val collections: List<DownloadedList> = emptyList(),
     val held: Held = Held.NOTHING,
     /** This batch: how many songs it has, and how many of them are done or failed (Windows'
@@ -138,6 +143,14 @@ data class DownloadsState(
     }
 
     val busy: Boolean get() = active.isNotEmpty()
+
+    /** Whether the person is shown a download with its count: something is under way that is
+     *  not only the app trying again, by itself, what is already listed as failed. */
+    val downloading: Boolean get() = busy && !onlySecondTries
+
+    /** The songs shown as the ones that couldn't be downloaded. One the app is trying again by
+     *  itself stays among them, unless it is shown as part of a download the person asked for. */
+    val couldntBe: List<Failed> by lazy { if (downloading || secondTries.isEmpty()) failed else secondTries + failed }
     val batchInProgress: Boolean get() = busy || recordingFailures
 
     /** How many of the batch's songs are done with, however each ended. */
@@ -285,6 +298,7 @@ class Downloads(
      *  each is read from the catalogue, not counted from Media3's events, which a song asked
      *  for again, or removed meanwhile, would throw out. */
     private val batch = DownloadBatch()
+    private val secondTries = SecondTries()
     private val queue = DownloadQueue()
     private val changes = catalogue.observeChanges()
     private var recordingFailures = 0
@@ -666,11 +680,16 @@ class Downloads(
             requireOpen()
             if (needed + owed + spare() > free) return Asked.NoRoom(needed + owed, free)
         }
+        var triedAgain = emptyList<Failed>()
         val recorded = onDisk {
             if (!stillCurrent()) return@onDisk false
             if (list != null && !catalogue.keep(list.copy(at = list.at.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000)))) return@onDisk false
             if (own && !catalogue.single(proper.map { it.id })) return@onDisk false
-            if (fresh.isNotEmpty()) catalogue.clearFailures(fresh.map { it.id })
+            if (fresh.isNotEmpty()) {
+                val failed = catalogue.state.value.failed
+                if (quietly || quietIds.isNotEmpty()) triedAgain = fresh.mapNotNull { song -> failed[song.id]?.takeIf { quietly || song.id in quietIds } }
+                catalogue.clearFailures(fresh.map { it.id })
+            }
             true
         }
         // The disk or room check could have yielded to a newer page. This is the
@@ -686,6 +705,22 @@ class Downloads(
             if (own) proper.mapTo(later.singles) { it.id }
         }
         uncallRetained(proper.map { it.id })
+        // The app was trying these again by itself, and now the person asks for them: from here
+        // they are as any song asked for (counted, said, and with all their tries before them).
+        val taken = if (byHand) proper.filter { it.id in asks && it.id in secondTries } else emptyList()
+        if (taken.isNotEmpty()) {
+            songTries.afresh()
+            for (song in taken) {
+                songTries.forget(song.id)
+                secondTries.end(song.id)
+            }
+            batch.addAll(taken.map { it.id })
+        }
+        if (fresh.isEmpty() && taken.isNotEmpty()) {
+            publish()
+            list?.coverArt?.takeIf { it.isNotEmpty() }?.let { keepCover(it) }
+            return if (reach.value.offline) Asked.Offline else Asked.Started(taken.size, taken.first())
+        }
         if (fresh.isEmpty()) {
             if (list != null || own) {
                 publish()
@@ -697,6 +732,7 @@ class Downloads(
         val (quiet, said) = fresh.map { it.id }.partition { quietly || it in quietIds }
         batch.addAll(said)
         batch.addAll(quiet, quietly = true)
+        secondTries.begin(triedAgain)
         val freshIds = fresh.mapTo(HashSet()) { it.id }
         calledOff.removeAll(freshIds)
         submittedForRemoval.removeAll(freshIds)
@@ -713,7 +749,7 @@ class Downloads(
         publish()
         // Covers for the lists, kept where the system won't clear them.
         list?.coverArt?.takeIf { it.isNotEmpty() }?.let { keepCover(it) }
-        return if (reach.value.offline) Asked.Offline else Asked.Started(fresh.size, fresh.first())
+        return if (reach.value.offline) Asked.Offline else Asked.Started(taken.size + fresh.size, (taken + fresh).first())
     }
 
     /** The room that what is queued or arriving still needs: what each is expected to come
@@ -949,6 +985,7 @@ class Downloads(
         for (id in ids) {
             manager.removeDownload(id)
             asks.remove(id)
+            secondTries.end(id)
         }
         batch.removeAll(ids.filter { !catalogue.has(it) }.toSet())
         publish()
@@ -1011,7 +1048,8 @@ class Downloads(
         requireOpen()
         if (!onlyNetwork) {
             val snapshot = catalogue.state.value
-            val songs = (snapshot.failed.values.map { it.song } +
+            // (One the app is trying again by itself is still shown as failed, with Retry.)
+            val songs = (secondTries.rows.asReversed().map { it.song } + snapshot.failed.values.map { it.song } +
                 snapshot.songs.values.filter { it.stale }.map { it.song }).distinctBy { it.id }
             if (startupWithdrawalUnderway()) return Asked.RemovalPending
             return if (songs.isNotEmpty()) download(songs) else afterRemoval {
@@ -1103,6 +1141,7 @@ class Downloads(
                 submittedForRemoval += waiting
                 waiting.forEach(manager::removeDownload)
                 waiting.forEach(asks::remove)
+                waiting.forEach(secondTries::end)
             }
             val result = try {
                 onDisk {
@@ -1811,6 +1850,7 @@ class Downloads(
             for (download in downloadManager.currentDownloads) if (!download.isTerminalState && download.state != Download.STATE_REMOVING) ask(download)?.let { asks[it.song.id] = it }
             queue.reset(downloadManager.currentDownloads) { download -> asks[download.request.id]?.song ?: ask(download)?.song }
             if (reopened != null) {
+                secondTries.keepOnly(asks.keys)
                 reopening = null
                 reopened.complete(Unit)
                 return
@@ -1892,6 +1932,7 @@ class Downloads(
             when (download.state) {
                 Download.STATE_COMPLETED -> {
                     asks.remove(id)
+                    secondTries.end(id)
                     catalogue.entry(id)?.song?.coverArt?.takeIf { it.isNotEmpty() }?.let { cover ->
                         // Have the artwork kept too, for when the server can't be reached.
                         keepCover(cover)
@@ -1899,7 +1940,9 @@ class Downloads(
                 }
                 Download.STATE_FAILED -> {
                     val song = asks.remove(id)?.song ?: ask(download)?.song
+                    if (song == null) secondTries.end(id)
                     if (song != null) {
+                        secondTries.failedAgain(id)
                         val failure = finalException?.let { generateSequence<Throwable>(it) { e -> e.cause }.firstNotNullOfOrNull { e -> e as? DownloadFailure } }
                         // Written off the main thread (and a write that fails, the phone
                         // being full, is said and not thrown: see Catalogue).
@@ -1910,6 +1953,7 @@ class Downloads(
                                 onDisk { catalogue.failed(failed) }
                             } finally {
                                 recordingFailures--
+                                secondTries.written(id)
                                 publish(urgent = false)
                             }
                         }
@@ -1918,6 +1962,7 @@ class Downloads(
                 }
                 Download.STATE_REMOVING -> {
                     asks.remove(id)
+                    secondTries.end(id)
                     selectedRows?.takeUnless { it.waitForFinish }?.heard(id)
                 }
                 else -> if (currentAsk != null && id !in asks) asks[id] = currentAsk
@@ -1930,6 +1975,7 @@ class Downloads(
             onPublicationRow?.invoke()
             queue.remove(id)
             asks.remove(id)
+            secondTries.end(id)
             submittedForRemoval.remove(id)
             if (selectedRows?.heard(id) == true) return
             if (!clearing) publish()
@@ -2023,6 +2069,8 @@ class Downloads(
             downloaded = snapshot.songs,
             active = active,
             failed = failed,
+            secondTries = secondTries.besides(snapshot.failed),
+            onlySecondTries = secondTries.areAll(asks.size),
             collections = snapshot.collections,
             held = held,
             batchTotal = batch.size,

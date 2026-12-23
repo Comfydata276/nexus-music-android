@@ -4506,6 +4506,7 @@ class DownloadsTest {
         lostAlbumLookedAtAgain(engine, answer)
         run { engine.cancel(listOf("s10")) }
         until("cancelled") { engine.state.value.active.none { it.song.id == "s10" } }
+        assertEquals((5..9).map { "s$it" }, engine.state.value.couldntBe.map { it.song.id }.sorted())
         // The server has them again.
         answerFor = null
         answer.countDown()
