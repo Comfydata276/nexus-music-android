@@ -141,9 +141,11 @@ class NowPlayingWhileFollowingTest {
 
     private fun linkSays(what: Word) {
         word = what
-        val asked = link.lastAsked
         link.wake()
-        waitFor("the link says $what") { link.taken.value > asked && followed() == (what == Word.DEN) }
+        // (What it shows, not the number of its turn: a wake joins one that is queued already.)
+        waitFor("the link says $what") {
+            followed() == (what == Word.DEN) && link.state.value != null && (!oneHost || link.host.value?.judged == (what != Word.NOT_YET))
+        }
         frames()
     }
 
