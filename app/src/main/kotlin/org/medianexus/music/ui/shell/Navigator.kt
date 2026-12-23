@@ -13,6 +13,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.staticCompositionLocalOf
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.medianexus.music.R
@@ -103,6 +104,18 @@ enum class Tab(val root: Route, @param:StringRes val label: Int, @param:Drawable
 @Serializable
 data class Place(val route: Route, val id: Long)
 
+/** What one visit to a page keeps while another page covers it, when it is no part of the saved
+ *  history: in memory only, gone when the visit ends ([Navigator.memory]). */
+class PlaceMemory {
+    private val kept = HashMap<String, Any>()
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> keep(name: String, make: () -> T): T = kept.getOrPut(name, make) as T
+}
+
+/** The [PlaceMemory] of the page being drawn; null for one drawn on its own (a test). */
+val LocalPlaceMemory = staticCompositionLocalOf<PlaceMemory?> { null }
+
 /** How the last change of page came about, so it can be animated to suit. */
 enum class Motion { PUSH, POP, SWITCH }
 
@@ -136,6 +149,9 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
     }
 
     fun stack(tab: Tab): List<Place> = stacks.getValue(tab)
+
+    /** The [PlaceMemory] of a place in the history; a place no longer in it has none to find. */
+    fun memory(id: Long): PlaceMemory = PlaceMemory()
 
     /** What's shown, bottom to top: Home's history under the current tab's, so that Back
      *  (and its preview) leads from a tab's first page to Home. */

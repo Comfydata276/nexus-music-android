@@ -1656,6 +1656,79 @@ class DecemberRouteTest {
         }
     }
 
+    /** The first chart's readings on the page, brought into view: one bar each, in order. */
+    private fun ScrollVisit.bars(): List<SemanticsNode> {
+        fun inView() = nodes(activity)
+            .firstOrNull { it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) && it.boundsInRoot.height > 0 && it.children.size > 2 && it.children.all { bar -> bar.config.contains(SemanticsProperties.Selected) } }
+            ?.children
+        for (index in 0..40) {
+            if (runCatching { list().config[SemanticsActions.ScrollToIndex].action!!.invoke(index) }.isFailure) break
+            settle()
+            inView()?.let { return it }
+        }
+        throw AssertionError("no chart with readings: ${nodes(activity).map(::nodeText).filter(String::isNotBlank)}")
+    }
+
+    private fun ScrollVisit.chosenBar(): Int = bars().indexOfFirst { it.config[SemanticsProperties.Selected] }
+
+    private fun ScrollVisit.press(text: String) {
+        assertTrue(list().config[SemanticsActions.ScrollToIndex].action!!.invoke(0))
+        settle()
+        val chip = waitUi(activity, 360, 640, "'$text' to press") {
+            nodes(activity).firstOrNull { nodeText(it) == text && it.config.contains(SemanticsActions.OnClick) }
+        }
+        assertTrue(chip.config[SemanticsActions.OnClick].action!!.invoke())
+        settle()
+    }
+
+    /** PHONE-FIX2 B: the third bar chosen and read, an artist opened, Back; then Now Playing. */
+    private fun ScrollVisit.keepsItsBar() {
+        assertEquals("the first bar to begin with", 0, chosenBar())
+        assertTrue(bars()[2].config[SemanticsActions.OnClick].action!!.invoke())
+        settle()
+        assertEquals(2, chosenBar())
+
+        ui.open(Route.Artist("art-1", "Lantern Crew"))
+        settle()
+        settleWorker(nexus)
+        assertEquals("cleared", status())
+        ui.navigator.backPressed()
+        ready()
+        assertEquals("the bar chosen before the artist was opened", 2, chosenBar())
+
+        ui.nowPlaying = true
+        settle()
+        settleWorker(nexus)
+        assertEquals("cleared", status())
+        ui.nowPlaying = false
+        ready()
+        assertEquals("the bar chosen before Now Playing was opened", 2, chosenBar())
+    }
+
+    @Test fun decemberKeepsItsChosenBarThroughAnArtistAndNowPlaying() {
+        val page = ScrollVisit(december = true)
+        page.keepsItsBar()
+        // Another visit is another reading of it.
+        page.ui.navigator.backPressed()
+        page.settle()
+        page.enterDecember()
+        page.ready()
+        assertEquals("a new visit starts at the first bar", 0, page.chosenBar())
+    }
+
+    @Test fun statsKeepItsChosenBarThroughAnArtistAndNowPlayingAndAnotherPeriodStartsAtTheFirst() {
+        val page = ScrollVisit(december = false)
+        page.press("This month")
+        page.ready()
+        page.keepsItsBar()
+        page.press("This week")
+        page.ready()
+        assertEquals("another period starts at the first bar", 0, page.chosenBar())
+        page.press("This month")
+        page.ready()
+        assertEquals("and so does the period come back to", 0, page.chosenBar())
+    }
+
     @Test fun statsBackKeepsFirstVisibleItem() = ScrollVisit(december = false).openAndReturn()
 
     @Test fun decemberBackKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn()

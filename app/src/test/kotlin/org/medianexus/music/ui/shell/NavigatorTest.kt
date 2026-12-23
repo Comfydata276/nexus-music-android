@@ -149,4 +149,27 @@ class NavigatorTest {
         val back = Navigator.saver(run) { 4L }.restore(older)!!
         assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), back.routes())
     }
+
+    /** What a page keeps while another covers it is its visit's alone, and goes when that ends. */
+    @Test
+    fun aPagesMemoryLastsAsLongAsItsVisit() {
+        val nav = Navigator.fresh()
+        nav.select(Tab.LIBRARY)
+        nav.open(Route.Stats(0))
+        val stats = nav.visible.last().id
+        nav.open(Route.December)
+        val december = nav.visible.last().id
+        nav.memory(stats).keep("n") { mutableListOf(1) } += 2
+        nav.memory(december).keep("n") { mutableListOf(7) }
+        nav.open(Route.Artist("a"))
+        nav.select(Tab.HOME)
+        assertEquals("kept under another page and another tab", listOf(1, 2), nav.memory(stats).keep("n") { mutableListOf<Int>() })
+        assertEquals(listOf(7), nav.memory(december).keep("n") { mutableListOf<Int>() })
+
+        nav.removeDecember()
+        assertEquals("gone with December", emptyList<Int>(), nav.memory(december).keep("n") { mutableListOf<Int>() })
+        assertEquals(listOf(1, 2), nav.memory(stats).keep("n") { mutableListOf<Int>() })
+        val saved = with(Navigator.saver) { SaverScope { true }.save(nav) }!!
+        assertEquals("nothing of it in the saved history", emptyList<Int>(), Navigator.saver.restore(saved)!!.memory(stats).keep("n") { mutableListOf<Int>() })
+    }
 }
