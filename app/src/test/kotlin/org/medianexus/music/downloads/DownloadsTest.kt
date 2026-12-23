@@ -4540,6 +4540,161 @@ class DownloadsTest {
         assertEquals(50_000, synchronized(asked) { asked.last { it.url.encodedPath.contains("stream") && it.url.queryParameter("id") == "s1" } }.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toInt())
     }
 
+    // ---- a song listed as failed keeps what it has through a restart (PHONE-FIX2, E) ----
+
+    /** A song listed as failed that waits for Retry, with the first 50,000 bytes of it in a part
+     *  and [record] beside that, as an earlier run of the app left them. */
+    private fun failedPartWay(id: String, record: String?): Song {
+        val song = song(id)
+        catalogue.failed(Failed(song, "The server refused it (HTTP 404).", network = false))
+        partFile(id).writeBytes(files.getValue(id).copyOf(50_000))
+        if (record != null) metaFile(id).writeText(record)
+        return song
+    }
+
+    /** The app opened, and its sweep of the folder over (nothing is accepted before that). */
+    private fun openedAndSwept(): Downloads = pacedEngine().also { engine -> run { engine.download(emptyList()) } }
+
+    private fun partFile(id: String) = File(catalogue.dir, SongFetch.partName("$id.flac"))
+    private fun metaFile(id: String) = File(catalogue.dir, SongFetch.metaName("$id.flac"))
+    private fun recordOf(of: PartOf): String = kotlinx.serialization.json.Json.encodeToString(PartOf.serializer(), of)
+
+    /** The record of a part that can be carried on from. */
+    private val sound = PartOf(etag = "\"one\"", total = 200_000, synced = 50_000)
+
+    /** Each request for `id`'s bytes: the byte it asks from, and the copy it asks for the rest of. */
+    private fun requestsFor(id: String): List<Pair<Int, String?>> = synchronized(asked) {
+        asked.filter { it.url.encodedPath.contains("stream") && it.url.queryParameter("id") == id }
+            .map { (it.headers["Range"]?.removePrefix("bytes=")?.substringBefore('-')?.toInt() ?: 0) to it.headers["If-Range"] }
+    }
+
+    /** The song as it is at the server now, whose tag is [tag]: whole, or the rest from `from`. */
+    private fun tagged(id: String, from: Int, tag: String): MockResponse {
+        val bytes = files.getValue(id)
+        val builder = MockResponse.Builder().setHeader("Content-Type", "audio/flac").setHeader("Accept-Ranges", "bytes").setHeader("ETag", tag).setHeader("Date", GatedServer.now())
+        if (from > 0) builder.code(206).setHeader("Content-Range", "bytes $from-${bytes.size - 1}/${bytes.size}") else builder.code(200)
+        return builder.body(Buffer().write(bytes, from, bytes.size - from)).build()
+    }
+
+    @Test
+    fun aSongListedAsFailedIsCarriedOnFromItsPartAfterARestart() {
+        val first = pacedEngine()
+        answerFor = { id, from -> if (id == "s1") cutAt("s1", from, 50_000) else null }
+        run { first.download(listOf(song("s1"))) }
+        until("failed") { first.state.value.failed.isNotEmpty() && !first.state.value.batchInProgress }
+        assertEquals(50_000L, partFile("s1").length())
+        first.release()
+        made.remove(first)
+        idle()
+        answerFor = null
+        val before = requestsFor("s1").size
+        val again = pacedEngine()
+        until("came") { catalogue.has("s1") && !again.state.value.batchInProgress }
+        assertEquals(listOf(50_000), requestsFor("s1").drop(before).map { it.first })
+        assertArrayEquals(files["s1"], catalogue.fileOf("s1")!!.readBytes())
+        assertTrue(again.state.value.failed.isEmpty())
+        assertTrue("its part and record are gone", catalogue.dir.listFiles()!!.none { SongFetch.stemOfPart(it.name) == "s1" })
+    }
+
+    /** The song kept in part is another one at the server by the time the app is opened again:
+     *  never joined, whichever way the server answers. */
+    private fun changedMeanwhile(size: Int, answer: (Int) -> MockResponse) {
+        failedPartWay("s1", recordOf(sound))
+        val now = ByteArray(size) { (it * 11 + 3).toByte() }
+        files["s1"] = now
+        answerFor = { id, from -> if (id == "s1") answer(from) else null }
+        val engine = openedAndSwept()
+        run { engine.retryFailed() }
+        until("came") { catalogue.has("s1") && !engine.state.value.busy }
+        assertEquals("the rest was asked for, of that copy only", 50_000 to "\"one\"", requestsFor("s1").first())
+        assertArrayEquals("the new song, whole", now, catalogue.fileOf("s1")!!.readBytes())
+        assertEquals(size.toLong(), catalogue.entry("s1")!!.bytes)
+        assertTrue(catalogue.dir.listFiles()!!.none { SongFetch.stemOfPart(it.name) == "s1" })
+    }
+
+    @Test
+    fun aFailedSongReplacedWithOneOfAnotherTagIsFetchedWholeAfterARestart() = changedMeanwhile(200_000) { tagged("s1", 0, "\"two\"") }
+
+    @Test
+    fun aFailedSongReplacedWithOneOfAnotherLengthIsFetchedWholeAfterARestart() = changedMeanwhile(260_000) { tagged("s1", 0, "\"two\"") }
+
+    @Test
+    fun aServerThatSendsTheRestOfAnotherCopyIsNotBelievedAfterARestart() {
+        // (Its condition ignored: the rest of the new copy is sent, under the new copy's tag.)
+        changedMeanwhile(200_000) { from -> tagged("s1", from, "\"two\"") }
+    }
+
+    @Test
+    fun aServerThatSendsTheRestOfALongerCopyIsNotBelievedAfterARestart() {
+        // (And one that says the old tag of a file that has another length.)
+        changedMeanwhile(260_000) { from -> tagged("s1", from, "\"one\"") }
+    }
+
+    @Test
+    fun aPartWithoutARecordThatFitsItIsNotCarriedOnAfterARestart() {
+        val records = listOf(
+            null, // none beside it
+            "{", // one that can't be read
+            recordOf(sound.copy(etag = "")), // nothing the server can be asked about
+            recordOf(sound.copy(etag = "", modified = "Mon, 23 Nov 2026 07:57:08 GMT", date = "Mon, 23 Nov 2026 07:57:09 GMT")), // a date too close to vouch
+            recordOf(sound.copy(synced = 0)), // nothing of it known to be on the disk
+            recordOf(sound.copy(total = 50_000)), // of a song no longer than the part
+        )
+        val songs = records.mapIndexed { n, record -> failedPartWay("s${n + 1}", record) }
+        val engine = openedAndSwept()
+        for (song in songs) assertTrue("${song.id}: kept at the start", partFile(song.id).exists())
+        run { engine.retryFailed() }
+        until("all came") { songs.all { catalogue.has(it.id) } && !engine.state.value.busy }
+        for (song in songs) {
+            assertEquals(song.id, listOf(0 to null), requestsFor(song.id))
+            assertArrayEquals(song.id, files[song.id], catalogue.fileOf(song.id)!!.readBytes())
+        }
+    }
+
+    @Test
+    fun removingASongListedAsFailedTakesItsPartAfterARestart() {
+        failedPartWay("s1", recordOf(sound))
+        failedPartWay("s2", recordOf(sound))
+        val engine = openedAndSwept()
+        assertTrue("kept at the start", partFile("s1").exists() && metaFile("s1").exists() && partFile("s2").exists())
+        var done: Boolean? = null
+        engine.remove(listOf("s1")) { done = it }
+        until("removed") { done != null }
+        assertEquals(true, done)
+        assertFalse(partFile("s1").exists() || metaFile("s1").exists())
+        assertEquals(listOf("s2"), engine.state.value.failed.map { it.song.id })
+        assertTrue("the other one's stays", partFile("s2").exists() && metaFile("s2").exists())
+        assertTrue(run { engine.removeAll() })
+        assertFalse(partFile("s2").exists() || metaFile("s2").exists())
+        assertTrue(engine.state.value.failed.isEmpty())
+    }
+
+    @Test
+    fun onlyThePartOfASongListedAsFailedIsSparedAtTheStart() {
+        failedPartWay("s1", recordOf(sound))
+        // Nobody's: the part of a song neither asked for nor listed, and a whole file with no
+        // mark, the listed song's too.
+        partFile("s2").writeBytes(ByteArray(5_000))
+        metaFile("s2").writeText(recordOf(sound))
+        val whole = listOf("s1.flac", "s1.r.flac", "s2.flac").map { File(catalogue.dir, it).apply { writeBytes(ByteArray(9_000)) } }
+        openedAndSwept()
+        assertTrue("kept", partFile("s1").exists() && metaFile("s1").exists())
+        assertFalse("swept", partFile("s2").exists() || metaFile("s2").exists())
+        for (file in whole) assertFalse(file.name, file.exists())
+    }
+
+    @Test
+    fun theKeptPartOfASongListedAsFailedCountsInTheRoomTaken() {
+        failedPartWay("s1", recordOf(sound))
+        val engine = openedAndSwept()
+        run { engine.download(listOf(song("s2"))) }
+        until("downloaded") { catalogue.has("s2") && !engine.state.value.busy }
+        val all = catalogue.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        until("measured") { engine.state.value.occupied == all }
+        assertEquals("what the person is told", all, engine.state.value.bytes)
+        assertTrue("$all", all >= 200_000L + 50_000L)
+    }
+
     private companion object {
         /** How long another thread is given to do what a test waits for before it is taken
          *  never to happen: nothing here is ordered by time, so this only ends a test that
