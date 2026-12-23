@@ -418,9 +418,11 @@ class PlayerConnection(
     /**
      * A song's radio (Windows' `play_radio`): the song now, in order, and songs like it lined
      * up after it by autoplay as soon as it starts, whatever the autoplay setting (see
-     * [AutoplayRunner]). The song doesn't wait for the others to be found.
+     * [AutoplayRunner]). The song doesn't wait for the others to be found. `tapped`: the song
+     * itself was tapped (Search), not "Start radio": in a Jam it is that song that is asked for.
      */
-    fun playRadio(song: Song, context: String) = play(listOf(song), 0, context, Autoplay.RADIO_SOURCE, shuffle = false)
+    fun playRadio(song: Song, context: String, tapped: Boolean = false) =
+        play(playArgs(listOf(song), 0, context, Autoplay.RADIO_SOURCE, shuffle = false).apply { putBoolean(TAPPED, tapped) })
 
     /** Sends a PLAY made by [playArgs] or [pageArgs]. */
     fun play(args: Bundle) {
@@ -479,11 +481,13 @@ class PlayerConnection(
      * Something of the person's own played while in a Jam. A song they chose is asked of the Jam,
      * by its title and artist: that song only, never the rest of its list. A list started by its
      * button, a station or a song's radio cannot be: they are asked whether to leave the Jam and
-     * play it here.
+     * play it here. (A song tapped in Search starts its radio too, but it is the song they chose.)
      */
     private fun playInJam(joined: JamLink, args: Bundle) {
         val source = args.getString("source").orEmpty()
-        if (args.getBoolean("anyStart") || args.getString("startId") == null || source == Autoplay.RADIO_SOURCE || source == RADIO_STATIONS) {
+        if (args.getBoolean("anyStart") || args.getString("startId") == null || source == RADIO_STATIONS ||
+            source == Autoplay.RADIO_SOURCE && !args.getBoolean(TAPPED)
+        ) {
             jams.askToLeave { playArgsHere(args, null) }
             return
         }
@@ -852,6 +856,8 @@ class PlayerConnection(
 
     companion object {
         private const val TICK_MILLIS = 250L
+        /** In a PLAY of [playRadio]'s: the song itself was tapped. */
+        private const val TAPPED = "songTapped"
 
         /**
          * A look-up, then `act` with what it found, on `on`: only if `stands` still holds then

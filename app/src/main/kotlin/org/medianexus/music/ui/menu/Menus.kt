@@ -467,10 +467,11 @@ private fun Ui.rate(song: Song, stars: Int, res: android.content.res.Resources) 
 // ---- Radio --------------------------------------------------------------------------------
 
 /** "Start radio from this song": the song now, and others like it after (Windows'
- *  `play_radio`; the songs are found by the player, see `Autoplay`). */
-fun Ui.startRadio(song: Song) {
+ *  `play_radio`; the songs are found by the player, see `Autoplay`). `tapped`: the song itself
+ *  was tapped, in Search. */
+fun Ui.startRadio(song: Song, tapped: Boolean = false) {
     if (song.id.isEmpty() || song.radioUrl.isNotEmpty()) return
-    player.playRadio(song, graph.resources.getString(R.string.song_radio, song.title))
+    player.playRadio(song, graph.resources.getString(R.string.song_radio, song.title), tapped)
 }
 
 // ---- The parts these sheets are made of ---------------------------------------------------

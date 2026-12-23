@@ -252,6 +252,15 @@ class JamRoutesTest {
     }
 
     @Test
+    fun aSongTappedInSearchIsAskedOfTheJamAlthoughItStartsARadioOutsideIt() = inEach { jam, what ->
+        player.playRadio(Song(id = "b", title = "Tin Roof", artist = "Ada Quill"), "Tin Roof radio", tapped = true)
+        until("the song is asked for ($what)") { jam.presses.isNotEmpty() }
+        val press = jam.presses.single() as Press.Own
+        assertEquals(Triple("Tin Roof", "Ada Quill", When.NOW), Triple(press.title, press.artist, press.at))
+        assertNull(what, player.jams.question.value)
+    }
+
+    @Test
     fun aListAStationAndARadioAskFirstAndStayMeansNothing() = inEach { jam, what ->
         val songs = List(3) { Song(id = "a$it", title = "Listed $it") }
         for (start in listOf<() -> Unit>(

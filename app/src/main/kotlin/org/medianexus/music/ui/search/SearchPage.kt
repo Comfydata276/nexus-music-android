@@ -110,7 +110,7 @@ import org.medianexus.music.ui.requests.notInYourLibrary
  * searches only the songs on the phone (`LocalSearch`, as the car does), and says so.
  */
 @Composable
-fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, playSong = Ui::startRadio)
+fun SearchPage() = SearchPage(null, rememberTextFieldState(), null, playSong = { ui, song -> ui.startRadio(song, tapped = true) })
 
 @Composable
 internal fun SearchPage(
