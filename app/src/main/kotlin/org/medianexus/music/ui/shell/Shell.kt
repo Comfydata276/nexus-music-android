@@ -71,6 +71,7 @@ import org.medianexus.music.store.SettingsDamage
 import org.medianexus.music.ui.home.HomePage
 import org.medianexus.music.ui.library.AlbumsPage
 import org.medianexus.music.ui.library.LibraryPage
+import org.medianexus.music.ui.link.another
 import org.medianexus.music.ui.lists.AlbumPage
 import org.medianexus.music.ui.lists.ArtistPage
 import org.medianexus.music.ui.lists.GenrePage
@@ -88,6 +89,12 @@ import org.medianexus.music.ui.search.SearchPage
 import org.medianexus.music.ui.settings.DiagnosticsPage
 import org.medianexus.music.ui.settings.SettingsPage
 import org.medianexus.music.ui.theme.Theme
+
+/** Whether Now Playing shows another device's song, as it decides that itself (its `steered`). */
+private fun following(graph: Graph): Boolean {
+    val link = graph.phoneLink ?: return false
+    return if (org.medianexus.music.ui.link.oneHost) link.host.value?.another == true else link.state.value?.steering != null
+}
 
 /**
  * The app once signed in: the page, any notices, the mini player and the bottom bar; over
@@ -126,7 +133,11 @@ fun Shell(graph: Graph) {
     val reported by graph.player.reported.collectAsStateWithLifecycle()
     // (In a Jam what plays is the Jam's: this phone's own player may well be empty.)
     val inJam = org.medianexus.music.ui.jam.joinedJam(graph) != null
-    LaunchedEffect(song == null, reported, inJam) { if (song == null && reported && !inJam) ui.nowPlaying = false }
+    // (Following another device it shows that device's song. Asked only as the player speaks: no
+    // longer following, by itself, closes nothing.)
+    LaunchedEffect(song == null, reported, inJam) {
+        if (song == null && reported && !inJam && !following(graph)) ui.nowPlaying = false
+    }
     val access by graph.requestsRouter.access.collectAsStateWithLifecycle()
     val activeRoute = navigator.visible.lastOrNull()?.route
     val requestsOpen = activeRoute == Route.Requests && !ui.nowPlaying
