@@ -4642,13 +4642,29 @@ class DownloadsTest {
         )
         val songs = records.mapIndexed { n, record -> failedPartWay("s${n + 1}", record) }
         val engine = openedAndSwept()
-        for (song in songs) assertTrue("${song.id}: kept at the start", partFile(song.id).exists())
+        // (No use to its next try, so nothing to keep; the song is listed and tried as before.)
+        for (song in songs) assertFalse("${song.id}: swept at the start", partFile(song.id).exists() || metaFile(song.id).exists())
+        assertEquals(songs.map { it.id }.toSet(), engine.state.value.failed.map { it.song.id }.toSet())
         run { engine.retryFailed() }
         until("all came") { songs.all { catalogue.has(it.id) } && !engine.state.value.busy }
         for (song in songs) {
             assertEquals(song.id, listOf(0 to null), requestsFor(song.id))
             assertArrayEquals(song.id, files[song.id], catalogue.fileOf(song.id)!!.readBytes())
         }
+    }
+
+    @Test
+    fun ofASongListedAsFailedOnlyWhatCanBeCarriedOnIsKeptAtTheStart() {
+        failedPartWay("s1", recordOf(sound))
+        // The same song asked for in MP3 quality, cut short: a conversion has no record.
+        val converted = File(catalogue.dir, SongFetch.partName("s1.mp3")).apply { writeBytes(ByteArray(30_000)) }
+        // One that is only ever a conversion, and a record whose part is gone.
+        failedPartWay("s2", null)
+        catalogue.failed(Failed(song("s3"), "The server refused it (HTTP 404).", network = false))
+        metaFile("s3").writeText(recordOf(sound))
+        openedAndSwept()
+        assertTrue("kept, both of them", partFile("s1").length() == 50_000L && metaFile("s1").exists())
+        for (file in listOf(converted, partFile("s2"), metaFile("s3"))) assertFalse(file.name, file.exists())
     }
 
     @Test
