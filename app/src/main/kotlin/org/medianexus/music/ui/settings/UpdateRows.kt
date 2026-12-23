@@ -16,6 +16,7 @@ import java.text.DateFormat
 import java.util.Date
 import org.medianexus.music.Graph
 import org.medianexus.music.R
+import org.medianexus.music.jam.JamSide
 import org.medianexus.music.update.Failure
 import org.medianexus.music.update.Moment
 import org.medianexus.music.update.Updater
@@ -29,28 +30,11 @@ import org.medianexus.music.ui.parts.TextButton
  * Windows has them (update/Updater.kt). Nothing in a build without the updater.
  */
 @Composable
-internal fun UpdateRows(updater: Updater) {
+internal fun UpdateRows(updater: Updater, jams: JamSide) {
     val view by updater.view.collectAsStateWithLifecycle()
     val installerUnanswered by updater.installerUnanswered.collectAsStateWithLifecycle()
     val status = view.status
-    val words = buildList {
-        add(statusWords(status))
-        if (installerUnanswered) add(stringResource(R.string.update_installer_unanswered))
-        (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it)) }
-        if (status is Updater.Status.Ready && view.heldBy == null && view.sessionHold == null) {
-            add(stringResource(when (status.why) {
-                Moment.Why.CAR_UNKNOWN -> R.string.update_held_car_unknown
-                Moment.Why.IN_CAR -> R.string.update_held_car
-                Moment.Why.SOUNDING -> R.string.update_held_sounding
-                Moment.Why.PEER_PAUSE -> R.string.update_held_peer_pause
-                Moment.Why.NO_PERMISSION -> R.string.update_held_permission
-                Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
-                Moment.Why.DECLINED -> R.string.update_held_declined
-                else -> R.string.update_ready_when
-            }))
-        }
-        view.trouble?.let { add(troubleWords(it)) }
-    }.filter { it.isNotEmpty() }.joinToString("\n")
+    val words = updateWords(view, installerUnanswered, jams)
     SettingRow(stringResource(R.string.updates), words, stacked = true) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (view.sessionHold != null) {
@@ -86,6 +70,31 @@ internal fun UpdateRows(updater: Updater) {
             label = title,
         )
     }
+}
+
+/** Where the update stands, as Settings says it: one line for each thing to know. */
+@Suppress("UNUSED_PARAMETER")
+@Composable
+internal fun updateWords(view: Updater.View, installerUnanswered: Boolean, jams: JamSide): String {
+    val status = view.status
+    return buildList {
+        add(statusWords(status))
+        if (installerUnanswered) add(stringResource(R.string.update_installer_unanswered))
+        (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it)) }
+        if (status is Updater.Status.Ready && view.heldBy == null && view.sessionHold == null) {
+            add(stringResource(when (status.why) {
+                Moment.Why.CAR_UNKNOWN -> R.string.update_held_car_unknown
+                Moment.Why.IN_CAR -> R.string.update_held_car
+                Moment.Why.SOUNDING -> R.string.update_held_sounding
+                Moment.Why.PEER_PAUSE -> R.string.update_held_peer_pause
+                Moment.Why.NO_PERMISSION -> R.string.update_held_permission
+                Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
+                Moment.Why.DECLINED -> R.string.update_held_declined
+                else -> R.string.update_ready_when
+            }))
+        }
+        view.trouble?.let { add(troubleWords(it)) }
+    }.filter { it.isNotEmpty() }.joinToString("\n")
 }
 
 /** The first Android that opens an app again after it was updated while on screen (17). */
