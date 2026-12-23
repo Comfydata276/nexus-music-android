@@ -240,7 +240,16 @@ class Graph(
      *  machine, no thread, no line, and nothing of a Jam to open or to see. */
     private val jamDesk = if (!BuildConfig.NEXUS_JAM_GUEST) null else {
         val http = lazy { org.medianexus.music.nexus.jamHttp() }
-        org.medianexus.music.jam.JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) })
+        org.medianexus.music.jam.JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) }, pauseOwn = ::pauseForJam)
+    }
+
+    /** This phone's own player pauses as a Jam begins. The link is told first: a followed computer
+     *  goes on by itself, and no press is for it. */
+    internal fun pauseForJam(done: () -> Unit) {
+        scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+            phoneLink?.jamChanged()
+            player.pauseOwn(done)
+        }
     }
     internal val jams = jamDesk?.let { org.medianexus.music.jam.JamSide(it.link) } ?: org.medianexus.music.jam.JamSide()
 
@@ -503,18 +512,18 @@ class Graph(
             made.requestsScope.map { it?.person }.distinctUntilChanged().collect { toasts.accountChanged() }
         }
         // Whose Jam machine it is: another session's is another. Its name box begins with the
-        // account's name, which is what comes before the address in core's own words for who it is.
+        // account's name.
         jamDesk?.let { desk ->
             scope.launch {
-                combine(made.appSession.map { it?.scope }.distinctUntilChanged(), made.shown.map { it?.who }) { session, who -> session to who }
-                    .filter { (session, who) -> session == null || who != null }
-                    .distinctUntilChanged { (a, _), (b, _) -> if (a == null || b == null) a === b else a.sameSession(b) }
-                    .collect { (session, who) -> desk.account(if (session == null) null else who.orEmpty().substringBeforeLast(" (", "")) }
+                made.appSession.map { it?.copy(checking = false) }.distinctUntilChanged()
+                    .distinctUntilChanged { a, b -> if (a == null || b == null) a === b else a.scope.sameSession(b.scope) }
+                    .collect { session -> desk.account(session?.name) }
             }
             // What it does about these is its own business: how long a place is kept with nobody
             // looking, and when a line is tried again.
             scope.launch { front.collect { desk.sight(it) } }
             scope.launch { network.state.map { it.connected }.distinctUntilChanged().collect { desk.network(it) } }
+            scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) { sounding.collect { desk.sounds(it) } }
         }
         if (liveUseState != null) {
             scope.launch {
@@ -623,6 +632,7 @@ class Graph(
         signOutNexus = nexus?.requestsScope?.value?.let { now to it }
         session.fenceMusicForSignOut()
         stopForSignOut?.invoke()
+        jamDesk?.signOut()
         toasts.accountChanged()
     }
 
@@ -793,14 +803,7 @@ class Graph(
     }
 
     init {
-        // The own music pauses as a Jam is joined: not at the press, and never started again here.
-        // The link is told first: a followed computer goes on by itself, and no press is for it.
-        scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-            jams.inJam.collect { joined ->
-                phoneLink?.jamChanged()
-                if (joined) player.pauseOwn()
-            }
-        }
+        scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) { jams.inJam.collect { phoneLink?.jamChanged() } }
         // Offline mode is the person's own word, and leaves. Their server out of reach
         // (`reach.offline`) is not: the Jam may well be on somebody else's.
         scope.launch {

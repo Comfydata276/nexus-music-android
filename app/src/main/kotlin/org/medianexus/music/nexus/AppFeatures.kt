@@ -55,6 +55,8 @@ internal data class SharingFetch(val scope: AppScope, val number: JsonPrimitive,
 internal data class AppSession(
     val scope: AppScope, val offline: Boolean, val verified: Boolean, val statsOverview: Boolean = false,
     val checking: Boolean = false, val lyricsSearch: Boolean = false, val statsLookback: Boolean = false,
+    /** The account's name, never its email address. */
+    val name: String = "",
 ) {
     companion object {
         fun read(value: JsonObject): AppSession? {

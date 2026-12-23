@@ -520,6 +520,7 @@ fn nexus_call_in(given: CallIn) -> Result<serde_json::Value, String> {
     parsed["lyrics_search_supported"] = machine.client.lyrics_search_supported().into();
     parsed["stats_overview_supported"] = machine.client.stats_overview_supported().into();
     parsed["stats_lookback_supported"] = machine.client.stats_lookback_supported().into();
+    parsed["account_name"] = machine.client.account_name().into();
     parsed["connect_shows"] = connect_json(machine.client.connect_shows(given.offline_here));
     recap_row_shown(machine.client.recap_status().and_then(|status| status.row), &mut parsed);
     let wake_link = machine.link.as_ref().is_some_and(|link| parsed["line"]["effects"].as_array().is_some_and(|effects|

@@ -21,6 +21,8 @@ internal class JamAnswer(
     val shown: Shown?,
     /** The song's picture is the one last handed over, and is not in [shown]. */
     val samePicture: Boolean,
+    /** This phone's own player is to pause now. */
+    val pause: Boolean,
 )
 
 @Serializable
@@ -45,6 +47,11 @@ internal sealed interface JamWhat {
     class Sight(val seen: Boolean) : JamWhat
     @Serializable @SerialName("network")
     class Network(val up: Boolean) : JamWhat
+    @Serializable @SerialName("sounds")
+    class Sounds(val on: Boolean) : JamWhat
+    /** Out at once: another account, or nobody, is next. */
+    @Serializable @SerialName("part")
+    data object Part : JamWhat
     @Serializable @SerialName("tick")
     data object Tick : JamWhat
 }

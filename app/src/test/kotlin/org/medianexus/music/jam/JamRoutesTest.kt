@@ -252,6 +252,20 @@ class JamRoutesTest {
     }
 
     @Test
+    fun theOwnPlayerIsPausedAndSaysWhenThatIsDone() {
+        inside.exo.play()
+        until("it plays") { inside.exo.playWhenReady }
+        val done = java.util.concurrent.atomic.AtomicInteger()
+        var held: Boolean? = null
+        player.pauseOwn { held = inside.exo.playWhenReady; done.incrementAndGet() }
+        until("done") { done.get() > 0 }
+        moment()
+        assertEquals(1, done.get())
+        assertEquals("said before it was paused", false, held)
+        assertEquals(false, inside.exo.playWhenReady)
+    }
+
+    @Test
     fun aSongTappedInSearchIsAskedOfTheJamAlthoughItStartsARadioOutsideIt() = inEach { jam, what ->
         player.playRadio(Song(id = "b", title = "Tin Roof", artist = "Ada Quill"), "Tin Roof radio", tapped = true)
         until("the song is asked for ($what)") { jam.presses.isNotEmpty() }
@@ -342,28 +356,85 @@ class JamRoutesTest {
         assertNotNull("followed again after the Jam", followed.link.target())
     }
 
-    @Test
-    fun theOwnMusicPausesAsTheJamBeginsNotBeforeAndIsNeverStartedAgain() {
+    /** The app with core's own machine in it, on a line to a door on this machine: this phone's
+     *  player as `Graph` joins the two. */
+    private fun withTheRealOne(visit: (door: JamDoor, link: JamLink) -> Unit) {
         assertNull("no Jam in the app by itself", app.graph.jams.link.value)
+        val door = JamDoor()
+        val http = door.trusting(org.medianexus.music.nexus.jamHttp())
+        // (A clock that goes: Android's stands still here, and with it the wait for another line.)
+        val desk = JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http, what, heard) }, { 1_000_000 + System.nanoTime() / 1_000_000 }, app.graph::pauseForJam)
+        val told = scope.launch(Dispatchers.Unconfined) { app.graph.sounding.collect { desk.sounds(it) } }
         try {
-            player.playHere(List(3) { Song(id = "p$it", title = "Playing $it", duration = 200) }, 0, "Playing")
-            until("the own music plays") { inside.exo.playWhenReady }
-            for (before in listOf("door", "refused", "joining")) {
-                InTheApp.set(app, before)
-                moment()
-                assertTrue("still playing at $before", inside.exo.playWhenReady)
-            }
-            InTheApp.set(app, "steering")
-            until("the own music paused") { !inside.exo.playWhenReady }
-            assertEquals("its queue is kept", "p0", inside.player.queue.current()?.id)
-            for (after in listOf("reconnecting", "ended", "door")) {
-                InTheApp.set(app, after)
-                moment()
-                assertTrue("still paused at $after", !inside.exo.playWhenReady)
-            }
-            assertEquals("p0", inside.player.queue.current()?.id)
+            desk.account("Ash")
+            until("a machine") { desk.link.value != null }
+            InTheApp.link(app).value = desk.link.value
+            visit(door, desk.link.value!!)
         } finally {
+            told.cancel()
             InTheApp.set(app, "off")
+            desk.account(null)
+            until("nobody's") { desk.link.value == null }
+            door.close()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    private fun JamLink.at(stage: Stage) = until("$stage") { shown.value.stage == stage }
+
+    @Test
+    fun theOwnMusicPausesAsTheJamBeginsNotBeforeAndIsNeverStartedAgain() = withTheRealOne { door, link ->
+        fun plays(at: String) { moment(); assertTrue("still playing at $at", inside.exo.playWhenReady) }
+        fun paused(at: String) {
+            moment()
+            assertTrue("still paused at $at", !inside.exo.playWhenReady)
+            assertEquals("its queue is kept", "p0", inside.player.queue.current()?.id)
+        }
+        player.playHere(List(3) { Song(id = "p$it", title = "Playing $it", duration = 200) }, 0, "Playing")
+        until("the own music plays") { inside.exo.playWhenReady && app.graph.sounding.value }
+        plays("the door")
+        link.press(Press.Join("no link", "Ash"))
+        until("refused") { link.shown.value.door.linkWrong != null }
+        plays("a refusal")
+        link.press(Press.Join(door.link, "Ash"))
+        link.at(Stage.JOINING)
+        val guest = door.guest()
+        plays("joining")
+        guest.welcome()
+        link.at(Stage.IN)
+        until("the own music paused") { !inside.exo.playWhenReady }
+        paused("in it")
+        assertEquals("its own pause does not throw anybody out", Stage.IN, link.shown.value.stage)
+        guest.cut()
+        until("the line is lost") { link.shown.value.jam?.line != Line.STEADY }
+        paused("a lost line")
+        val again = door.guest()
+        again.welcome()
+        until("in again") { link.shown.value.jam?.line == Line.STEADY }
+        paused("in again")
+        again.says(JamDoor.over("ended"))
+        until("over") { link.shown.value.stage != Stage.IN }
+        paused("the end")
+    }
+
+    /** By whatever way: the screens are not in this at all, as with the headset or the car. */
+    @Test
+    fun joinedWhilePlayingStaysInAndTheOwnMusicPlayedAgainLeaves() = withTheRealOne { door, link ->
+        player.playHere(List(3) { Song(id = "p$it", title = "Playing $it", duration = 200) }, 0, "Playing")
+        repeat(3) { time ->
+            until("the own music plays ($time)") { inside.exo.playWhenReady && app.graph.sounding.value }
+            link.press(Press.Join(door.link, "Ash"))
+            val guest = door.guest()
+            guest.welcome()
+            link.at(Stage.IN)
+            until("the own music paused ($time)") { !inside.exo.playWhenReady && !app.graph.sounding.value }
+            repeat(3) { moment() }
+            assertEquals("in, $time", Stage.IN, link.shown.value.stage)
+            inside.exo.play()
+            link.at(Stage.DOOR)
+            moment()
+            assertTrue("and it plays on, $time", inside.exo.playWhenReady)
         }
     }
 

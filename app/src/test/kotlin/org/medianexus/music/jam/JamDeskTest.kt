@@ -159,6 +159,73 @@ class JamDeskTest {
         assertNotNull(signIn("Ash"))
     }
 
+    /** What this phone's own player was asked, each with its word that it is done. */
+    private val pauses = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+
+    private fun withAnOwnPlayer() {
+        desk = JamDesk({ what, heard -> JamLine(http, what, heard) }, clock, pauses::add)
+    }
+
+    private fun stays(link: JamLink, what: String) {
+        Thread.sleep(150)
+        assertEquals(what, Stage.IN, link.now.stage)
+    }
+
+    @Test
+    fun theOwnMusicPausesOnceAsTheJamBeginsAndPlayedAgainByAnyWayItLeaves() {
+        withAnOwnPlayer()
+        desk.sounds(true)
+        val link = signIn("Ash")
+        link.press(Press.Join(door.link, "Ash"))
+        val guest = door.guest()
+        guest.pressed()
+        assertNull("not while joining", pauses.poll(150, java.util.concurrent.TimeUnit.MILLISECONDS))
+        guest.welcome()
+        link.reaches(Stage.IN)
+        val done = pauses.poll(5, SECONDS)!!
+        stays(link, "it sounded as the Jam began")
+        // A Play tapped just before the pause got to the player first.
+        desk.sounds(false)
+        desk.sounds(true)
+        stays(link, "not yet seen to stop")
+        desk.sounds(false)
+        done()
+        stays(link, "paused")
+        desk.sounds(true)
+        link.reaches(Stage.DOOR)
+        assertEquals("You left the Jam.", link.now.message?.words)
+        assertEquals("""{"leave":{}}""", guest.pressed().toString())
+        assertNull("once", pauses.poll())
+        // The next one pauses it again.
+        link.join()
+        assertNotNull(pauses.poll(5, SECONDS))
+    }
+
+    @Test
+    fun withNothingSoundingAsTheJamBeginsAPlayLeavesAllTheSame() {
+        withAnOwnPlayer()
+        val link = signIn("Ash")
+        link.join()
+        pauses.poll(5, SECONDS)!!()
+        stays(link, "nothing sounds")
+        desk.sounds(true)
+        link.reaches(Stage.DOOR)
+    }
+
+    @Test
+    fun signOutPressedIsOutAtOnceWithItsGoodbyeAndAMachineWithNothingOfTheLast() {
+        val link = signIn("Ash")
+        val guest = link.join(name = "Somebody")
+        // (More than may be said in one second: the goodbye does not wait its turn behind them.)
+        repeat(4) { link.press(Press.Type("song $it")); link.press(Press.Search) }
+        desk.signOut()
+        until("another machine") { desk.link.value.let { it != null && it !== link } }
+        assertEquals(Shown(door = Door(name = "Ash")), desk.link.value!!.now)
+        val heard = generateSequence { guest.hears() }.takeWhile { it != JamDoor.CLOSE && it != JamDoor.GONE }.toList()
+        assertEquals("""{"leave":{}}""", heard.last())
+        assertTrue("nobody comes back", door.nobody(500))
+    }
+
     /** Android stopped the app: the time went by, and nobody took a turn in it. */
     private fun asleepForTwoMinutes() {
         desk.sight(false)

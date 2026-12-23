@@ -690,10 +690,18 @@ class PlayerConnection(
 
     /** This person's Jam has begun: this phone's own player pauses, whatever the screens are
      *  showing, and anything chosen before and still on its way to it gives way (see [Choices]).
-     *  The app never starts it again by itself. */
-    fun pauseOwn() {
+     *  The app never starts it again by itself. `done`: the player has done all it was asked up to
+     *  here, or could not be reached. */
+    fun pauseOwn(done: () -> Unit = {}) {
         Choices.take()
-        withController { if (it.playWhenReady) it.pause() }
+        withController(unavailable = done) {
+            if (it.playWhenReady) it.pause()
+            // (Media3 hands on what a controller asked of the player once this message of the main
+            // thread is over, and a command of the app's own at once: asked now, it would come first.)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                it.sendCustomCommand(AppCommands.PLAY_SENT, Bundle.EMPTY).addListener(done, java.util.concurrent.Executor { run -> run.run() })
+            }
+        }
     }
 
     /** Play or pause on this phone's own player, whatever the screens are showing. */

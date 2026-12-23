@@ -29,6 +29,9 @@ internal interface JamSpeaks {
 internal class JamDesk(
     private val open: (JamDo.Open, (JamHeard) -> Unit) -> JamSpeaks,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
+    /** Pauses this phone's own player, as a Jam begins; and calls back once it was done, or could
+     *  not be. */
+    private val pauseOwn: (done: () -> Unit) -> Unit = { it() },
 ) {
     private val thread = ScheduledThreadPoolExecutor(1) { Thread(it, THREAD).apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
@@ -44,6 +47,10 @@ internal class JamDesk(
     private val lines = HashMap<Long, JamSpeaks>()
     private var next: ScheduledFuture<*>? = null
     private var seen = true
+    private var sounds = false
+    /** Asked to pause, and not yet said to have been: until then it counts as sounding, whatever
+     *  it did on the way (a Play tapped just before may still get there first). */
+    private var pausing = 0
 
     /**
      * Who is signed in now, by the account's name and never its email address; null: nobody.
@@ -51,7 +58,14 @@ internal class JamDesk(
      */
     fun account(name: String?) = thread.execute {
         this.name = name
-        one?.let { take(it, JamWhat.Pressed(Press.Leave), clock()) }
+        out()
+    }
+
+    /** Sign out was pressed: out of the Jam now, not when the server has answered. */
+    fun signOut() = thread.execute(::out)
+
+    private fun out() {
+        one?.let { take(it, JamWhat.Part, clock()) }
         anew()
     }
 
@@ -62,6 +76,22 @@ internal class JamDesk(
             this.seen = seen
             one?.let { take(it, JamWhat.Sight(seen), now) }
         }
+    }
+
+    /** Whether this phone's own player sounds, or is asked to: by any way at all, the car's and
+     *  the notification's too. What that means in a Jam is core's to say. */
+    fun sounds(on: Boolean) {
+        val now = clock()
+        thread.execute {
+            sounds = on
+            tellSounds(now)
+        }
+    }
+
+    private val sounding get() = sounds || pausing > 0
+
+    private fun tellSounds(now: Long) {
+        one?.let { take(it, JamWhat.Sounds(sounding), now) }
     }
 
     /** The phone's network came, or went. */
@@ -94,7 +124,7 @@ internal class JamDesk(
         lines.values.forEach(JamSpeaks::close)
         lines.clear()
         val made = try {
-            val answer = Core.jamAccount(name, before?.turn)
+            val answer = Core.jamAccount(name, before?.turn, sounding)
             answer.shown?.let { shown -> One(answer.turn, shown, words ?: Core.jamWords().also { words = it }) }
         } catch (_: CoreException) {
             null
@@ -119,6 +149,10 @@ internal class JamDesk(
         answer.shown?.let { shown ->
             val last = to.state.value.jam?.song?.picture
             to.state.value = if (answer.samePicture) shown.with(last) else shown
+        }
+        if (answer.pause) {
+            pausing++
+            pauseOwn { thread.execute { pausing--; tellSounds(clock()) } }
         }
         next?.cancel(false)
         // (Never at once again and again, and never slept through: this delay does not count the

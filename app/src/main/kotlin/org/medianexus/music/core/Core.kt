@@ -457,8 +457,8 @@ object Core {
 
     /** A new machine for the account of that name (null: for nobody, and there is none), and the
      *  one before gone. */
-    internal fun jamAccount(name: String?, before: Long?): JamAnswer =
-        acrossPrivately(buildJsonObject { put("name", name); put("before", before) }, JsonObject.serializer(), JamAnswer.serializer(), ::jamAccount)
+    internal fun jamAccount(name: String?, before: Long?, sounds: Boolean): JamAnswer =
+        acrossPrivately(buildJsonObject { put("name", name); put("before", before); put("sounds", sounds) }, JsonObject.serializer(), JamAnswer.serializer(), ::jamAccount)
 
     /** `now`: when it happened, by the clock that counts the time asleep. */
     internal fun jamTurn(turn: Long, now: Long, what: JamWhat): JamAnswer =

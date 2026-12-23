@@ -1206,6 +1206,7 @@ class Nexus internal constructor(
             lyricsSearch = (out["lyrics_search_supported"] as? JsonPrimitive)?.booleanOrNull == true,
             statsOverview = (out["stats_overview_supported"] as? JsonPrimitive)?.booleanOrNull == true,
             statsLookback = (out["stats_lookback_supported"] as? JsonPrimitive)?.booleanOrNull == true,
+            name = (out["account_name"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
         )
         if (liveApp != null && nextApp?.scope != liveApp?.scope) {
             val before = liveApp

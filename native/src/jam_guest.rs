@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use nexus_core::nexus::jam::app::Repeat;
 use nexus_core::nexus::jam::ids::{Handle, LIVE, Link, Pixels, SongId};
+use nexus_core::nexus::jam::joined::aims::{Aims, OwnMusic};
 use nexus_core::nexus::jam::joined::shown::*;
 use nexus_core::nexus::jam::joined::{Do, Heard, Joined, words};
 use nexus_core::nexus::jam::limits::GUEST_VIEW_MAX;
@@ -33,6 +34,10 @@ use crate::call_private;
 
 struct Desk {
     rules: Joined,
+    /// What the own player's sound means (`Aims::own_music`), asked after every turn.
+    aims: Aims,
+    /// Whether the own player sounds, as Kotlin said last.
+    sounds: bool,
     /// The last handed over.
     shown: Option<Shown>,
 }
@@ -58,6 +63,8 @@ struct Account {
     name: Option<String>,
     /// The desk of the last one, which goes.
     before: Option<u64>,
+    /// Whether this phone's own player sounds.
+    sounds: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +82,9 @@ enum What {
     Line { line: u64, heard: Said },
     Sight { seen: bool },
     Network { up: bool },
+    Sounds { on: bool },
+    /// Out at once: another account, or nobody, is next.
+    Part,
     Tick,
 }
 
@@ -328,16 +338,24 @@ fn picture(shown: &Shown) -> Option<&Arc<[u8]>> {
 }
 
 impl Desk {
-    fn new(account: &str) -> Self {
+    fn new(account: &str, sounds: bool) -> Self {
         let mut rules = Joined::new(|bytes| getrandom::fill(bytes).is_ok());
         rules.account(account);
-        Self { rules, shown: None }
+        Self { rules, aims: Aims::default(), sounds, shown: None }
     }
 
     /// What is to be done, when to come back, and what is shown now if that has changed.
-    fn answer(&mut self, turn: u64, todo: Vec<Do>) -> Value {
-        let (shown, same_picture) = self.hand_over(self.rules.shown());
-        json!({ "turn": turn, "todo": todo.into_iter().map(do_out).collect::<Vec<_>>(), "due": self.rules.due(), "shown": shown, "same_picture": same_picture })
+    /// `pause`: the own player is to be paused, by the app and not by a press.
+    fn answer(&mut self, turn: u64, mut todo: Vec<Do>, now: u64) -> Value {
+        let mut shown = self.rules.shown();
+        let own = self.aims.own_music(shown.stage == Stage::In, self.sounds);
+        if matches!(own, Some(OwnMusic::Leave)) {
+            todo.extend(self.rules.press(Press::Leave, now));
+            shown = self.rules.shown();
+        }
+        let pause = matches!(own, Some(OwnMusic::Pause));
+        let (shown, same_picture) = self.hand_over(shown);
+        json!({ "turn": turn, "todo": todo.into_iter().map(do_out).collect::<Vec<_>>(), "due": self.rules.due(), "shown": shown, "same_picture": same_picture, "pause": pause })
     }
 
     /// Nothing, if it is what was handed over last; and whether its picture is, whichever copy.
@@ -362,6 +380,11 @@ impl Desk {
             }, now),
             What::Sight { seen } => self.rules.sight(seen, now),
             What::Network { up } => self.rules.network(up, now),
+            What::Sounds { on } => {
+                self.sounds = on;
+                Vec::new()
+            }
+            What::Part => self.rules.part(now),
             What::Tick => self.rules.tick(now),
         }
     }
@@ -375,11 +398,11 @@ fn account(given: &Account) -> Value {
     let Some(name) = &given.name else { return nobody(0) };
     desks.last += 1;
     let turn = desks.last;
-    desks.there.entry(turn).or_insert_with(|| Desk::new(name)).answer(turn, Vec::new())
+    desks.there.entry(turn).or_insert_with(|| Desk::new(name, given.sounds)).answer(turn, Vec::new(), 0)
 }
 
 fn nobody(turn: u64) -> Value {
-    json!({ "turn": turn, "todo": [], "due": null, "shown": null, "same_picture": false })
+    json!({ "turn": turn, "todo": [], "due": null, "shown": null, "same_picture": false, "pause": false })
 }
 
 fn turn(given: Turn) -> Value {
@@ -387,7 +410,7 @@ fn turn(given: Turn) -> Value {
     match desks().there.get_mut(&turn) {
         Some(desk) => {
             let todo = desk.take(what, now);
-            desk.answer(turn, todo)
+            desk.answer(turn, todo, now)
         }
         // Another account's by now.
         None => nobody(turn),
@@ -597,7 +620,7 @@ mod tests {
 
     #[test]
     fn a_line_is_opened_at_the_links_own_address_and_what_is_shown_crosses_only_when_it_changed() {
-        let made = account(&Account { name: Some("Ash".into()), before: None });
+        let made = account(&Account { name: Some("Ash".into()), before: None, sounds: false });
         let of = made["turn"].as_u64().unwrap();
         assert_eq!(made["shown"]["door"]["name"], "Ash");
         let joining = join(of, 1_000);
@@ -613,19 +636,19 @@ mod tests {
 
     #[test]
     fn another_accounts_desk_is_new_and_what_the_last_ones_line_says_is_said_to_nobody() {
-        let first = account(&Account { name: Some("Ash".into()), before: None })["turn"].as_u64().unwrap();
+        let first = account(&Account { name: Some("Ash".into()), before: None, sounds: false })["turn"].as_u64().unwrap();
         join(first, 1_000);
-        let second = account(&Account { name: Some("Wren".into()), before: Some(first) });
+        let second = account(&Account { name: Some("Wren".into()), before: Some(first), sounds: false });
         assert!(second["turn"].as_u64().unwrap() > first);
         assert_eq!(second["shown"]["door"], json!({ "link": "", "name": "Wren", "link_wrong": null, "name_wrong": null, "wrong": null, "browser": null }));
         for what in [json!({ "kind": "line", "line": 1, "heard": { "kind": "opened" } }), json!({ "kind": "tick" }), json!({ "kind": "sight", "seen": false }), json!({ "kind": "network", "up": true })] {
-            assert_eq!(told(first, 20_000, what), json!({ "turn": first, "todo": [], "due": null, "shown": null, "same_picture": false }));
+            assert_eq!(told(first, 20_000, what), json!({ "turn": first, "todo": [], "due": null, "shown": null, "same_picture": false, "pause": false }));
         }
     }
 
     #[test]
     fn the_picture_crosses_once_and_again_only_when_it_is_another() {
-        let mut desk = Desk::new("Ash");
+        let mut desk = Desk::new("Ash", false);
         let shown = Shown { stage: Stage::In, jam: Some(full()), ..Shown::default() };
         let song = |shown: &mut Shown, change: fn(&mut Song)| change(shown.jam.as_mut().unwrap().song.as_mut().unwrap());
         let crossed = |out: &(Option<Value>, bool)| out.0.as_ref().unwrap()["jam"]["song"]["picture"].as_str().map(str::len);
@@ -655,8 +678,8 @@ mod tests {
 
     #[test]
     fn with_nobody_signed_in_there_is_no_desk() {
-        let first = account(&Account { name: Some("Ash".into()), before: None })["turn"].as_u64().unwrap();
-        assert_eq!(account(&Account { name: None, before: Some(first) }), nobody(0));
+        let first = account(&Account { name: Some("Ash".into()), before: None, sounds: false })["turn"].as_u64().unwrap();
+        assert_eq!(account(&Account { name: None, before: Some(first), sounds: false }), nobody(0));
         assert!(!desks().there.contains_key(&first));
         assert_eq!(join(first, 1_000), nobody(first));
     }
