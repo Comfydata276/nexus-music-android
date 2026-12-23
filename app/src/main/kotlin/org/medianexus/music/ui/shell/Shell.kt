@@ -95,21 +95,35 @@ import org.medianexus.music.ui.settings.DiagnosticsPage
 import org.medianexus.music.ui.settings.SettingsPage
 import org.medianexus.music.ui.theme.Theme
 
-/**
- * Whether Now Playing shows another device's song, as it decides that itself (its `steered`).
- * Null: not known. Out of sight the phone leaves its line, and after ten seconds nobody is shown as
- * playing; back on the screen that is not the server's word until the line is up again. (Without
- * one-host mode what is steered is this phone's own choice, and is known all along.)
- */
-private fun following(link: PhoneLink?): Boolean? = when {
+/** Whether Now Playing shows another device's song, as it decides that itself (its `steered`). */
+private fun following(link: PhoneLink?): Boolean = when {
     link == null -> false
-    !org.medianexus.music.ui.link.oneHost -> link.state.value?.steering != null
-    link.host.value?.another == true -> true
-    link.host.value?.judged == true -> false
-    else -> null
+    org.medianexus.music.ui.link.oneHost -> link.host.value?.another == true
+    else -> link.state.value?.steering != null
 }
 
-/** How long the link is given to come back: as long as the last host is held for. */
+/** A followed device's player as last shown: its look only, greyed, and nothing of it to press. */
+internal class LeftFollowing(val host: org.medianexus.music.ui.link.HostUi, val snapshot: PhoneLink.Snapshot?) {
+    companion object {
+        fun of(link: PhoneLink?): LeftFollowing? {
+            val host = link?.host?.value?.takeIf { it.another } ?: return null
+            val snapshot = link.state.value
+            return LeftFollowing(
+                host.copy(shown = org.medianexus.music.ui.link.HostUi.Shown.THERE, dim = true, sound = "", cue = false, moving = null, trouble = null),
+                // (A song painted ahead of its Full is read from a live view only: kept as it is.
+                // Otherwise not live: nothing in it plays on.)
+                if (snapshot?.previewSong != null) snapshot else snapshot?.copy(live = false),
+            )
+        }
+    }
+}
+
+/**
+ * How long the link is given to come back: as long as the last host is held for. Out of sight the
+ * phone leaves its line, and after those ten seconds nobody is shown as playing; back on the screen
+ * that is not the server's word until the line is up again (`HostUi.judged`). Without one-host mode
+ * what is steered is this phone's own choice, and is known all along.
+ */
 private const val LINK_BACK_MS = 10_000L
 
 /**
@@ -152,14 +166,19 @@ fun Shell(graph: Graph) {
     // (Following another device it shows that device's song. Asked only as the player speaks: no
     // longer following, by itself, closes nothing. If a device was followed when the screens were
     // left, the link is given the time to come back too.)
-    var followed by rememberSaveable { mutableStateOf(false) }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { followed = following(graph.phoneLink) ?: followed }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        val link = graph.phoneLink
+        if (following(link) || link?.host?.value?.judged == true) ui.leftFollowing = LeftFollowing.of(link)
+    }
     LaunchedEffect(song == null, reported, inJam) {
+        if (song != null) ui.leftFollowing = null
         if (song != null || !reported || inJam) return@LaunchedEffect
         val link = graph.phoneLink
-        if (followed && link != null) withTimeoutOrNull(LINK_BACK_MS) { link.host.first { following(link) != null } }
+        if (ui.leftFollowing != null && link != null) withTimeoutOrNull(LINK_BACK_MS) { link.host.first { it?.judged == true } }
         // (Left again meanwhile, the player's word is let go: asked anew on the next return.)
-        if (following(link) != true && graph.player.reported.value) ui.nowPlaying = false
+        if (!graph.player.reported.value) return@LaunchedEffect
+        if (!following(link)) ui.nowPlaying = false
+        ui.leftFollowing = null
     }
     val access by graph.requestsRouter.access.collectAsStateWithLifecycle()
     val activeRoute = navigator.visible.lastOrNull()?.route

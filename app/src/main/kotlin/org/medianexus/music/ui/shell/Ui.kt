@@ -48,6 +48,9 @@ class Ui(val graph: Graph, val navigator: Navigator) {
         internal set
 
     var nowPlaying by mutableStateOf(false)
+    /** What another device's player showed as the screens were left, until the link has said who
+     *  plays now (see [Shell]'s rule for closing Now Playing); null if none was followed. */
+    internal var leftFollowing: LeftFollowing? by mutableStateOf(null)
     var queueOpen by mutableStateOf(false)
     var menu: SongMenu? by mutableStateOf(null)
 

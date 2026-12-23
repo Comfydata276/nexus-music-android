@@ -93,10 +93,16 @@ fun NowPlaying(onClose: () -> Unit) {
     joinedJam()?.let { return JamNowPlaying(it, onClose) }
     val ui = LocalUi.current
     val player = ui.player
-    val snapshot = linkSnapshot()
+    val liveSnapshot = linkSnapshot()
     // One-host mode: the host's player is shown while another device is the host.
     val hostLink = if (oneHost) LocalHostLink.current else null
-    val hostState = hostLink?.host?.collectAsStateWithLifecycle()?.value
+    val liveHost = hostLink?.host?.collectAsStateWithLifecycle()?.value
+    val localSong by player.song.collectAsStateWithLifecycle()
+    // Back on the screen with the link not back yet, and no song of this phone's own: what was
+    // shown as it was left, greyed, until the link says who plays (see [Shell]).
+    val left = ui.leftFollowing?.takeIf { localSong == null && liveHost?.another != true && liveHost?.judged != true }
+    val snapshot = if (left != null) left.snapshot else liveSnapshot
+    val hostState = if (left != null) left.host else liveHost
     val follows = !oneHost || hostState?.another == true
     val preview = snapshot?.previewSong?.takeIf { follows }
     val remote = snapshot?.remote.takeUnless { preview != null }?.takeIf { follows }
@@ -107,7 +113,6 @@ fun NowPlaying(onClose: () -> Unit) {
     // known look, and takes no press (`lastFull` is that older Full, for the look only).
     val lastFull = snapshot?.remote?.takeIf { follows }
     val previewing = awaitingFull && preview != null && lastFull != null
-    val localSong by player.song.collectAsStateWithLifecycle()
     val localQueue by player.queue.collectAsStateWithLifecycle()
     val aim = paintedPlayer(localQueue, host, snapshot, remote)
     val steered = if (oneHost) host?.another == true else snapshot?.steering != null
@@ -173,7 +178,7 @@ fun NowPlaying(onClose: () -> Unit) {
                                 modesEnabled = false, host = host, aim = aim,
                             )
                             if (host?.reconnecting == true) PlayerDeviceLine(host, onOpen = { connectOpen = true })
-                            else host?.trouble?.let { HostTroubleLine(it, hostLink::takeOffer) }
+                            else host?.trouble?.let { HostTroubleLine(it, { offer -> hostLink?.takeOffer(offer) }) }
                         }
                     } else {
                         BasicText(stringResource(R.string.nothing_playing), style = Theme.type.section.copy(color = colors.muted))
@@ -190,7 +195,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics && previewing) Box(Modifier.size(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -203,7 +208,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics && previewing) Box(Modifier.fillMaxWidth().height(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -222,7 +227,7 @@ private fun Art(cover: String, side: Dp) {
 
 @Composable
 private fun ColumnScope.Controls(
-    now: org.medianexus.music.net.Song, remote: Steered?, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
+    now: org.medianexus.music.net.Song, remote: Steered?, snapshot: org.medianexus.music.nexus.PhoneLink.Snapshot?, awaitingFull: Boolean, aim: PlayerAim, showAlbum: Boolean,
     /** P74 R10: the Full of the song before, while a summary of another song waits for its own. */
     lastFull: Steered? = null,
     /** The song drawn is a followed player's new song ahead of its Full (its id is the bridge's
@@ -234,7 +239,6 @@ private fun ColumnScope.Controls(
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current
     val player = ui.player
-    val snapshot = linkSnapshot()
     val colors = Theme.colors
     val likedSongs by player.likedSongs.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
