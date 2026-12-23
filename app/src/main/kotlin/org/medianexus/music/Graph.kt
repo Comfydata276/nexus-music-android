@@ -220,7 +220,7 @@ class Graph(
     internal val liveForeground = liveUseState?.let { org.medianexus.music.nexus.LiveForeground(it) }
 
     /** Recording, the updater and one-host linking sample the same Android Auto observer. */
-    internal val car = org.medianexus.music.playback.CarPresence()
+    internal val car = org.medianexus.music.playback.CarPresence(unread = { diagnostics.note("Android Auto: whether the phone is in the car could not be read, though it was before") })
 
     /** What happened between the phone and a car, kept across restarts for the Diagnostics
      *  export (P77; see [org.medianexus.music.playback.CarRecord]). */

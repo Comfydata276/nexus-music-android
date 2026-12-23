@@ -208,6 +208,27 @@ class CarConnectionReadTest {
     }
 
     @Test
+    fun aFailedReadIsToldOnlyOnceAndroidAutoHasAnswered() {
+        auto()
+        Auto.answer = -2
+        var told = 0
+        val car = CarPresence(unread = { told++ }) { 1 }
+        val plan = Plan()
+        car.listen(app, plan::later)
+        var next = plan.next()
+        assertEquals("no answer yet: as on a phone without Android Auto", 0, told)
+        Auto.answer = CarPresence.PROJECTION
+        next.task.run()
+        next = plan.next()
+        assertEquals("an answer", 0, told)
+        Auto.answer = -2
+        next.task.run()
+        assertEquals("the read that failed", 1, told)
+        plan.next().task.run()
+        assertEquals("and each one after it", 2, told)
+    }
+
+    @Test
     fun outOfTheCarWithNoControllerNothingIsAskedOnABeat() {
         auto()
         Auto.answer = CarPresence.NOT_CONNECTED

@@ -27,7 +27,11 @@ import kotlinx.coroutines.flow.asStateFlow
  * Each change is passed on raw, with when it happened: core counts the five seconds of a
  * disconnect, and nothing here does.
  */
-internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedRealtime) {
+internal class CarPresence(
+    /** A read failed though Android Auto has answered before (a phone without it says nothing). */
+    private val unread: () -> Unit = {},
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
+) {
     /** `changes` counts every change since the process started, so one that came and went
      *  between two of the link's turns is not lost. */
     data class Seen(val connected: Boolean, val atMs: Long, val changes: Long)
@@ -113,6 +117,7 @@ internal class CarPresence(private val clock: () -> Long = SystemClock::elapsedR
             answer = value
         } else {
             failures++
+            if (answer != null) unread()
         }
         settle()
         val next = when {
