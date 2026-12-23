@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -20,6 +21,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
@@ -153,6 +155,16 @@ class SettingsOrderTest {
         flow.value = on
     }
 
+    /** Whatever the app hears for itself (a check of the account, its line) says anew whether the
+     *  live line is there, on its one worker: nothing is said there while [during] runs. */
+    private fun appsAnswerHeld(nexus: Nexus, during: () -> Unit) {
+        val held = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        nexus.workers.first().execute { held.countDown(); done.await(20, TimeUnit.SECONDS) }
+        assertTrue("the app's worker is held", held.await(10, TimeUnit.SECONDS))
+        try { during() } finally { done.countDown() }
+    }
+
     /** Core's recap status for the signed-in account ("What this server records" shows with one). */
     private fun recap(nexus: Nexus, shown: Boolean) {
         @Suppress("UNCHECKED_CAST")
@@ -228,9 +240,11 @@ class SettingsOrderTest {
         liveSupported(nexus, false)
         assertEquals(order(volume = false), section(page, R.string.account, known))
         if (graph.phoneLink != null) {
-            liveSupported(nexus, true)
-            frames()
-            assertEquals(order(volume = true), section(page, R.string.account, known))
+            appsAnswerHeld(nexus) {
+                liveSupported(nexus, true)
+                frames()
+                assertEquals(order(volume = true), section(page, R.string.account, known))
+            }
         } else {
             // (A build without the live line never shows it: nothing more to read.)
             assertEquals(false, BuildConfig.NEXUS_LIVE)
