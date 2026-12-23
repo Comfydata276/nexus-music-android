@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -73,19 +74,21 @@ internal fun UpdateRows(updater: Updater, jams: JamSide) {
 }
 
 /** Where the update stands, as Settings says it: one line for each thing to know. */
-@Suppress("UNUSED_PARAMETER")
 @Composable
 internal fun updateWords(view: Updater.View, installerUnanswered: Boolean, jams: JamSide): String {
+    // A Jam holds an update as music does, and is what there is to leave.
+    val inJam by remember(jams) { jams.placeHolds }.collectAsStateWithLifecycle(jams.placeHeld)
+    val sounding = if (inJam) R.string.update_held_jam else R.string.update_held_sounding
     val status = view.status
     return buildList {
         add(statusWords(status))
         if (installerUnanswered) add(stringResource(R.string.update_installer_unanswered))
-        (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it)) }
+        (view.sessionHold ?: view.heldBy)?.let { add(heldWords(it, sounding)) }
         if (status is Updater.Status.Ready && view.heldBy == null && view.sessionHold == null) {
             add(stringResource(when (status.why) {
                 Moment.Why.CAR_UNKNOWN -> R.string.update_held_car_unknown
                 Moment.Why.IN_CAR -> R.string.update_held_car
-                Moment.Why.SOUNDING -> R.string.update_held_sounding
+                Moment.Why.SOUNDING -> sounding
                 Moment.Why.PEER_PAUSE -> R.string.update_held_peer_pause
                 Moment.Why.NO_PERMISSION -> R.string.update_held_permission
                 Moment.Why.NEEDS_CONFIRMING -> R.string.update_held_confirm
@@ -116,8 +119,8 @@ private fun statusWords(status: Updater.Status): String = when (status) {
 }.trim()
 
 @Composable
-private fun heldWords(why: Moment.Why): String = when (why) {
-    Moment.Why.SOUNDING -> stringResource(R.string.update_held_sounding)
+private fun heldWords(why: Moment.Why, sounding: Int): String = when (why) {
+    Moment.Why.SOUNDING -> stringResource(sounding)
     Moment.Why.PEER_PAUSE -> stringResource(R.string.update_held_peer_pause)
     Moment.Why.IN_CAR -> stringResource(R.string.update_held_car)
     Moment.Why.CAR_UNKNOWN -> stringResource(R.string.update_held_car_unknown)
