@@ -56,6 +56,9 @@ data class HostUi(
     val takeFrom: JsonPrimitive? = null,
     val transportView: Long? = null,
     val heldUntilMs: Long? = null,
+    /** The server's word on who plays has come on the line now up, or it is one that gives none.
+     *  Until then NOBODY means only that it is not known. */
+    val judged: Boolean = false,
 ) {
     val reconnecting: Boolean get() = shown == Shown.HELD
 

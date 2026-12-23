@@ -957,6 +957,7 @@ internal class PhoneLink(
             transportView = transportView,
             takeFrom = (view["take_from"] as? JsonPrimitive)?.takeUnless { it is JsonNull },
             heldUntilMs = view.text("held_until_ms")?.toLongOrNull(),
+            judged = view.text("judging").let { it != null && it != "waiting" },
         )
         // Debug builds say what the screens are given, for the walks (no names or songs).
         val after = hostUi.value

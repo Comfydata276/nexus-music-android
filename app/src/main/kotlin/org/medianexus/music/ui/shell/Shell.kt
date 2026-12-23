@@ -57,16 +57,21 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.rememberDecoratedNavEntries
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.medianexus.music.Graph
 import org.medianexus.music.Notice
 import org.medianexus.music.R
+import org.medianexus.music.nexus.PhoneLink
 import org.medianexus.music.store.SettingsDamage
 import org.medianexus.music.ui.home.HomePage
 import org.medianexus.music.ui.library.AlbumsPage
@@ -90,11 +95,22 @@ import org.medianexus.music.ui.settings.DiagnosticsPage
 import org.medianexus.music.ui.settings.SettingsPage
 import org.medianexus.music.ui.theme.Theme
 
-/** Whether Now Playing shows another device's song, as it decides that itself (its `steered`). */
-private fun following(graph: Graph): Boolean {
-    val link = graph.phoneLink ?: return false
-    return if (org.medianexus.music.ui.link.oneHost) link.host.value?.another == true else link.state.value?.steering != null
+/**
+ * Whether Now Playing shows another device's song, as it decides that itself (its `steered`).
+ * Null: not known. Out of sight the phone leaves its line, and after ten seconds nobody is shown as
+ * playing; back on the screen that is not the server's word until the line is up again. (Without
+ * one-host mode what is steered is this phone's own choice, and is known all along.)
+ */
+private fun following(link: PhoneLink?): Boolean? = when {
+    link == null -> false
+    !org.medianexus.music.ui.link.oneHost -> link.state.value?.steering != null
+    link.host.value?.another == true -> true
+    link.host.value?.judged == true -> false
+    else -> null
 }
+
+/** How long the link is given to come back: as long as the last host is held for. */
+private const val LINK_BACK_MS = 10_000L
 
 /**
  * The app once signed in: the page, any notices, the mini player and the bottom bar; over
@@ -134,9 +150,16 @@ fun Shell(graph: Graph) {
     // (In a Jam what plays is the Jam's: this phone's own player may well be empty.)
     val inJam = org.medianexus.music.ui.jam.joinedJam(graph) != null
     // (Following another device it shows that device's song. Asked only as the player speaks: no
-    // longer following, by itself, closes nothing.)
+    // longer following, by itself, closes nothing. If a device was followed when the screens were
+    // left, the link is given the time to come back too.)
+    var followed by rememberSaveable { mutableStateOf(false) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { followed = following(graph.phoneLink) ?: followed }
     LaunchedEffect(song == null, reported, inJam) {
-        if (song == null && reported && !inJam && !following(graph)) ui.nowPlaying = false
+        if (song != null || !reported || inJam) return@LaunchedEffect
+        val link = graph.phoneLink
+        if (followed && link != null) withTimeoutOrNull(LINK_BACK_MS) { link.host.first { following(link) != null } }
+        // (Left again meanwhile, the player's word is let go: asked anew on the next return.)
+        if (following(link) != true && graph.player.reported.value) ui.nowPlaying = false
     }
     val access by graph.requestsRouter.access.collectAsStateWithLifecycle()
     val activeRoute = navigator.visible.lastOrNull()?.route
