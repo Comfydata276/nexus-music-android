@@ -22,7 +22,7 @@ import org.robolectric.annotation.Config
  * **Nobody can reach a Jam in a release build** until joining one is accepted, which is a commit of
  * its own that turns this test with it. Every way in (the library's row, the devices list's row, the
  * page, the player and its queue) is there only where there is a [JamLink]. The release build's own
- * [Graph] is made here, as the app makes it: it has no link, and no thread that could make one.
+ * [Graph] is made here, as the app makes it: it has no desk, no link, and no thread.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class)
@@ -39,6 +39,9 @@ class ReleaseHasNoJamTest {
             override fun open(sealed: ByteArray) = sealed
         })
         try {
+            // (First: a desk that was made has no thread until its first job, and no link until
+            // somebody signs in.)
+            assertNull("nothing that keeps a Jam's machine", graph.jamDesk)
             assertNull(graph.jams.link.value)
             assertNull(graph.jams.joined)
             // No other app is offered it for a Jam's link, by a share or from a page.

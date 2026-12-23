@@ -238,7 +238,7 @@ class Graph(
     /** Where core's machine for a Jam this person joins is kept. **Only in a build that asks for it**
      *  (`-PnexusJamGuest=true`), until all of joining a Jam is accepted: without it there is no
      *  machine, no thread, no line, and nothing of a Jam to open or to see. */
-    private val jamDesk = if (!BuildConfig.NEXUS_JAM_GUEST) null else {
+    internal val jamDesk = if (!BuildConfig.NEXUS_JAM_GUEST) null else {
         val http = lazy { org.medianexus.music.nexus.jamHttp() }
         org.medianexus.music.jam.JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) }, pauseOwn = ::pauseForJam)
     }
