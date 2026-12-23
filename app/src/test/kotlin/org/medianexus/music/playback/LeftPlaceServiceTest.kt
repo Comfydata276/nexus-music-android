@@ -467,6 +467,7 @@ class LeftPlaceServiceTest {
         shadowOf(Looper.getMainLooper()).idle()
         carReadsFinished()
         waitForCar("CarPresence provider read ($next)") { app.graph.car.reads > beforeReads }
+        if (next is Int) assertEquals("the car's state after reading $next", next == CarPresence.PROJECTION, app.graph.car.state.value.connected)
     }
 
     /** The car's one thread has finished every read asked of it so far: an empty task put behind
