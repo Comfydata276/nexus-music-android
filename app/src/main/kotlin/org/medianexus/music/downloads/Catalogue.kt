@@ -1076,8 +1076,9 @@ class Catalogue(
      *
      * - a file an entry names;
      * - a file, or part, of a song the queue still wants (`busy`, their song ids);
-     * - the part of a song listed as failed: its next try carries on from there. It goes when
-     *   the song comes or is removed;
+     * - the part of a song listed as failed, if it can be carried on from (it has a record that
+     *   fits: a conversion's never has): its next try does. It goes when the song comes or its
+     *   download is removed;
      * - a recent file if an earlier fetch could still be writing into this folder (`began`).
      *   With the folder quiescent, modification times have no bearing on ownership.
      */
@@ -1102,7 +1103,7 @@ class Catalogue(
             // (An atomic write's own temporary file: swept by sweepTemporaries, never here.)
             if (file.name.startsWith(".") && file.name.endsWith(".tmp")) return@forEach
             val partOf = SongFetch.stemOfPart(file.name)
-            if (partOf != null && partOf in failed) return@forEach
+            if (partOf != null && partOf in failed && SongFetch.canBeCarriedOn(file)) return@forEach
             val stem = partOf ?: file.name.substringBeforeLast('.')
             if (stem in wanted || (began != null && file.lastModified() >= began)) return@forEach
             file.delete()

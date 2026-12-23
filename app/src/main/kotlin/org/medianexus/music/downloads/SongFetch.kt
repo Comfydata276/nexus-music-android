@@ -291,22 +291,6 @@ class SongFetch(
     /** Where a fetch can carry on from: the part's record, and how much of the part to keep. */
     private class From(val of: PartOf, val have: Long)
 
-    /** The part and its record, if together they can be carried on from. */
-    private fun resumable(part: File, meta: File): From? {
-        if (!part.isFile || !meta.isFile) return null
-        val of = try {
-            json.decodeFromString(PartOf.serializer(), meta.readText())
-        } catch (_: IOException) {
-            return null
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-        // Only what is known to be on the disk, of a copy the server can be asked about.
-        val have = minOf(part.length(), of.synced)
-        if (of.validator.isEmpty() || of.total <= 0 || have <= 0 || have >= of.total) return null
-        return From(of, have)
-    }
-
     private fun discard(part: File, meta: File) {
         part.delete()
         meta.delete()
@@ -765,6 +749,28 @@ class SongFetch(
 
         /** The record beside a part file (see [PartOf]). */
         fun metaName(name: String): String = ".$name.part.meta"
+
+        /** The part and its record, if together they can be carried on from. */
+        private fun resumable(part: File, meta: File): From? {
+            if (!part.isFile || !meta.isFile) return null
+            val of = try {
+                json.decodeFromString(PartOf.serializer(), meta.readText())
+            } catch (_: IOException) {
+                return null
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            // Only what is known to be on the disk, of a copy the server can be asked about.
+            val have = minOf(part.length(), of.synced)
+            if (of.validator.isEmpty() || of.total <= 0 || have <= 0 || have >= of.total) return null
+            return From(of, have)
+        }
+
+        /** Whether [file], a part or its record, is one of two that can be carried on from. */
+        fun canBeCarriedOn(file: File): Boolean {
+            val part = File(file.parentFile, file.name.removeSuffix(".meta"))
+            return resumable(part, File(file.parentFile, part.name + ".meta")) != null
+        }
 
         /** The stem a part file, or its record, belongs to; null if it is neither. */
         fun stemOfPart(fileName: String): String? {
