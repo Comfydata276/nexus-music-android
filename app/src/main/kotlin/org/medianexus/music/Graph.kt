@@ -506,7 +506,7 @@ class Graph(
         // account's name, which is what comes before the address in core's own words for who it is.
         jamDesk?.let { desk ->
             scope.launch {
-                combine(made.appSession.map { it?.scope }, made.shown.map { it?.who }) { session, who -> session to who }
+                combine(made.appSession.map { it?.scope }.distinctUntilChanged(), made.shown.map { it?.who }) { session, who -> session to who }
                     .filter { (session, who) -> session == null || who != null }
                     .distinctUntilChanged { (a, _), (b, _) -> if (a == null || b == null) a === b else a.sameSession(b) }
                     .collect { (session, who) -> desk.account(if (session == null) null else who.orEmpty().substringBeforeLast(" (", "")) }
