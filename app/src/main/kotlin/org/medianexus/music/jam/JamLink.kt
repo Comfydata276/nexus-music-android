@@ -3,9 +3,8 @@ package org.medianexus.music.jam
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Where [Shown] comes from and presses go. Until the machine is joined on (slice P2) a debug
- * build's stand-in is the only one there is (`DebugJam`), and only when the rig asks for it; a
- * release build has none, and so nothing of a Jam to open or to see.
+ * Where [Shown] comes from and presses go: core's Jam machine, as [JamDesk] keeps it for whoever is
+ * signed in. Another account's is another.
  */
 interface JamLink {
     val shown: StateFlow<Shown>

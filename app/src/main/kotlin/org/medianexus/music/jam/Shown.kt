@@ -1,6 +1,14 @@
 package org.medianexus.music.jam
 
 import androidx.compose.runtime.Immutable
+import java.util.Base64
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 /*
  * What the screens show of a Jam this person joins, is in, or was in, and every press they can
@@ -10,10 +18,14 @@ import androidx.compose.runtime.Immutable
  *
  * Titles, artists and names were typed by strangers: they are text, never markup, and never go in
  * a log. Nothing here shows them in `toString`.
+ *
+ * Written and read as `native/src/jam_guest.rs` does (`JamBridgeTest` holds both to the same two
+ * files): each kind by the name in its `@SerialName`.
  */
 
 /** Everything there is to show. */
 @Immutable
+@Serializable
 data class Shown(
     val stage: Stage = Stage.DOOR,
     /** The join page: what its two boxes start with, and what is wrong with either. */
@@ -41,6 +53,7 @@ enum class Stage {
 }
 
 @Immutable
+@Serializable
 data class Door(
     val link: String = "",
     val name: String = "",
@@ -56,6 +69,7 @@ data class Door(
 
 /** How it ended, for somebody who was in. */
 @Immutable
+@Serializable
 data class Ended(val why: End, val words: String, val again: Boolean = false, val browser: String? = null) {
     override fun toString() = "Ended($why)"
 }
@@ -63,6 +77,7 @@ data class Ended(val why: End, val words: String, val again: Boolean = false, va
 enum class End { LEFT, ENDED, LINK_REPLACED, ENDED_OR_REPLACED, REMOVED, PLACE_GONE, LOST, UNREADABLE }
 
 @Immutable
+@Serializable
 data class Jam(
     /** The one line that says there is a Jam: "In a Jam · 3 people here", "Reconnecting…". */
     val strip: String,
@@ -106,36 +121,42 @@ enum class Line {
 /** A name in two parts: the number that tells one Sam from another is never cut off with the end
  *  of a long name. */
 @Immutable
+@Serializable
 data class Name(val start: String, val number: String = "") {
     val whole: String get() = start + number
     override fun toString() = "Name(..)"
 }
 
 @Immutable
+@Serializable
 sealed interface Person {
-    data object Host : Person
-    data class You(val name: Name) : Person
-    data class Guest(val name: Name) : Person
+    @Serializable @SerialName("host") data object Host : Person
+    @Serializable @SerialName("you") data class You(val name: Name) : Person
+    @Serializable @SerialName("guest") data class Guest(val name: Name) : Person
 }
 
 /** Whose request a song is: "Picked by …". */
 @Immutable
+@Serializable
 sealed interface By {
-    data object You : By
-    data object Gone : By
-    data class Guest(val name: Name) : By
+    @Serializable @SerialName("you") data object You : By
+    @Serializable @SerialName("gone") data object Gone : By
+    @Serializable @SerialName("guest") data class Guest(val name: Name) : By
 }
 
 /** A song, or an entry of the queue, as the Jam names it: opaque. Kept for as long as the finger,
  *  drag or menu it belongs to, and never longer; core answers for one that has gone meanwhile. */
+@Serializable
 @JvmInline
 value class SongId(val hex: String)
 
 /** A search result, the same. */
+@Serializable
 @JvmInline
 value class Handle(val hex: String)
 
 @Immutable
+@Serializable
 data class JamSong(
     val song: SongId,
     val title: String,
@@ -154,6 +175,7 @@ data class JamSong(
 /** The song's picture: 64 by 64, three bytes a dot (red, green, blue), row by row. Two are equal
  *  when their dots are: whether the bridge hands the same one over again or a copy of it, nothing
  *  is painted anew. */
+@Serializable(PictureInBase64::class)
 class Picture(val rgb: ByteArray) {
     private val hash = rgb.contentHashCode()
     override fun equals(other: Any?) =
@@ -166,9 +188,16 @@ class Picture(val rgb: ByteArray) {
     }
 }
 
+internal object PictureInBase64 : KSerializer<Picture> {
+    override val descriptor = PrimitiveSerialDescriptor("Picture", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: Picture) = encoder.encodeString(Base64.getEncoder().withoutPadding().encodeToString(value.rgb))
+    override fun deserialize(decoder: Decoder) = Picture(Base64.getDecoder().decode(decoder.decodeString()))
+}
+
 /** Where the song is, kept so that the view is the same from one second to the next: the app
  *  counts on by itself. */
 @Immutable
+@Serializable
 data class Position(val ms: Long = 0, val at: Long = 0, val runs: Boolean = false) {
     /** Where it is now. Never past the end, where the length is known. */
     fun now(now: Long, durationMs: Long): Long {
@@ -182,6 +211,7 @@ data class Position(val ms: Long = 0, val at: Long = 0, val runs: Boolean = fals
 enum class Can { HIDDEN, GREY, YES }
 
 @Immutable
+@Serializable
 data class Controls(
     val playPause: Can,
     /** Which of the two the button is: true, Pause. */
@@ -205,6 +235,7 @@ data class Controls(
 )
 
 @Immutable
+@Serializable
 data class Row(
     val entry: SongId,
     val title: String,
@@ -219,6 +250,7 @@ data class Row(
 }
 
 @Immutable
+@Serializable
 data class Find(
     /** What the box holds, as typed. Written into it when the box is made, and after that only
      *  when `set` rises. */
@@ -235,6 +267,7 @@ data class Find(
 }
 
 @Immutable
+@Serializable
 data class Found(val handle: Handle, val title: String, val artist: String, val stands: Stands = Stands.READY) {
     override fun toString() = "Found($stands)"
 }
@@ -249,6 +282,7 @@ enum class Stands {
 
 /** What became of the last song pressed on the person's own pages. `n` rises with each. */
 @Immutable
+@Serializable
 data class Own(val n: Long, val looked: Looked)
 
 enum class Looked {
@@ -260,6 +294,7 @@ enum class Looked {
 
 /** Something to say, once. `n` rises with each, so that the same words said twice are two. */
 @Immutable
+@Serializable
 data class Message(val n: Long, val words: String) {
     override fun toString() = "Message($n)"
 }
@@ -269,35 +304,36 @@ data class Message(val n: Long, val words: String) {
  * another device's wish is none of these. The one exception is [Leave], which the app also says
  * when the own music starts here, on signing out, and when offline mode goes on.
  */
+@Serializable
 sealed interface Press {
-    class Join(val link: String, val name: String) : Press
-    data object Leave : Press
-    data object Dismiss : Press
+    @Serializable @SerialName("join") class Join(val link: String, val name: String) : Press
+    @Serializable @SerialName("leave") data object Leave : Press
+    @Serializable @SerialName("dismiss") data object Dismiss : Press
 
-    data object Play : Press
-    data object Pause : Press
-    data object Skip : Press
-    data object Back : Press
+    @Serializable @SerialName("play") data object Play : Press
+    @Serializable @SerialName("pause") data object Pause : Press
+    @Serializable @SerialName("skip") data object Skip : Press
+    @Serializable @SerialName("back") data object Back : Press
     /** On release of the bar. `song`: the one shown when the finger went down. */
-    data class Seek(val song: SongId, val toMs: Long) : Press
-    data class Shuffle(val on: Boolean) : Press
-    data class Repeat(val mode: Int) : Press
+    @Serializable @SerialName("seek") data class Seek(val song: SongId, val toMs: Long) : Press
+    @Serializable @SerialName("shuffle") data class Shuffle(val on: Boolean) : Press
+    @Serializable @SerialName("repeat") data class Repeat(val mode: Int) : Press
 
-    data class Jump(val entry: SongId) : Press
+    @Serializable @SerialName("jump") data class Jump(val entry: SongId) : Press
     /** Behind `after`, or before everything ahead. */
-    data class Move(val entry: SongId, val after: SongId?) : Press
-    data class Remove(val entry: SongId) : Press
-    data class TakeBack(val entry: SongId) : Press
-    data object Clear : Press
+    @Serializable @SerialName("move") data class Move(val entry: SongId, val after: SongId?) : Press
+    @Serializable @SerialName("remove") data class Remove(val entry: SongId) : Press
+    @Serializable @SerialName("take_back") data class TakeBack(val entry: SongId) : Press
+    @Serializable @SerialName("clear") data object Clear : Press
 
     /** The search box holds this now, at every change of it. */
-    class Type(val text: String) : Press
-    data object Search : Press
-    data object SearchAgain : Press
-    data class Choose(val handle: Handle) : Press
-    data class Add(val handle: Handle, val at: When) : Press
+    @Serializable @SerialName("type") class Type(val text: String) : Press
+    @Serializable @SerialName("search") data object Search : Press
+    @Serializable @SerialName("search_again") data object SearchAgain : Press
+    @Serializable @SerialName("choose") data class Choose(val handle: Handle) : Press
+    @Serializable @SerialName("add") data class Add(val handle: Handle, val at: When) : Press
     /** A song on one of the person's own pages. */
-    class Own(val title: String, val artist: String, val at: When) : Press
+    @Serializable @SerialName("own") class Own(val title: String, val artist: String, val at: When) : Press
 }
 
 enum class When { LATER, NEXT, NOW }

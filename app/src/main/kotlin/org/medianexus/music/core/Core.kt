@@ -16,6 +16,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.medianexus.music.jam.JamAnswer
+import org.medianexus.music.jam.JamWhat
+import org.medianexus.music.jam.JamWords
 
 /**
  * The shared core: the part of the app that is the Windows app's own code, compiled into a
@@ -442,6 +445,24 @@ object Core {
 
     internal fun nexusForm(input: JsonObject): JsonObject =
         acrossPrivately(input, JsonObject.serializer(), JsonObject.serializer(), ::nexusForm)
+
+    // ---- a Jam this person joins (jam/JamDesk.kt makes every call, on its own thread) ----
+
+    /** The words of joining a Jam, by core's names for them. */
+    internal fun jamWords(): JamWords =
+        JamWords(acrossPrivately(JsonObject(emptyMap()), JsonObject.serializer(), MapSerializer(String.serializer(), String.serializer()), ::jamWords))
+
+    /** A new machine for the account of that name (null: for nobody, and there is none), and the
+     *  one before gone. */
+    internal fun jamAccount(name: String?, before: Long?): JamAnswer =
+        acrossPrivately(buildJsonObject { put("name", name); put("before", before) }, JsonObject.serializer(), JamAnswer.serializer(), ::jamAccount)
+
+    /** `now`: when it happened, by the clock that counts the time asleep. */
+    internal fun jamTurn(turn: Long, now: Long, what: JamWhat): JamAnswer =
+        acrossPrivately(JamTurn(turn, now, what), JamTurn.serializer(), JamAnswer.serializer(), ::jamTurn)
+
+    @Serializable
+    private class JamTurn(val turn: Long, val now: Long, val what: JamWhat)
 
     internal fun nexusLineEvent(machine: Long, event: JsonObject, elapsedMillis: Long, given: JsonObject): JsonObject =
         nexusCall(buildJsonObject {
@@ -1060,6 +1081,9 @@ object Core {
     @JvmStatic private external fun nexusRetiredAsks(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
+    @JvmStatic private external fun jamWords(input: ByteArray): ByteArray?
+    @JvmStatic private external fun jamAccount(input: ByteArray): ByteArray?
+    @JvmStatic private external fun jamTurn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?
     @JvmStatic private external fun nexusLinkSocketLost(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLinkPeerAllowed(input: ByteArray): ByteArray?

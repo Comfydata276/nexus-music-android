@@ -109,6 +109,10 @@ android {
     // One-host linking (design D2 5.6): off unless -PnexusOneHost=true; off is test7 exactly.
     val oneHost = providers.gradleProperty("nexusOneHost").map { it == "true" }.orElse(false)
     defaultConfig.buildConfigField("boolean", "NEXUS_ONE_HOST", oneHost.get().toString())
+    // Joining a Jam (JAM-P2): held shut, off unless -PnexusJamGuest=true, until all of it is
+    // accepted. scripts/release-beta knows no way to turn it on.
+    val jamGuest = providers.gradleProperty("nexusJamGuest").map { it == "true" }.orElse(false)
+    defaultConfig.buildConfigField("boolean", "NEXUS_JAM_GUEST", jamGuest.get().toString())
     // The app's own updater (P41, update/): ON unless -PnexusUpdater=false, which leaves it
     // out altogether, its two permissions and its receiver with it (src/updater/, added to
     // the manifest only when on): a copy for the Play Store, which allows no app that updates
@@ -264,7 +268,7 @@ tasks.withType<Test>().configureEach {
     // The release build's unit tests are the ones about the release build alone
     // (src/testRelease/): `:app:testReleaseUnitTest` runs exactly them (the gate's and
     // scripts/release-beta's proof that a release build can point its updater nowhere but GitHub).
-    // And until P2 joins it on, that a release build has no Jam machine.
+    // And that joining a Jam is held shut in it (NEXUS_JAM_GUEST).
     if (name == "testReleaseUnitTest") {
         filter.includeTestsMatching("org.medianexus.music.update.ReleaseChecksGitHubTest")
         filter.includeTestsMatching("org.medianexus.music.jam.ReleaseHasNoJamTest")

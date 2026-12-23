@@ -4,8 +4,7 @@ import org.medianexus.music.playback.Repeat
 
 /**
  * The stand-ins the paper of the `Shown` view lists (JAM-C1), 1 to 7, and the pages before and
- * after a Jam: what the tests and the walk paint from until the machine is joined on. Made-up
- * people and songs.
+ * after a Jam: what the tests paint from. Made-up people and songs.
  */
 object JamStandIns {
     private const val NOT_ALLOWED = "The host is choosing what plays. You can still add songs."

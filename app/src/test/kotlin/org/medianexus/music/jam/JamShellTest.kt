@@ -58,9 +58,6 @@ import org.robolectric.shadows.ShadowDialog
 /**
  * The whole app signed in, with one of the Jam paper's stand-ins shown (JAM-P1): what a person sees
  * and what their presses send. Every sentence looked for is the stand-in's own.
- *
- * In src/testDebug: the stand-ins are the debug build's alone, and the shared tests are compiled
- * for the release build too.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class, qualifiers = "w360dp-h640dp-mdpi")
@@ -95,7 +92,7 @@ class JamShellTest {
 
     @After
     fun stop() {
-        DebugJam.set(app, "off")
+        InTheApp.set(app, "off")
         scope.cancel()
         app.graph.resumed.value = false
         app.graph.front.value = false
@@ -180,7 +177,7 @@ class JamShellTest {
     }
 
     private fun jam(name: String): StandInJam {
-        DebugJam.set(app, name)
+        InTheApp.set(app, name)
         frames()
         return app.graph.jams.link.value as StandInJam
     }
@@ -788,7 +785,7 @@ class JamShellTest {
             jam("steering")
             waitToSee("You're in as Wren.")
             inSight("Leave")
-            DebugJam.set(app, "off")
+            InTheApp.set(app, "off")
             frames()
         }
     }

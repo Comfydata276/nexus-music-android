@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.combine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -236,9 +237,14 @@ class Graph(
         failed = { diagnostics.note(org.medianexus.music.nexus.LinkRefusals.WRITE_FAILED_NOTE) },
     )
 
-    /** A Jam this person joins: none to be had until its machine is joined on (slice P2), but for a
-     *  debug build's stand-in (`DebugJam`), which a release build does not have. */
-    internal val jams = org.medianexus.music.jam.JamSide(org.medianexus.music.jam.DebugJam.link)
+    /** Where core's machine for a Jam this person joins is kept. **Only in a build that asks for it**
+     *  (`-PnexusJamGuest=true`), until all of joining a Jam is accepted: without it there is no
+     *  machine, no thread, no line, and nothing of a Jam to open or to see. */
+    private val jamDesk = if (!BuildConfig.NEXUS_JAM_GUEST) null else {
+        val http = lazy { org.medianexus.music.nexus.jamHttp() }
+        org.medianexus.music.jam.JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) })
+    }
+    internal val jams = jamDesk?.let { org.medianexus.music.jam.JamSide(it.link) } ?: org.medianexus.music.jam.JamSide()
 
     internal val phoneLink: org.medianexus.music.nexus.PhoneLink? = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
@@ -492,6 +498,16 @@ class Graph(
         made.start()
         scope.launch {
             made.requestsScope.map { it?.person }.distinctUntilChanged().collect { toasts.accountChanged() }
+        }
+        // Whose Jam machine it is: another session's is another. Its name box begins with the
+        // account's name, which is what comes before the address in core's own words for who it is.
+        jamDesk?.let { desk ->
+            scope.launch {
+                combine(made.appSession.map { it?.scope }, made.shown.map { it?.who }) { session, who -> session to who }
+                    .filter { (session, who) -> session == null || who != null }
+                    .distinctUntilChanged { (a, _), (b, _) -> if (a == null || b == null) a === b else a.sameSession(b) }
+                    .collect { (session, who) -> desk.account(if (session == null) null else who.orEmpty().substringBeforeLast(" (", "")) }
+            }
         }
         if (liveUseState != null) {
             scope.launch {
@@ -823,7 +839,6 @@ class Graph(
         quietMedia3(BuildConfig.DEBUG)
         carLog.processBegan(android.os.Process.getStartElapsedRealtime())
         DebugHosts.load(context)
-        org.medianexus.music.jam.DebugJam.load(context)
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
         if (BuildConfig.NEXUS_ONE_HOST) scope.launch { car.state.collect { phoneLink?.carChanged() } }

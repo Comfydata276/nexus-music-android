@@ -211,7 +211,6 @@ private fun oneUpgrade(
     outer: Interceptor.Chain, request: Request, stillWanted: () -> Boolean, authorize: () -> LiveOpening?,
     clock: SharingClock?, observed: (SharingClock.Sample?) -> Unit,
 ): Response {
-    val call = outer.call() as RealCall
     val gate = Interceptor { next ->
         val permitted = authorize()
         if (permitted == null || permitted.url != next.request().url) throw NotWaited()
@@ -227,8 +226,14 @@ private fun oneUpgrade(
             if (reply.code == 101 && clock != null && started != null) observed(clock.sample(started, reply))
         }
     }
+    return upgradeOnce(outer, request, gate)
+}
+
+/** The same with nothing to check at the write, or whatever `gates` check: a Jam's line, too. */
+internal fun upgradeOnce(outer: Interceptor.Chain, request: Request, vararg gates: Interceptor): Response {
+    val call = outer.call() as RealCall
     val chain = RealInterceptorChain(
-        call, listOf(BridgeInterceptor(), ConnectInterceptor, gate, CallServerInterceptor), 0, null, request,
+        call, listOf(BridgeInterceptor(), ConnectInterceptor, *gates, CallServerInterceptor), 0, null, request,
     )
     call.enterNetworkInterceptorExchange(request, true, chain)
     var failed = true

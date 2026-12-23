@@ -50,9 +50,6 @@ import org.robolectric.annotation.Config
  *
  * The playback service is real, with a queue of the person's own in it, paused, and the presses
  * reach it the way the screens' do.
- *
- * In src/testDebug: the stand-ins are the debug build's alone, and the shared tests are compiled
- * for the release build too.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = App::class)
@@ -343,21 +340,21 @@ class JamRoutesTest {
             player.playHere(List(3) { Song(id = "p$it", title = "Playing $it", duration = 200) }, 0, "Playing")
             until("the own music plays") { inside.exo.playWhenReady }
             for (before in listOf("door", "refused", "joining")) {
-                DebugJam.set(app, before)
+                InTheApp.set(app, before)
                 moment()
                 assertTrue("still playing at $before", inside.exo.playWhenReady)
             }
-            DebugJam.set(app, "steering")
+            InTheApp.set(app, "steering")
             until("the own music paused") { !inside.exo.playWhenReady }
             assertEquals("its queue is kept", "p0", inside.player.queue.current()?.id)
             for (after in listOf("reconnecting", "ended", "door")) {
-                DebugJam.set(app, after)
+                InTheApp.set(app, after)
                 moment()
                 assertTrue("still paused at $after", !inside.exo.playWhenReady)
             }
             assertEquals("p0", inside.player.queue.current()?.id)
         } finally {
-            DebugJam.set(app, "off")
+            InTheApp.set(app, "off")
         }
     }
 

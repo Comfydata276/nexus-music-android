@@ -7,15 +7,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.BuildConfig
+import org.medianexus.music.Graph
+import org.medianexus.music.store.SecretBox
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
- * **Nobody can reach a Jam in a release build** until the machine is joined on (P2, which takes this
- * test away). Every way in (the library's row, the devices list's row, the page, the player and its
- * queue) is there only where there is a [JamLink]; the release build's own classes have none, even
- * with the debug build's file in place, no way to be given one, and none of the made-up Jams.
+ * **Nobody can reach a Jam in a release build** until joining one is accepted, which is a commit of
+ * its own that turns this test with it. Every way in (the library's row, the devices list's row, the
+ * page, the player and its queue) is there only where there is a [JamLink]. The release build's own
+ * [Graph] is made here, as the app makes it: it has no link, and no thread that could make one.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class)
@@ -23,13 +25,28 @@ class ReleaseHasNoJamTest {
     @Test
     fun a_release_build_has_no_jam_whatever_the_phone_holds() {
         assertFalse(BuildConfig.DEBUG)
+        assertFalse(BuildConfig.NEXUS_JAM_GUEST)
         val app = RuntimeEnvironment.getApplication()
+        // (What the debug build's stand-in was kept in, once.)
         File(app.filesDir, "debug-jam.txt").writeText("steering")
-        DebugJam.load(app)
-        assertNull(DebugJam.link.value)
-        assertTrue("no way to set one", DebugJam::class.java.declaredMethods.none { it.name == "set" })
-        for (name in listOf("JamStandIns", "StandInJam", "StandInWords")) {
-            assertTrue(name, runCatching { Class.forName("org.medianexus.music.jam.$name") }.exceptionOrNull() is ClassNotFoundException)
+        val graph = Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray) = sealed
+        })
+        try {
+            assertNull(graph.jams.link.value)
+            assertNull(graph.jams.joined)
+            assertTrue("no Jam thread", Thread.getAllStackTraces().keys.none { it.name == JamDesk.THREAD })
+        } finally {
+            graph.nexus?.stop()
+        }
+    }
+
+    @Test
+    fun no_made_up_jam_is_in_the_release_build() {
+        for (name in listOf("JamStandIns", "StandInJam", "DebugJam")) {
+            val places = javaClass.classLoader!!.getResources("org/medianexus/music/jam/$name.class").toList()
+            assertTrue("$name: $places", places.all { "UnitTest" in it.path })
         }
     }
 }
