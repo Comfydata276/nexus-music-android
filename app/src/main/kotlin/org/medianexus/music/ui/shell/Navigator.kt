@@ -205,8 +205,20 @@ class Navigator private constructor(saved: Saved?) {
     private fun isRequests(route: Route): Boolean =
         route == Route.Requests || route is Route.OutsideAlbum || route is Route.OutsideArtist
 
+    /** What a screen put away in this run of the app left behind, for the one made in its place
+     *  (a change of text size makes the screen anew). In memory only: a fresh start has none. */
+    class PutAway {
+        internal var history: String? = null
+        internal var withdrawals = 0L
+    }
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
+
+        /** [saver], for a screen that leaves [putAway] behind. `withdrawals`: how many times
+         *  December has been withdrawn, as far as this screen has acted on it. */
+        @Suppress("UNUSED_PARAMETER")
+        fun saver(putAway: PutAway, withdrawals: () -> Long): Saver<Navigator, String> = saver
 
         /** Kept through the activity being rebuilt and the process being stopped. A saved
          *  history that no longer reads is dropped for a fresh one. */

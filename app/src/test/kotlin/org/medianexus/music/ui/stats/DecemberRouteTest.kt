@@ -449,6 +449,13 @@ class DecemberRouteTest {
             }
             activity.onConfigurationChanged(cfg)
         }
+        fill(activity, matches)
+        frames(20)
+        layoutWindow(activity, w, h)
+        return activity
+    }
+
+    private fun fill(activity: ComponentActivity, matches: CoroutineDispatcher = Dispatchers.Default) {
         activity.setContent {
             val base = LocalDensity.current
             NexusTheme(THEMES[0]) {
@@ -461,9 +468,114 @@ class DecemberRouteTest {
                 }
             }
         }
-        frames(20)
-        layoutWindow(activity, w, h)
+    }
+
+    /** The screen as Android makes it anew in a running app (the text size changed in its
+     *  settings): put away, [meanwhile], and one made from what it saved. [each]: at every frame
+     *  drawn until the new one has settled. */
+    private fun madeAnew(meanwhile: () -> Unit = {}, each: (ComponentActivity) -> Unit = {}): ComponentActivity {
+        val old = controllers.last()
+        val saved = android.os.Bundle()
+        old.pause().stop().saveInstanceState(saved)
+        frames(100)
+        meanwhile()
+        old.destroy()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup(saved)
+        controllers += controller
+        val activity = controller.get()
+        fill(activity)
+        repeat(40) {
+            frames(25)
+            layoutWindow(activity, 360, 640)
+            each(activity)
+        }
         return activity
+    }
+
+    private fun shellOf(activity: ComponentActivity): Ui = waitUi(activity, 360, 640, "live shell mounted") {
+        var got: Ui? = null
+        LiveScreen.act { got = it }
+        got
+    }
+
+    private fun figureOn(activity: ComponentActivity) = nodes(activity).firstOrNull {
+        it.config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()?.endsWith("minutes listened") == true
+    }
+
+    /** Your stats, then December from its row, with its figures drawn. */
+    private fun openDecemberFromStats(activity: ComponentActivity) {
+        shellOf(activity).open(Route.Stats(0))
+        val entry = waitUi(activity, 360, 640, "December entry on Stats") {
+            nodes(activity).firstOrNull { nodeText(it).contains("Your December 2026") && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        }
+        entry.config[SemanticsActions.OnClick].action!!.invoke()
+        waitUi(activity, 360, 640, "December ready with figures") { figureOn(activity) }
+        frames(400)
+        layoutWindow(activity, 360, 640)
+    }
+
+    /** PHONE-FIX2 A: the person makes the type bigger in Android's settings with December open. */
+    @Test
+    fun decemberIsStillOpenWhenItsScreenIsMadeAnew() {
+        val (nexus, _) = signedInDecember()
+        val first = mountShell(360, 640)
+        openDecemberFromStats(first)
+        val before = shellOf(first).navigator.visible.toList()
+
+        val activity = madeAnew()
+        val ui = shellOf(activity)
+        assertEquals("the same pages, December on top", before, ui.navigator.visible.toList())
+        waitUi(activity, 360, 640, "December's figures on the new screen") { figureOn(activity) }
+
+        // And it is withdrawn from the new screen as from any other.
+        nexus.recapChoose(checkNotNull(nexus.recapChoice.value?.scope), RecapPress.SWITCH_OFF)
+        waitUi(activity, 360, 640, "Your stats once recording is off") {
+            ui.navigator.visible.last().takeIf { it.route == Route.Stats(0) }
+        }
+    }
+
+    @Test
+    fun decemberIsNotPutBackWhenRecordingWentOffWhileItsScreenWasMadeAnew() {
+        val (nexus, _) = signedInDecember()
+        openDecemberFromStats(mountShell(360, 640))
+        var seen = 0
+        val activity = madeAnew(
+            meanwhile = {
+                nexus.recapChoose(checkNotNull(nexus.recapChoice.value?.scope), RecapPress.SWITCH_OFF)
+                waitFor("recap switched off") { nexus.recapChoice.value?.takeIf { it.switchOn == false && !it.working } }
+                settleWorker(nexus)
+            },
+            each = { if (figureOn(it) != null) seen++ },
+        )
+        assertEquals(Route.Stats(0), shellOf(activity).navigator.visible.last().route)
+        assertEquals("frames with a December figure", 0, seen)
+    }
+
+    @Test
+    fun decemberIsNotPutBackWhenTheHistoryWasDeletedWhileItsScreenWasMadeAnew() {
+        val (nexus, listening) = signedInDecember()
+        openDecemberFromStats(mountShell(360, 640))
+        var seen = 0
+        val activity = madeAnew(
+            meanwhile = {
+                val done = clockRunning { listening.delete(checkNotNull(nexus.appSession.value?.scope), "a password long enough") }
+                assertTrue("deleted: $done", done is ListeningResult.Done)
+                settleWorker(nexus)
+            },
+            each = { if (figureOn(it) != null) seen++ },
+        )
+        assertEquals(Route.Stats(0), shellOf(activity).navigator.visible.last().route)
+        assertEquals("frames with a December figure", 0, seen)
+    }
+
+    @Test
+    fun decemberIsNotPutBackWhenTheSessionWasLostWhileItsScreenWasMadeAnew() {
+        val (_, listening) = signedInDecember()
+        openDecemberFromStats(mountShell(360, 640))
+        var seen = 0
+        val activity = madeAnew(meanwhile = { listening.sessionChanged(null) }, each = { if (figureOn(it) != null) seen++ })
+        assertEquals(Route.Stats(0), shellOf(activity).navigator.visible.last().route)
+        assertEquals("frames with a December figure", 0, seen)
     }
 
     private fun fullContentView(): DecemberView {

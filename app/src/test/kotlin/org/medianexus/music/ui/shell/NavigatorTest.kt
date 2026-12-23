@@ -101,4 +101,52 @@ class NavigatorTest {
         assertFalse(nav.removeDecember())
         assertEquals(listOf(Route.Home, Route.Stats(0), Route.Album("al-1", "First Light")), nav.stack(Tab.HOME).map { it.route })
     }
+
+    private fun decemberOnTop() = Navigator.fresh().apply {
+        select(Tab.LIBRARY)
+        open(Route.Stats(3))
+        open(Route.December)
+    }
+
+    private fun Navigator.savedBy(saver: androidx.compose.runtime.saveable.Saver<Navigator, String>) =
+        with(saver) { SaverScope { true }.save(this@savedBy) }!!
+
+    /** The screen made anew in a running app (the text size changed in Android's settings). */
+    @Test
+    fun decemberIsStillOnTopWhenTheScreenIsMadeAnewInTheSameRun() {
+        val run = Navigator.PutAway()
+        val nav = decemberOnTop()
+        val saved = nav.savedBy(Navigator.saver(run) { 4L })
+        val back = Navigator.saver(run) { 4L }.restore(saved)!!
+        assertEquals("the same places, December on top", nav.visible, back.visible)
+        assertEquals(Tab.LIBRARY, back.tab)
+    }
+
+    @Test
+    fun decemberIsLeftOutOfAFreshStart() {
+        val saved = decemberOnTop().savedBy(Navigator.saver(Navigator.PutAway()) { 4L })
+        val back = Navigator.saver(Navigator.PutAway()) { 4L }.restore(saved)!!
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), back.routes())
+    }
+
+    /** Recording switched off, signed out or the history deleted between the two screens. */
+    @Test
+    fun decemberWithdrawnBetweenTheTwoScreensIsNotPutBack() {
+        val run = Navigator.PutAway()
+        val saved = decemberOnTop().savedBy(Navigator.saver(run) { 4L })
+        val back = Navigator.saver(run) { 5L }.restore(saved)!!
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), back.routes())
+    }
+
+    /** Only the very history this run put away last is taken as its own. */
+    @Test
+    fun anOlderHistoryThanTheLastPutAwayComesBackWithoutDecember() {
+        val run = Navigator.PutAway()
+        val nav = decemberOnTop()
+        val older = nav.savedBy(Navigator.saver(run) { 4L })
+        nav.open(Route.Settings)
+        nav.savedBy(Navigator.saver(run) { 4L })
+        val back = Navigator.saver(run) { 4L }.restore(older)!!
+        assertEquals(listOf(Route.Home, Route.Library, Route.Stats(3)), back.routes())
+    }
 }
