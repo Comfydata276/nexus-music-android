@@ -118,8 +118,11 @@ class NowPlayingWhileFollowingTest {
     /** A link to "Den", which is playing, for as long as [word] says so. */
     private fun stoodInFor(): PhoneLink {
         val line = """{"account_generation":1,"line_generation":2}"""
-        val song = """"controls_remote": true, "remote_preview": {"title": "Bridge Street", "artist": "Fable"},
-            "remote_summary": {"handle": 5, "playing": true}, "shown": {"playing": true, "waiting": false, "words": ""}"""
+        // (Its whole player, not the short word of a new song: only then is the seek bar drawn.)
+        val song = """"controls_remote": true, "remote": {"handle": 5, "position_ms": 9000, "view": {
+            "against": {"queue_number": 9, "at": {"generation": 1, "minute": 1}}, "pending": false, "stale": false,
+            "player": {"playing": true, "full": {"shuffle": false, "now": {"id": "bridge", "title": "Bridge Street", "artist": "Fable", "duration": 200}}}}},
+            "shown": {"playing": true, "waiting": false, "words": ""}"""
         val made = PhoneLink(scope, { true }, {}, { emptyMap() }, oneHost = oneHost, nativeTurn = { _, _ ->
             buildJsonObject {
                 put("snapshot", Json.parseToJsonElement(when {
@@ -268,7 +271,11 @@ class NowPlayingWhileFollowingTest {
             assertFalse("${app.getString(control)} can't be pressed", app.getString(control) in pressable)
         }
         assertTrue("they are there, greyed", nodes().any { app.getString(R.string.next) in says(it) && it.config.contains(SemanticsProperties.Disabled) })
+        assertFalse("the seek bar can't be moved", seekBar().config.contains(SemanticsActions.SetProgress))
     }
+
+    /** Now Playing's bar; it offers its own "set progress" only while it takes a drag or a tap. */
+    private fun seekBar() = nodes().single { app.getString(R.string.seek) in says(it) }
 
     @Test
     fun thePlayerHeardBeforeTheLinkIsBackClosesNothing() {
@@ -278,6 +285,7 @@ class NowPlayingWhileFollowingTest {
         assertTrue(nowPlayingIsOpen())
         assertTrue("the followed device's song", sees("Bridge Street"))
         assertFalse(sees(nothing))
+        assertTrue("the seek bar can be moved again", seekBar().config.contains(SemanticsActions.SetProgress))
     }
 
     @Test

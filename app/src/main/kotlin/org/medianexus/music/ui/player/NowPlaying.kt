@@ -195,7 +195,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     Row(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
                         val side = (tall - 16.dp).coerceAtMost(wide * 0.45f)
                         if (lyrics && previewing) Box(Modifier.size(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.size(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, queueButton = false, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, leftWaiting = left != null, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 } else {
                     // The cover takes what the controls leave; if large type leaves it too
@@ -208,7 +208,7 @@ fun NowPlaying(onClose: () -> Unit) {
                     ) {
                         Spacer(Modifier.height(8.dp))
                         if (lyrics && previewing) Box(Modifier.fillMaxWidth().height(side)) else if (lyrics && !awaitingFull) LyricsPanel(now, Modifier.fillMaxWidth().height(side), aim, remote) else Art(now.coverArt, side)
-                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
+                        Column(Modifier.padding(top = 16.dp, bottom = 8.dp)) { Controls(now, remote, snapshot, awaitingFull, aim = aim, lastFull = lastFull.takeIf { previewing }, previewDrawn = steered && preview != null, showAlbum = !fromAlbum, lyrics = lyrics, onLyrics = { lyrics = !lyrics }, host = host, leftWaiting = left != null, onDevices = { if (host?.reconnecting != true) ui.waitingForServer(); connectOpen = true }, onTakeOffer = { hostLink?.takeOffer(it) }) }
                     }
                 }
             }
@@ -234,7 +234,10 @@ private fun ColumnScope.Controls(
      *  `previewEntry`, not the song's own field). */
     previewDrawn: Boolean = false,
     queueButton: Boolean = true, lyrics: Boolean = false, onLyrics: () -> Unit = {},
-    host: HostUi? = null, onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
+    host: HostUi? = null,
+    /** Drawn from what was shown as the screen was left, the link not back yet: nobody to steer. */
+    leftWaiting: Boolean = false,
+    onDevices: () -> Unit = {}, onTakeOffer: (String) -> Unit = {},
 ) {
     val ui = LocalUi.current
     val res = androidx.compose.ui.platform.LocalResources.current
@@ -374,7 +377,7 @@ private fun ColumnScope.Controls(
     val held = host?.dim == true
     // (P74 third round, T2: a newer seek in that window waits in the bridge while one let go here
     // still holds, so the bar takes it; a drag under way when the window opens is not dropped.)
-    val seekTakesPress = takesPress || !previewing && remote?.seekWaits == true
+    val seekTakesPress = !leftWaiting && (takesPress || !previewing && remote?.seekWaits == true)
     if (!awaitingFull || previewing) SeekBar(remote, aim, held, takesPress = seekTakesPress, atStart = previewing)
     TransportControls(playing, shuffle, repeat, canPrevious, modesEnabled = !awaitingFull || previewing, host = host, aim = aim, modesTakePress = takesPress)
     if (host?.reconnecting != true) host?.trouble?.let { HostTroubleLine(it, onTakeOffer) }
