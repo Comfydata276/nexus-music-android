@@ -721,8 +721,13 @@ class PlaybackService : MediaLibraryService() {
     private fun stopAfterProjection(projection: Long) {
         if (automotiveConnected() || exo.playWhenReady || playGate.pendingPlay.value) return
         cancelPendingSwipeStop()
-        val generation = swipeStopGeneration
         swipeDeparture = projection + 1
+        stopAfterDeparture(swipeStopGeneration)
+    }
+
+    private fun stopAfterDeparture(generation: Long) {
+        swipeStopReady = false
+        swipeStopCarWatch?.cancel()
         swipeStopCarWatch = scope.launch {
             graph.car.protection.first { it.departure != null }
             delay(5_000) // Allow a quick replug after positive evidence of departure.
@@ -740,7 +745,10 @@ class PlaybackService : MediaLibraryService() {
         // Recheck even on a held key's completion. The change count catches a whole
         // reconnect and disconnect between two main turns, even if only the last 0 is seen.
         if (swipeDeparture != null && car.departure != swipeDeparture) {
-            cancelPendingSwipeStop()
+            // An answer that is only missing (a read that failed) is not a reconnect: with no
+            // change counted, wait for the next departure that can be read, and its five seconds.
+            if (car.departure == null && graph.car.state.value.changes == swipeDeparture) stopAfterDeparture(generation)
+            else cancelPendingSwipeStop()
             return
         }
         if (Recovery.carriesOnWhenSwipedAway(car.inCharge) || callback.hasPendingMediaKey()) {
