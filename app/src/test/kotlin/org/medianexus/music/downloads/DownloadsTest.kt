@@ -4390,6 +4390,132 @@ class DownloadsTest {
         assertEquals(0, engine.state.value.batchDone)
     }
 
+    /** The words of a page, as they are drawn now. */
+    private fun laidOut(view: View) {
+        if (view is ViewRootForTest) view.measureAndLayoutForTest()
+        else if (view is ViewGroup) for (i in 0 until view.childCount) laidOut(view.getChildAt(i))
+    }
+
+    private fun wordsIn(view: View): List<String> {
+        val words = mutableListOf<String>()
+        fun read(node: SemanticsNode) {
+            node.config.getOrNull(SemanticsProperties.Text)?.mapTo(words) { it.text }
+            node.children.forEach(::read)
+        }
+        fun look(at: View) {
+            if (at is ViewRootForTest) read(at.semanticsOwner.unmergedRootSemanticsNode)
+            else if (at is ViewGroup) for (i in 0 until at.childCount) look(at.getChildAt(i))
+        }
+        look(view)
+        return words
+    }
+
+    /** A playlist of ten kept whole, s5 to s10 gone from the server and listed as failed, looked
+     *  at again: the six are being tried by the app itself, their answers held until `answer`. */
+    private fun lostAlbumLookedAtAgain(engine: Downloads, answer: CountDownLatch) {
+        val lost = (5..10).map { "s$it" }.toSet()
+        val ten = (1..10).map { song("s$it") }
+        val kept = list("playlist:p1", ten)
+        answerFor = { id, _ -> if (id in lost) navidromeSays(70, "data not found") else null }
+        run { engine.toggle(kept, ten, Downloads.ListIntent.DOWNLOAD) }
+        until("four came, six failed") { engine.state.value.failed.size == 6 && catalogue.has("s4") && !engine.state.value.batchInProgress }
+        val before = lost.sumOf { triesAt(it).size }
+        answerFor = { id, _ -> if (id in lost) { answer.await(HELD_MINUTES, TimeUnit.MINUTES); navidromeSays(70, "data not found") } else null }
+        run { engine.follow(kept, ten) }
+        until("asked for again") { lost.sumOf { triesAt(it).size } > before && engine.state.value.active.size == 6 }
+    }
+
+    private fun notificationTitle(engine: Downloads): String =
+        DownloadKeeper.notification(context, engine.shown.value).extras.getCharSequence(android.app.Notification.EXTRA_TITLE).toString()
+
+    @Test
+    @org.robolectric.annotation.Config(application = org.medianexus.music.App::class, qualifiers = "w360dp-h680dp-mdpi")
+    fun songsTheAppTriesAgainByItselfAreNotShownAsADownloadUntilThePersonAsksForOne() {
+        val account = pageAccount()
+        val engine = checkNotNull(account.downloads)
+        val clock = shadowOf(Looper.getMainLooper())
+        val answer = CountDownLatch(1)
+        try {
+            until("ready") { engine.state.value.settled }
+            lostAlbumLookedAtAgain(engine, answer)
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                activity.showPage(account) { org.medianexus.music.ui.downloads.DownloadsContent(titled = true) }
+                fun page(): List<String> {
+                    clock.idleFor(600, TimeUnit.MILLISECONDS)
+                    // (Robolectric lays nothing out again by itself: a list's new rows need asking.)
+                    laidOut(activity.window.decorView)
+                    return wordsIn(activity.window.decorView)
+                }
+                val downloading = context.getString(R.string.downloading_now)
+                val counted = Regex("Downloading \\d+ of \\d+")
+
+                // The page as it was before the look: what couldn't be downloaded, with Retry.
+                var words = page()
+                assertEquals("a count on the page: $words", null, words.firstOrNull(counted::matches))
+                assertFalse("the page: $words", downloading in words)
+                assertFalse("the page: $words", words.any { "on their way" in it || "on its way" in it })
+                assertTrue("the page: $words", context.getString(R.string.couldnt_download_heading) in words)
+                assertTrue("the page: $words", context.getString(R.string.retry_failed) in words)
+                assertTrue("the page: $words", "S10" in words || "S5" in words)
+                // The notification Android needs says so without a number.
+                assertEquals(downloading, notificationTitle(engine))
+                assertEquals(0, DownloadKeeper.notification(context, engine.shown.value).extras.getInt(android.app.Notification.EXTRA_PROGRESS_MAX))
+
+                // One song asked for by the person meanwhile: counted as every batch is.
+                val last = gate("s1x1")
+                run { engine.download(listOf(song("s1x1"))) }
+                words = page()
+                assertTrue("the page: $words", "Downloading 1 of 7" in words)
+                assertEquals("Downloading 1 of 7", notificationTitle(engine))
+                answer.countDown()
+                reached(last)
+                until("the six failed again") { engine.state.value.failed.size == 6 && engine.state.value.active.size == 1 }
+                assertTrue("the page: $words", page().contains("Downloading 7 of 7"))
+                last.letThrough()
+                until("all done with") { !engine.state.value.batchInProgress }
+                // What is said at the end is of the person's song alone.
+                assertEquals(1, engine.state.value.batchDone)
+                assertEquals(0, engine.state.value.batchFailed)
+            }
+        } finally {
+            answer.countDown()
+            run { account.closeAndJoin() }
+        }
+    }
+
+    @Test
+    fun retryPressedWhileTheAppIsTryingASongAgainIsThePersonsOwnAsking() {
+        val engine = pacedEngine()
+        val answer = CountDownLatch(1)
+        lostAlbumLookedAtAgain(engine, answer)
+        val tries = triesAt("s5").size
+        assertEquals(6, (run { engine.retryFailed() } as? Asked.Started)?.count)
+        assertEquals("Downloading 1 of 6", notificationTitle(engine))
+        answer.countDown()
+        until("failed again") { !engine.state.value.batchInProgress && engine.state.value.failed.size == 6 }
+        // Said, as whatever the person asks for is; and not asked for twice.
+        assertEquals(6, engine.state.value.batchFailed)
+        assertTrue("${triesAt("s5").size - tries} more", triesAt("s5").size - tries <= 1)
+    }
+
+    @Test
+    fun aSongTriedAgainByTheAppThatComesOrIsCancelledLeavesTheFailedList() {
+        val engine = pacedEngine()
+        val answer = CountDownLatch(1)
+        lostAlbumLookedAtAgain(engine, answer)
+        run { engine.cancel(listOf("s10")) }
+        until("cancelled") { engine.state.value.active.none { it.song.id == "s10" } }
+        // The server has them again.
+        answerFor = null
+        answer.countDown()
+        until("each came, or failed once more") { !engine.state.value.batchInProgress }
+        run { engine.retryFailed() }
+        until("came") { !engine.state.value.batchInProgress && (5..9).all { catalogue.has("s$it") } }
+        assertTrue("${engine.state.value.failed}", engine.state.value.failed.isEmpty())
+        assertFalse(catalogue.has("s10"))
+    }
+
     @Test
     fun aCutOffFileIsNeverListedAndIsCarriedOnFromOnceTheSongComes() {
         val engine = pacedEngine()
