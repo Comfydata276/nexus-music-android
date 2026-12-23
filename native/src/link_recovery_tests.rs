@@ -172,7 +172,7 @@ impl Rig {
         let mut phone = self.phone.lock().unwrap();
         let out = phone.turn(Input {
             machine: self.machine, now_ms: at, event: Event::Ingress, player: self.state(),
-            nonces: Vec::new(), choices: Vec::new(), car: None, line_status: None,
+            nonces: Vec::new(), choices: Vec::new(), car: None, in_jam: false, line_status: None,
             forget_host: false, events: Vec::new(),
         },
             &|command, _, who, _, _, _| {

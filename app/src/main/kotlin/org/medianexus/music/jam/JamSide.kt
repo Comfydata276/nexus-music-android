@@ -1,20 +1,36 @@
 package org.medianexus.music.jam
 
 import androidx.compose.foundation.text.input.TextFieldState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 /**
  * The app's side of a Jam somebody joins: the one way the screens and the player reach it. With no
  * [link] there is nothing of a Jam anywhere in the app: no row, no page, no player.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class JamSide(val link: StateFlow<JamLink?> = MutableStateFlow(null)) {
     /** The Jam this person is in now, through a lost line too: the player and the queue on the
      *  screens are its, and so is every press on them. */
     val joined: JamLink? get() = link.value?.takeIf { it.shown.value.stage == Stage.IN }
 
+    /** Whether there is one, as it changes. */
+    val inJam: Flow<Boolean> = link.flatMapLatest { it?.shown ?: flowOf(null) }.map { it?.stage == Stage.IN }.distinctUntilChanged()
+
     fun press(press: Press) {
         link.value?.press(press)
+    }
+
+    /** Out of it, or no longer joining it, where there is one to be out of. */
+    fun leave() {
+        val stage = link.value?.shown?.value?.stage
+        if (stage == Stage.IN || stage == Stage.JOINING) press(Press.Leave)
     }
 
     private val asking = MutableStateFlow<(() -> Unit)?>(null)

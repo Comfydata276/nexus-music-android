@@ -676,6 +676,10 @@ internal class PhoneLink(
         }
     }
 
+    /** This person joined a Jam or left it: where a press goes changes with it, so a turn hands it
+     *  to core at once. */
+    fun jamChanged() = wakeIngress()
+
     private fun wakeIngress() {
         if (door != null && wakeQueued.compareAndSet(false, true)) {
             if (!enqueue(Turn(INGRESS))) wakeQueued.set(false)
@@ -1121,6 +1125,7 @@ internal class PhoneLink(
                     put("changes", seen.changes)
                 })
             }
+            if (inJam()) put("in_jam", true)
             put("nonces", buildJsonArray { repeat(14) { add(JsonPrimitive(nonce())) } })
             put("choices", buildJsonArray {
                 // One-host mode: a press made before the first turn with a player (the line

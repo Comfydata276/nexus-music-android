@@ -512,6 +512,38 @@ class PhoneLinkOneHostTest {
         assertEquals(Json.parseToJsonElement("""{"connected":true,"at_ms":1234,"changes":1}"""), cars.last())
     }
 
+    /** JAM-P2, in both of linking's modes: joining and leaving each take a turn at once, and only
+     *  a turn taken in a Jam says so. */
+    @Test
+    fun eachTurnSaysWhetherThisPersonIsInAJamAndAChangeTakesATurnAtOnce() {
+        for (oneHost in listOf(true, false)) runTest {
+            val said = mutableListOf<JsonElement?>()
+            var inJam = false
+            val link = PhoneLink(backgroundScope, { true }, {}, { emptyMap() },
+                clock = { testScheduler.currentTime }, dispatcher = StandardTestDispatcher(testScheduler),
+                nativeTurn = { input, _ ->
+                    said += input["in_jam"]
+                    out()
+                },
+                oneHost = oneHost, inJam = { inJam })
+            link.jamChanged()
+            runCurrent()
+            assertEquals("nothing to tell", 0, said.size)
+            link.open(1, {}, {}, report = {})
+            link.ingress(wire("""{"ready":{"line":$line,"ready":{"places":[]}}}"""))
+            runCurrent()
+            assertEquals(listOf<JsonElement?>(null), said)
+            inJam = true
+            link.jamChanged()
+            runCurrent()
+            assertEquals(listOf<JsonElement?>(null, JsonPrimitive(true)), said)
+            inJam = false
+            link.jamChanged()
+            runCurrent()
+            assertEquals(listOf<JsonElement?>(null, JsonPrimitive(true), null), said)
+        }
+    }
+
     @Test
     fun withTheSwitchOffTheCarIsNeitherHandedOverNorWakesATurn() = runTest {
         val cars = mutableListOf<JsonElement?>()

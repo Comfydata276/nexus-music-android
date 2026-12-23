@@ -297,6 +297,9 @@ struct Input {
     /// five seconds of a disconnect; nothing here does.
     #[serde(default)]
     car: Option<CarSeen>,
+    /// This person is in somebody else's Jam (`JamSide.joined`, the app's one truth of it).
+    #[serde(default)]
+    in_jam: bool,
     /// One-host mode: the line client's status as last shown (C25), for Settings' line.
     #[serde(default)]
     line_status: Option<String>,
@@ -502,10 +505,11 @@ fn actions(routing: PhoneRouting) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
 /// or nowhere while the view is held. The notification, the lock screen, a headset and the
 /// other system callers act on the phone's own player, as today. A view the app already
 /// knows is stale disables the controls and starts a tapped song here.
-fn host_actions(device: &LiveDevice, stale: bool, offer: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
+fn host_actions(device: &LiveDevice, stale: bool, here: bool) -> [[u8; INPUTS.len()]; ORIGINS.len()] {
     // The offer taken: until its start here has happened, the app's own presses play here
-    // (review MUST 2: the other device is still the shown host meanwhile).
-    if offer {
+    // (review MUST 2: the other device is still the shown host meanwhile). And in a Jam all of
+    // them are this phone's, for as long as it lasts; the host stays shown behind it.
+    if here {
         return [[0; INPUTS.len()]; ORIGINS.len()];
     }
     // In the car every press acts here: there is no host's view to have gone stale (4.9).
@@ -826,6 +830,9 @@ pub(crate) struct Phone {
     settled_mark: Option<u64>,
     /// C48: the sound status last seen on a turn, and since when (`sound_wake`).
     sound_seen: Option<(Option<SoundStatus>, u64)>,
+    /// In somebody else's Jam, as of this turn: the screens are the Jam's, and whatever else is
+    /// pressed is for this phone, never for a device followed meanwhile.
+    in_jam: bool,
     /// One-host mode (the app's switch on); None is today's steer device.
     host: Option<HostSide>,
     /// One-host mode: the offer just taken, for the app to play.
@@ -877,6 +884,7 @@ impl Phone {
             volume_shown: None,
             volume_expired: 0,
             volume_expiry_shown: false,
+            in_jam: false,
             offer: None,
             like_outbox: nexus_core::likes::LikeOutbox::default(),
             playlist_outbox: nexus_core::own_lists::PlaylistOutbox::default(),
@@ -1352,7 +1360,8 @@ impl Phone {
         fence: &dyn Fn(Act, bool), read: &dyn Fn() -> Option<PlayerState>,
         other_host_named: &dyn Fn(u64),
     ) -> Output {
-        let Input { machine, now_ms, event, player, nonces, choices, car, line_status, forget_host, mut events } = input;
+        let Input { machine, now_ms, event, player, nonces, choices, car, in_jam, line_status, forget_host, mut events } = input;
+        self.in_jam = in_jam;
         let mut contract_broken = Vec::new();
         // C6: with the switch off nothing of the port's events is sent.
         if self.host.is_none() && !events.is_empty() {
@@ -1891,7 +1900,7 @@ impl Phone {
                 self.looked.insert(peer.to, now_ms);
             }
         }
-        let routing = self.device.routing(now_ms, false, &authorized);
+        let routing = self.device.routing(now_ms, self.in_jam, &authorized);
         let selected = self.device.selected_peer();
         let view = self.device.view(now_ms, &authorized);
         if self.preview.as_ref().is_some_and(|preview| {
@@ -2146,12 +2155,12 @@ impl Phone {
         self.drawn_clock = drawn;
         let selected_row = selected.map(|peer| self.rows.remember(peer));
         self.route_peer = routing.steering().then(|| selected.or(self.route_peer)).flatten();
-        let stale_route = self.device.routing(now_ms, false, &|_, _| false);
+        let stale_route = self.device.routing(now_ms, self.in_jam, &|_, _| false);
         let routing_handle = self.routes.remember(RoutingCapture { shown: routing, stale: stale_route, peer: self.route_peer });
         let route_target = self.route_peer.map(|peer| self.rows.remember(peer));
-        let offer = self.host.as_ref().is_some_and(|side| side.offer_taken.is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
+        let here = self.in_jam || self.host.as_ref().is_some_and(|side| side.offer_taken.is_some_and(|taken| now_ms <= taken.saturating_add(OFFER_TAKEN_MS)));
         let (route_actions, stale_route_actions) = if self.host.is_some() {
-            (host_actions(&self.device, false, offer), host_actions(&self.device, true, offer))
+            (host_actions(&self.device, false, here), host_actions(&self.device, true, here))
         } else {
             (actions(routing), actions(stale_route))
         };
@@ -2234,7 +2243,7 @@ impl Phone {
             // One-host mode: the player's guard against starts that would take over from a
             // steered device stands only while core sends this phone's starts to the host. In a
             // held view a tapped song starts here (design D2 4.6).
-            snapshot["routing"]["steering"] = (!offer && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
+            snapshot["routing"]["steering"] = (!here && matches!(self.device.host_route(HostPressed::Song), Some(Route::Host(_)))).into();
         }
         staged.extend(effects.into_iter().filter_map(|effect| self.effect(effect)));
         #[cfg(test)]
@@ -2885,7 +2894,7 @@ impl Phone {
                 Vec::new()
             }
             Event::Choose { row } => self.rows.get(row).zip(nonce).map_or_else(Vec::new, |(&peer, nonce)| {
-                let effects = self.device.choose(peer, false, nonce, turn);
+                let effects = self.device.choose(peer, self.in_jam, nonce, turn);
                 if self.device.selected_peer() == Some(peer) {
                     let device = VolumeDevice::from(peer);
                     self.volume_unknown = self.volume_unknown.filter(|unknown| *unknown == device);
@@ -2937,7 +2946,7 @@ impl Phone {
                 }
             }
             Event::Press { view, origin, input } => {
-                let decision = self.device.routing(turn.now_ms, false, turn.authorized).decide(origin, input);
+                let decision = self.device.routing(turn.now_ms, self.in_jam, turn.authorized).decide(origin, input);
                 match decision.action() {
                     PhoneAction::Remote(press) => {
                         let captured = view.and_then(|handle| self.views.get(handle));
@@ -5264,7 +5273,7 @@ mod tests {
                 let input = Input {
                     machine, now_ms, event,
                     player: PlayerState { account: Some(1), ..PlayerState::default() },
-                    nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                    nonces, choices: Vec::new(), car: None, in_jam: false, line_status: None, forget_host: false,
                     events: Vec::new(),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
@@ -5362,7 +5371,7 @@ mod tests {
                 let input = Input {
                     machine, now_ms, event,
                     player: PlayerState { account: Some(1), ..PlayerState::default() },
-                    nonces, choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                    nonces, choices: Vec::new(), car: None, in_jam: false, line_status: None, forget_host: false,
                     events: Vec::new(),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
@@ -5477,7 +5486,7 @@ mod tests {
             let run_turn = |phone: &mut Phone, now_ms: u64, event: Event, player: PlayerState| {
                 let nonces = (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect();
                 let input = Input {
-                    machine, now_ms, event, player, nonces, choices: Vec::new(), car: None,
+                    machine, now_ms, event, player, nonces, choices: Vec::new(), car: None, in_jam: false,
                     line_status: None, forget_host: false, events: Vec::new(),
                 };
                 phone.turn_with_reply_read(input, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {})
@@ -5634,7 +5643,7 @@ mod tests {
                 machine: steer_machine, now_ms, event: Event::Ingress,
                 player: local_player(false, "", ""),
                 nonces: (1u8..=14).map(|n| Nonce::from_bytes([n; 16]).to_hex()).collect(),
-                choices: Vec::new(), car: None, line_status: None, forget_host: false,
+                choices: Vec::new(), car: None, in_jam: false, line_status: None, forget_host: false,
                 events: Vec::new(),
             }, &|_, _, _, _, _, _, _| None, &|_, _| {}, &|| None, &|_| {});
             steer_turn(&mut steer_phone, 1_000);

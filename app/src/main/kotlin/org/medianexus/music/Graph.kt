@@ -12,8 +12,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.medianexus.music.net.Http
@@ -508,6 +506,10 @@ class Graph(
                     .distinctUntilChanged { (a, _), (b, _) -> if (a == null || b == null) a === b else a.sameSession(b) }
                     .collect { (session, who) -> desk.account(if (session == null) null else who.orEmpty().substringBeforeLast(" (", "")) }
             }
+            // What it does about these is its own business: how long a place is kept with nobody
+            // looking, and when a line is tried again.
+            scope.launch { front.collect { desk.sight(it) } }
+            scope.launch { network.state.map { it.connected }.distinctUntilChanged().collect { desk.network(it) } }
         }
         if (liveUseState != null) {
             scope.launch {
@@ -787,9 +789,18 @@ class Graph(
 
     init {
         // The own music pauses as a Jam is joined: not at the press, and never started again here.
+        // The link is told first: a followed computer goes on by itself, and no press is for it.
         scope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-            jams.link.flatMapLatest { it?.shown ?: flowOf(null) }.map { it?.stage == org.medianexus.music.jam.Stage.IN }
-                .distinctUntilChanged().collect { joined -> if (joined) player.pauseOwn() }
+            jams.inJam.collect { joined ->
+                phoneLink?.jamChanged()
+                if (joined) player.pauseOwn()
+            }
+        }
+        // Offline mode is the person's own word, and leaves. Their server out of reach
+        // (`reach.offline`) is not: the Jam may well be on somebody else's.
+        scope.launch {
+            settings.state.map { it.offline }.distinctUntilChanged()
+                .collect { offline -> if (offline) jams.leave() }
         }
     }
 

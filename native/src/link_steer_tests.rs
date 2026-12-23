@@ -37,6 +37,8 @@ struct Rig {
     phone: Phone,
     den: line::Place,
     nonce: u16,
+    /// What the app says of a Jam on each turn.
+    in_jam: bool,
 }
 
 impl Rig {
@@ -56,7 +58,7 @@ impl Rig {
             places: PlaceList::new(vec![own, den.clone()]).unwrap(),
             revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
         } });
-        Self { machine, phone: Phone::new(one_host), den, nonce: 100 }
+        Self { machine, phone: Phone::new(one_host), den, nonce: 100, in_jam: false }
     }
 
     fn dispatch(&self, kind: PeerKind, nonce: Nonce, number: Option<RequestId>, payload: Payload) {
@@ -87,7 +89,7 @@ impl Rig {
         self.nonce += 4;
         let out = self.phone.turn_with_reply_read(Input {
             machine: self.machine, now_ms: at, event, player, nonces,
-            choices: vec![], car: None, line_status: None, forget_host: false, events: vec![],
+            choices: vec![], car: None, in_jam: self.in_jam, line_status: None, forget_host: false, events: vec![],
         }, &|command, _, who, _, _, _, reply_peer| Some(apply(command, who, reply_peer)), &|_, _| {}, read, &|_| {});
         assert!(!out.ingress_fault);
         assert!(out.contract_broken.is_empty());
@@ -4524,4 +4526,54 @@ fn ph1_a_host_named_again_is_taken_from_as_today() {
     // The view is as it was: no "take_from" (the phone aims at the host shown, as today).
     assert!(opened.snapshot["host"].get("take_from").is_none(), "{}", opened.snapshot["host"]);
     assert_eq!(opened.snapshot["host"]["may_take"], true);
+}
+
+/// JAM-P2: joined to somebody's Jam while a computer is followed. Every press that is not the
+/// Jam's own is this phone's, whether or not the computer's view is fresh, from the very turn the
+/// app says so; no other device can be chosen; and out of the Jam all of it is as it was.
+#[test]
+fn in_a_jam_every_press_is_this_phones_and_the_followed_device_comes_back_after_it() {
+    let (mut rig, painted) = followed_playing();
+    let tables = |out: &Output| (out.snapshot["route_actions"].clone(), out.snapshot["stale_route_actions"].clone());
+    let here = serde_json::to_value([[0; INPUTS.len()]; ORIGINS.len()]).unwrap();
+    let (followed, stale) = tables(&painted);
+    assert_eq!((&followed[0][0], &followed[0][5]), (&json!(1), &json!(2)), "Play and a tapped song go to Den");
+    assert_eq!(stale[0][0], 4);
+
+    rig.in_jam = true;
+    let joined = rig.turn(300, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(tables(&joined), (here.clone(), here));
+    assert_eq!(joined.snapshot["routing"]["steering"], false, "a start here is held back for nobody");
+    assert_eq!(joined.snapshot["host"]["shown"], painted.snapshot["host"]["shown"], "Den is still the one that plays");
+
+    let row = joined.snapshot["rows"][0]["handle"].as_u64().unwrap();
+    let chosen = rig.turn(350, Event::Choose { row }, stopped(), &no_command, &|| None);
+    assert_eq!(said(&chosen), [words::IN_A_JAM]);
+    assert!(sends(&chosen).all(|frame| !matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { .. }, _)))));
+
+    rig.in_jam = false;
+    let left = rig.turn(400, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(tables(&left), (followed, stale));
+}
+
+/// The same with linking as it was before one-host mode.
+#[test]
+fn in_a_jam_a_steered_device_gets_no_press_and_is_steered_again_after_it() {
+    let (mut rig, row, steered) = steered_den(facts(1, "playing", "al-north"));
+    let tables = |out: &Output| (out.snapshot["route_actions"].clone(), out.snapshot["stale_route_actions"].clone());
+    let here = serde_json::to_value([[0; INPUTS.len()]; ORIGINS.len()]).unwrap();
+    let before = tables(&steered);
+    assert_eq!(before.0[0][0], 1, "Play goes to Den");
+
+    rig.in_jam = true;
+    let joined = rig.turn(1_100, Event::Ingress, stopped(), &no_command, &|| None);
+    assert_eq!(tables(&joined), (here.clone(), here));
+    let next = rig.turn(1_125, Event::Press { view: None, origin: PhoneOrigin::App, input: PhoneInput::Control(Press::Next) },
+        stopped(), &no_command, &|| None);
+    assert_eq!(nexts([&next]), 0);
+    let chosen = rig.turn(1_150, Event::Choose { row }, stopped(), &no_command, &|| None);
+    assert_eq!(said(&chosen), [words::IN_A_JAM]);
+
+    rig.in_jam = false;
+    assert_eq!(tables(&rig.turn(1_200, Event::Ingress, stopped(), &no_command, &|| None)), before);
 }

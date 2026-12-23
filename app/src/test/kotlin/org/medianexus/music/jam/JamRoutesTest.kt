@@ -358,6 +358,31 @@ class JamRoutesTest {
         }
     }
 
+    /** The switch is the person's word; their own server out of reach is not. */
+    @Test
+    fun offlineModeLeavesTheJamAndTheOwnServerOutOfReachDoesNot() {
+        try {
+            for ((before, leaves) in listOf("steering" to true, "reconnecting" to true, "joining" to true, "ended" to false, "door" to false)) {
+                InTheApp.set(app, "off")
+                InTheApp.set(app, before)
+                val jam = app.graph.jams.link.value as StandInJam
+                app.graph.watch.noNetwork()
+                until("out of reach") { app.graph.watch.state.value.offline }
+                moment()
+                assertEquals("$before, out of reach", emptyList<Press>(), jam.presses.toList())
+                app.graph.settings.update { it.copy(offline = true) }
+                moment()
+                assertEquals("$before, offline mode", if (leaves) listOf<Press>(Press.Leave) else emptyList(), jam.presses.toList())
+                app.graph.settings.update { it.copy(offline = false) }
+                moment()
+                assertEquals("$before, on again", if (leaves) 1 else 0, jam.presses.size)
+            }
+        } finally {
+            app.graph.settings.update { it.copy(offline = false) }
+            InTheApp.set(app, "off")
+        }
+    }
+
     private companion object {
         val PRESSES = listOf("play", "steer_control", "host_control", "queue_songs", "play_here", "hardware_volume")
     }

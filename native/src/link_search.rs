@@ -972,6 +972,7 @@ impl World {
             nonces: (0..14).map(|n| format!("{:032x}", base + n)).collect(),
             choices: Vec::new(),
             car: self.car,
+            in_jam: false,
             line_status: None,
             forget_host,
             events: self.events.clone(),
