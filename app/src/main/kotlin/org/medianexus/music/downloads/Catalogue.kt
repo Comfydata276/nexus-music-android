@@ -1076,12 +1076,15 @@ class Catalogue(
      *
      * - a file an entry names;
      * - a file, or part, of a song the queue still wants (`busy`, their song ids);
+     * - the part of a song listed as failed: its next try carries on from there. It goes when
+     *   the song comes or is removed;
      * - a recent file if an earlier fetch could still be writing into this folder (`began`).
      *   With the folder quiescent, modification times have no bearing on ownership.
      */
     fun sweep(busy: Set<String>, began: Long? = null) = synchronized(lock) {
         val named = songs.values.mapTo(HashSet()) { it.file }
         val wanted = busy.mapTo(HashSet()) { SongFetch.stem(it) }
+        val failed = failures.keys.mapTo(HashSet()) { SongFetch.stem(it) }
         val pins = namedCovers()
         dir.listFiles()?.forEach { file ->
             if (file.name in OWN_FILES || file.name in named) return@forEach
@@ -1098,7 +1101,9 @@ class Catalogue(
             }
             // (An atomic write's own temporary file: swept by sweepTemporaries, never here.)
             if (file.name.startsWith(".") && file.name.endsWith(".tmp")) return@forEach
-            val stem = SongFetch.stemOfPart(file.name) ?: file.name.substringBeforeLast('.')
+            val partOf = SongFetch.stemOfPart(file.name)
+            if (partOf != null && partOf in failed) return@forEach
+            val stem = partOf ?: file.name.substringBeforeLast('.')
             if (stem in wanted || (began != null && file.lastModified() >= began)) return@forEach
             file.delete()
         }
