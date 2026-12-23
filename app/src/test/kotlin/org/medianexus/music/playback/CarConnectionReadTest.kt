@@ -229,6 +229,20 @@ class CarConnectionReadTest {
     }
 
     @Test
+    fun anErrorWhereAFailedReadIsToldDoesNotStopTheAsking() {
+        auto()
+        Auto.answer = CarPresence.PROJECTION
+        val car = CarPresence(unread = { error("the telling failed") }) { 1 }
+        val plan = Plan()
+        car.listen(app, plan::later)
+        val beat = plan.next()
+        Auto.answer = -2
+        runCatching { beat.task.run() }
+        assertEquals("the next ask is planned all the same", 5_000L, plan.next().delay)
+        assertEquals(2, car.reads)
+    }
+
+    @Test
     fun outOfTheCarWithNoControllerNothingIsAskedOnABeat() {
         auto()
         Auto.answer = CarPresence.NOT_CONNECTED

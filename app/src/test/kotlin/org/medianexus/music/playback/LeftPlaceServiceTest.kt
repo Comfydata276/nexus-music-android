@@ -1653,6 +1653,69 @@ class LeftPlaceServiceTest {
         svc.freshSwipeAndUnplug()
     }
 
+    // Android Auto connects to the app once more just after the car is left, and "not connected"
+    // still stands: nothing says the person is back, so the stop waits until it has gone again.
+    @Test
+    fun projectedSwipe_a_controller_bound_at_the_mark_delays_the_stop_until_it_has_gone() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+        val car = attachCarController(svc, callOnConnect = true)
+        waitForCar("the controller's read") { !app.graph.car.protection.value.awaitingConnectRead }
+        assertFalse("the answer is still not connected", app.graph.car.state.value.connected)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("Android Auto is still bound to the player at the mark", shadowOf(svc).isStoppedBySelf)
+        detachCarController(svc, car)
+        carReadsFinished()
+        shadowOf(Looper.getMainLooper()).idleFor(4_900, TimeUnit.MILLISECONDS)
+        assertFalse("five seconds from when it has gone", shadowOf(svc).isStoppedBySelf)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        assertTrue("the paused player goes once Android Auto has let go of it", shadowOf(svc).isStoppedBySelf)
+    }
+
+    /** The app's screen comes to the front, and is left again without a Play. (Away first, as a
+     *  swipe leaves it: signing in put it in front.) */
+    private fun openedAndLeft() {
+        for (inFront in listOf(false, true, false)) {
+            app.graph.resumed.value = inFront
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun projectedSwipe_opening_the_app_while_the_stop_waits_forgets_the_swipe() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        openedAndLeft()
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("the person has opened the app again since the swipe", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_opening_the_app_during_the_drive_forgets_the_swipe() {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        openedAndLeft()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("the person has opened the app again since the swipe", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_opening_the_app_after_a_failed_read_forgets_the_swipe() {
+        val svc = swipedAndTheAnswerMissingAtTheMark()
+        openedAndLeft()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("the person has opened the app again since the swipe", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
     @Test
     fun projectedSwipe_requires_readable_zero_even_after_the_last_controller_leaves() {
         val svc = playingInProjection()
