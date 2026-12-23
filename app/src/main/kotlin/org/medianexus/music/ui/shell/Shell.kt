@@ -251,7 +251,10 @@ private fun Pages(graph: Graph, navigator: Navigator) {
     val decorator = rememberSaveableStateHolderNavEntryDecorator<Place>()
     val provider = remember(graph, navigator) {
         { place: Place ->
-            NavEntry(place, contentKey = place.id) { Page(graph, navigator, it.route, it.id) }
+            NavEntry(place, contentKey = place.id) {
+                val memory = remember(it.id) { navigator.memory(it.id) }
+                androidx.compose.runtime.CompositionLocalProvider(LocalPlaceMemory provides memory) { Page(graph, navigator, it.route, it.id) }
+            }
         }
     }
     // Every tab's entries are kept, not only the one showing, so a tab's pages keep their

@@ -30,7 +30,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -174,9 +173,11 @@ internal fun DecemberPage(
     LaunchedEffect(view.status, view.accessibleSummary) { say(view.accessibleSummary) }
     val large = LocalDensity.current.fontScale > LARGE_TYPE
     // Each chart's chosen reading, held above the list so it is there when its chart comes back
-    // into view. By the chart's name: a refresh that adds a section does not move them.
+    // into view, or the page does. By the chart's name: a refresh that adds a section does not
+    // move them.
+    val bars = rememberChosenBars()
     val readings = view.blocks.flatMap { it.charts() }.associate { chart ->
-        chart.title to key(chart.title) { remember(chart.bars.size) { mutableIntStateOf(0) } }
+        chart.title to key(chart.title) { remember(bars, chart.bars.size) { bars.chosen(chart.title, chart.bars.size) } }
     }
     Column(Modifier.fillMaxSize()) {
         TitleBar(view.title, onBack = onBack) {

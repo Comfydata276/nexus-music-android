@@ -429,14 +429,26 @@ internal fun StatsPage(
         }
     }
 
-    // These are starts, independent of the recap recording switch. Keep the
-    // reading above lazy disposal. A new read resets all charts, a month turn
-    // changes only the day range inside rememberHabitReadings.
+    // These are starts, independent of the recap recording switch. The choices are held above
+    // lazy disposal and outlast the page being covered; another account, period or range of days
+    // starts every chart at its first bar, another month only the days' own.
     val charts = view?.takeIf { it.starts > 0L }?.habits.orEmpty()
-    val readings = key(
-        route, scope, period, activeScreen?.owner, activeScreen?.source, activeScreen?.generation, activeScreen?.range,
-    ) {
-        charts.mapIndexed { index, chart -> key(index) { rememberHabitReadings(chart) } }
+    val bars = rememberChosenBars()
+    bars.startOver(scope to period)
+    // And so does a new reading of the page in view (the app was away and is back). One that comes
+    // because the page was covered, by another page or Now Playing, is no reason.
+    val covered = ui.nowPlaying || ui.navigator.visible.lastOrNull()?.route !== route
+    val reading = activeScreen?.takeIf { view != null }?.let { Triple(it.owner, it.source, it.generation) }
+    val drawn = remember(bars, covered) { arrayOfNulls<Any>(1) }
+    if (reading != null) {
+        if (drawn[0] != null && drawn[0] != reading) bars.startOver()
+        drawn[0] = reading
+    }
+    val range = activeScreen?.range
+    val readings = charts.mapIndexed { index, chart ->
+        key(index) {
+            remember(bars, scope, period, reading, range, chart.range, chart.bars.size) { bars.chosen(index, Triple(range, chart.range, chart.bars.size)) }
+        }
     }
     val onMonth: (String) -> Unit = { token ->
         if (viewOverride == null && activeScreen != null) nexus?.listening?.chooseMonth(activeScreen, token)

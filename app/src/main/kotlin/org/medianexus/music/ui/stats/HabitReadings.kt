@@ -39,17 +39,43 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import org.medianexus.music.ui.shell.LocalPlaceMemory
+import org.medianexus.music.ui.shell.PlaceMemory
 import org.medianexus.music.ui.theme.Theme
 
 /**
- * Keep the selected index independent of the viewport. Call above the list to retain it while the chart
- * is off screen. A new day range starts at the first returned slot, even for two equal-length
- * months. Keep it in this composition only, outside saved instance state.
+ * Which bar of each chart is chosen, for one visit to a page: kept while its chart is off screen,
+ * and while the page is covered (an artist opened from it, Now Playing), when it isn't composed.
+ * In memory only, outside saved instance state, and gone with the visit ([PlaceMemory]).
  */
+internal class ChosenBars {
+    private var figures: Any? = null
+    private val charts = HashMap<Any, Pair<Any, MutableIntState>>()
+
+    /** Every chart starts at its first bar if the page's [figures] (whose, and which period) are
+     *  not the ones it had: also when a period is come back to. */
+    fun startOver(figures: Any) {
+        if (this.figures == figures) return
+        this.figures = figures
+        startOver()
+    }
+
+    fun startOver() = charts.clear()
+
+    /** [chart]'s own choice. [slots]: what its bars are (their days, how many): other bars, even
+     *  as many of them (two months of equal length), start at the first. */
+    fun chosen(chart: Any, slots: Any): MutableIntState =
+        charts[chart]?.takeIf { it.first == slots }?.second ?: mutableIntStateOf(0).also { charts[chart] = slots to it }
+}
+
+/** The choice of a chart drawn on its own. */
 @Composable
-internal fun rememberHabitReadings(chart: HabitChart): MutableIntState {
-    val count = chart.bars.size
-    return remember(chart.range, count) { mutableIntStateOf(0) }
+internal fun rememberHabitReadings(chart: HabitChart): MutableIntState = remember(chart.range, chart.bars.size) { mutableIntStateOf(0) }
+
+@Composable
+internal fun rememberChosenBars(): ChosenBars {
+    val memory = LocalPlaceMemory.current
+    return remember(memory) { memory?.keep("chosen-bars", ::ChosenBars) ?: ChosenBars() }
 }
 
 @Composable

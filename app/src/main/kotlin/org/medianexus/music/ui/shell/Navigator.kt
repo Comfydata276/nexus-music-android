@@ -12,6 +12,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.staticCompositionLocalOf
 import kotlinx.serialization.Serializable
@@ -151,7 +152,16 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
     fun stack(tab: Tab): List<Place> = stacks.getValue(tab)
 
     /** The [PlaceMemory] of a place in the history; a place no longer in it has none to find. */
-    fun memory(id: Long): PlaceMemory = PlaceMemory()
+    fun memory(id: Long): PlaceMemory = Snapshot.withoutReadObservation {
+        if (stacks.values.any { stack -> stack.any { it.id == id } }) memories.getOrPut(id, ::PlaceMemory) else PlaceMemory()
+    }
+
+    private val memories = HashMap<Long, PlaceMemory>()
+
+    /** Places have left the history: what they kept goes with them. */
+    private fun forget() {
+        memories.keys.retainAll(stacks.values.flatMapTo(HashSet()) { stack -> stack.map { it.id } })
+    }
 
     /** What's shown, bottom to top: Home's history under the current tab's, so that Back
      *  (and its preview) leads from a tab's first page to Home. */
@@ -181,6 +191,7 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
             if (stack.size > 1) {
                 motion = Motion.POP
                 stack.removeRange(1, stack.size)
+                forget()
             }
         } else {
             motion = Motion.SWITCH
@@ -202,6 +213,7 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
             stack.size > 1 -> stack.removeAt(stack.lastIndex)
             tab != Tab.HOME -> tab = Tab.HOME
         }
+        forget()
     }
 
     /** Clear revoked Requests routes from every tab. Returns whether the current page moved. */
@@ -209,6 +221,7 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
         val moved = visible.lastOrNull()?.route?.let(::isRequests) == true
         if (moved) motion = Motion.POP
         stacks.values.forEach { stack -> stack.removeAll { isRequests(it.route) } }
+        forget()
         return moved
     }
 
@@ -218,6 +231,7 @@ class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false
         val moved = top?.route == Route.December && top.id < beforeId
         if (moved) motion = Motion.POP
         stacks.values.forEach { stack -> stack.removeAll { it.route == Route.December && it.id < beforeId } }
+        forget()
         return moved
     }
 
