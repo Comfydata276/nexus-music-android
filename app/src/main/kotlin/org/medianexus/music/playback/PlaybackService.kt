@@ -485,6 +485,9 @@ class PlaybackService : MediaLibraryService() {
             if (android.os.Looper.myLooper() == main.looper) signOutTapped() else main.post(::signOutTapped)
         }
         scope.launch { graph.sleep.state.collect { exo.pauseAtEndOfMediaItems = it == SleepTimer.State.EndOfSong } }
+        // The app opened again after a swipe in the car: the person has the player before them,
+        // so it stays, as after a Play or a return to the car.
+        scope.launch { graph.resumed.collect { if (it && swipeDeparture != null) cancelPendingSwipeStop() } }
         // Debug builds log what the player does (track joins, underruns, errors): how
         // gapless joins and seeking are checked on the emulator, which can't record sound.
         if (BuildConfig.DEBUG) exo.addAnalyticsListener(EventLogger("NexusPlayer"))
