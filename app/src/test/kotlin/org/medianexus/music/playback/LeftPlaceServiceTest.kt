@@ -1626,6 +1626,33 @@ class LeftPlaceServiceTest {
         assertTrue("a readable zero after controller loss clears the player", shadowOf(svc).isStoppedBySelf)
     }
 
+    // What a phone leaving a car can meet: the last controller goes, the read that asks for is
+    // slow, and Android Auto says "not connected" meanwhile. The stop is late by that read, not lost.
+    @Test
+    fun projectedSwipe_not_connected_told_while_the_leaving_controllers_read_is_held_still_stops() {
+        val svc = playingInProjection()
+        val car = attachCarController(svc, callOnConnect = true)
+        waitForCar("controller read") { !app.graph.car.protection.value.awaitingConnectRead }
+        svc.pauseAndSwipe()
+        carReadsFinished()
+        val beforeReads = app.graph.car.reads
+        val gate = TestAutoProvider.enqueueGate(CarPresence.PROJECTION)
+        detachCarController(svc, car)
+        assertTrue("the leaving controller's read is held", gate.started.await(4, TimeUnit.SECONDS))
+        // Not broadcastAutoState: it would wait for the held read.
+        TestAutoProvider.answer = CarPresence.NOT_CONNECTED
+        app.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("nothing has said yet that the car is gone", shadowOf(svc).isStoppedBySelf)
+        gate.release.countDown()
+        carReadsFinished()
+        waitForCar("the held read and the broadcast's own") { app.graph.car.reads >= beforeReads + 2 }
+        shadowOf(Looper.getMainLooper()).idleFor(4_900, TimeUnit.MILLISECONDS)
+        assertFalse("five seconds for a quick replug, from the departure as read", shadowOf(svc).isStoppedBySelf)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        assertTrue("a departure read late must still clear the player", shadowOf(svc).isStoppedBySelf)
+    }
+
     @Test
     fun projectedSwipe_awaits_fresh_controller_read_through_a_binding_gap() {
         val svc = playingInProjection()
