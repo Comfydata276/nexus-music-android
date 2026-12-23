@@ -117,7 +117,6 @@ internal class CarPresence(
             answer = value
         } else {
             failures++
-            if (answer != null) unread()
         }
         settle()
         val next = when {
@@ -170,7 +169,10 @@ internal class CarPresence(
         lateinit var once: Runnable
         once = Runnable {
             val startedAt = synchronized(lock) { connectEdge }
-            asked(read(app), startedAt, later, once)
+            val value = read(app)
+            asked(value, startedAt, later, once)
+            // Told last, the next read planned already: the telling can't hold up the asking.
+            if (value == null && synchronized(lock) { answer } != null) unread()
         }
         ask = { asking.execute(once) }
         val receiver = object : BroadcastReceiver() {
