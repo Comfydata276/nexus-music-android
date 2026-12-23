@@ -1070,6 +1070,8 @@ class SignInTest {
             until { Unit.takeIf { rig.cleared() } }
         } else {
             val error = result as? ListeningResult.Error ?: throw AssertionError(case)
+            // Said from the server's own record, not for want of looking: core asked it.
+            assertEquals("the server was not looked at: $case", 0L, rig.reconcileStatsArrived.count)
             assertTrue(case, error.words.isNotBlank() && !error.elsewhere)
             assertFalse(case, rig.cleared())
         }

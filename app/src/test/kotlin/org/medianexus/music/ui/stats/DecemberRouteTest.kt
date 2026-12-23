@@ -1731,6 +1731,25 @@ class DecemberRouteTest {
 
     @Test fun statsBackKeepsFirstVisibleItem() = ScrollVisit(december = false).openAndReturn()
 
+    /** Scrolled a little, the periods still in reach at the page's head: another one starts at
+     *  its top, and so does the one come back to. */
+    @Test fun anotherPeriodOfStatsStartsAtTheTop() {
+        val page = ScrollVisit(december = false)
+        fun place() = page.list().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        for (period in listOf("This month", "This week")) {
+            assertTrue(page.list().config[SemanticsActions.ScrollBy].action!!.invoke(0f, 12f))
+            frames(1000)
+            page.settle()
+            assertTrue("scrolled a little: ${place()}", place() > 0f)
+            val chip = nodes(page.activity).single { nodeText(it) == period && it.config.contains(SemanticsActions.OnClick) }
+            assertTrue("$period in reach", chip.boundsInRoot.height > 0)
+            assertTrue(chip.config[SemanticsActions.OnClick].action!!.invoke())
+            page.settle()
+            page.ready()
+            assertEquals("$period starts at the top", 0f, place(), 0f)
+        }
+    }
+
     @Test fun decemberBackKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn()
 
     @Test fun decemberRefetchWhileAwayKeepsFirstVisibleItem() = ScrollVisit(december = true).openAndReturn(refetch = true)
