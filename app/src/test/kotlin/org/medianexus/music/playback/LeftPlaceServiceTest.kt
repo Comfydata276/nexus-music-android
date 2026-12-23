@@ -295,11 +295,7 @@ class LeftPlaceServiceTest {
             holdSave?.countDown()
             TestAutoProvider.reset()
             app.graph.car.controllersGone()
-            val askLambda = ReflectionHelpers.getField<Any?>(app.graph.car, "ask")
-            askLambda?.javaClass?.declaredFields
-                ?.firstOrNull { java.util.concurrent.ExecutorService::class.java.isAssignableFrom(it.type) }
-                ?.apply { isAccessible = true }
-                ?.let { (it.get(askLambda) as java.util.concurrent.ExecutorService).shutdownNow() }
+            carThread()?.shutdownNow()
             service?.let { runCatching { it.onDestroy() } }
             service = null
             app.graph.playing = false
@@ -463,11 +459,29 @@ class LeftPlaceServiceTest {
     }
 
     private fun broadcastAutoState(next: Any?) {
+        // A read asked for earlier (a controller coming or going asks too) must not pass for this one.
+        carReadsFinished()
         TestAutoProvider.answer = next
         val beforeReads = app.graph.car.reads
         app.sendBroadcast(Intent("androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"))
         shadowOf(Looper.getMainLooper()).idle()
+        carReadsFinished()
         waitForCar("CarPresence provider read ($next)") { app.graph.car.reads > beforeReads }
+    }
+
+    /** The car's one thread has finished every read asked of it so far: an empty task put behind
+     *  them has run. In real time, and nothing is asked again. */
+    private fun carReadsFinished() {
+        val behind = checkNotNull(carThread()) { "CarPresence is not listening" }.submit {}
+        waitForCar("car reads already asked for") { behind.isDone }
+    }
+
+    private fun carThread(): java.util.concurrent.ExecutorService? {
+        val ask = ReflectionHelpers.getField<Any?>(app.graph.car, "ask") ?: return null
+        return ask.javaClass.declaredFields
+            .firstOrNull { java.util.concurrent.ExecutorService::class.java.isAssignableFrom(it.type) }
+            ?.apply { isAccessible = true }
+            ?.let { it.get(ask) as java.util.concurrent.ExecutorService }
     }
 
     @Test
