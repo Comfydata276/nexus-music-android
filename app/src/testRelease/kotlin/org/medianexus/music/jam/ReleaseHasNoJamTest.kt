@@ -1,6 +1,11 @@
 package org.medianexus.music.jam
 
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -36,6 +41,11 @@ class ReleaseHasNoJamTest {
         try {
             assertNull(graph.jams.link.value)
             assertNull(graph.jams.joined)
+            // No other app is offered it for a Jam's link, by a share or from a page.
+            val link = ComponentName(app, JamLinkActivity::class.java)
+            assertFalse(app.packageManager.getActivityInfo(link, PackageManager.MATCH_DISABLED_COMPONENTS).enabled)
+            assertEquals(emptyList<Any>(), app.packageManager.queryIntentActivities(Intent(Intent.ACTION_SEND).setType("text/plain").setPackage(app.packageName), 0))
+            assertEquals(emptyList<Any>(), app.packageManager.queryIntentActivities(Intent(Intent.ACTION_VIEW, Uri.parse("nexusmusic://jam.example.org/jam/x")).setPackage(app.packageName), 0))
             assertTrue("no Jam thread", Thread.getAllStackTraces().keys.none { it.name == JamDesk.THREAD })
         } finally {
             graph.nexus?.stop()

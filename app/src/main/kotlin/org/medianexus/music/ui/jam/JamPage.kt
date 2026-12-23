@@ -106,12 +106,9 @@ private fun JoinPage(now: JamNow, seen: JamSeen) {
     val context = LocalContext.current
     val settings by ui.graph.settings.state.collectAsStateWithLifecycle()
     var offlineSaid by remember { mutableStateOf(false) }
-    // (What was typed stays beside the machine; an empty box takes what the door has.)
-    val (linkBox, nameBox) = remember(link) {
-        if (seen.linkBox.text.isEmpty()) seen.linkBox.setTextAndPlaceCursorAtEnd(door.link)
-        if (seen.nameBox.text.isEmpty()) seen.nameBox.setTextAndPlaceCursorAtEnd(door.name)
-        seen.linkBox to seen.nameBox
-    }
+    // (What was typed stays beside the machine, and so does a box that was emptied. What the door
+    // had stands in both to begin with: [JamSeen].)
+    val (linkBox, nameBox) = seen.linkBox to seen.nameBox
     fun join(at: String, name: String) {
         keyboard?.hide()
         // The app's own refusal: nothing is pressed.

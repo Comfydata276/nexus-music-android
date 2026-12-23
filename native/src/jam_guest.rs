@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use nexus_core::nexus::jam::app::Repeat;
-use nexus_core::nexus::jam::ids::{Handle, LIVE, Pixels, SongId};
+use nexus_core::nexus::jam::ids::{Handle, LIVE, Link, Pixels, SongId};
 use nexus_core::nexus::jam::joined::shown::*;
 use nexus_core::nexus::jam::joined::{Do, Heard, Joined, words};
 use nexus_core::nexus::jam::limits::GUEST_VIEW_MAX;
@@ -410,6 +410,24 @@ pub extern "system" fn Java_org_medianexus_music_core_Core_jamWords<'l>(env: JNI
     call_private(env, input, |_: Value| Ok(words::FIXED.iter().copied().collect::<HashMap<_, _>>()))
 }
 
+/// As much of a shared text as the Join page is given when no link could be told in it.
+const SHARED: usize = 2_000;
+
+/// What another app shares is often a title and then the address. Its one Jam link, or as much of it
+/// as a box can take: Join then says what is wrong with it.
+fn link_in(text: &str) -> String {
+    let mut links = text.split_whitespace().filter_map(Link::parse).map(|link| link.text());
+    match links.next() {
+        Some(link) if links.all(|other| other == link) => link,
+        _ => text.trim().chars().take(SHARED).collect(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_medianexus_music_core_Core_jamLink<'l>(env: JNIEnv<'l>, _: JClass<'l>, input: JByteArray<'l>) -> jbyteArray {
+    call_private(env, input, |text: String| Ok(link_in(&text)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +666,19 @@ mod tests {
         // (What `call_private` answers is its own words; this is that nothing here prints one.)
         assert_eq!(format!("{:?}", presses()[0]), "Press(..)");
         assert_eq!(format!("{:?}", examples()[0].door), "Door(..)");
+    }
+
+    #[test]
+    fn a_shared_text_gives_its_one_link_or_itself() {
+        let two = LINK.replace("jam.example.test", "music.example.org:8443");
+        for text in [LINK.to_owned(), format!("Come and listen\n{LINK}\n"), format!("  {LINK} (join me)"), format!("{LINK} {LINK}")] {
+            assert_eq!(link_in(&text), LINK, "{text:?}");
+        }
+        assert_eq!(link_in(&two), two);
+        for text in [format!("{LINK} {two}"), format!("<{LINK}>"), LINK.replace("https", "http"), "https://example.org/".into(), "Song of the day".into(), String::new()] {
+            assert_eq!(link_in(&text), text);
+        }
+        assert_eq!(link_in(&format!("{} {LINK}", "word ".repeat(20_000))), LINK);
+        assert_eq!(link_in(&"\u{e9}".repeat(100_000)).chars().count(), SHARED);
     }
 }

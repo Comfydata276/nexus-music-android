@@ -113,6 +113,7 @@ android {
     // accepted. scripts/release-beta knows no way to turn it on.
     val jamGuest = providers.gradleProperty("nexusJamGuest").map { it == "true" }.orElse(false)
     defaultConfig.buildConfigField("boolean", "NEXUS_JAM_GUEST", jamGuest.get().toString())
+    defaultConfig.manifestPlaceholders["jamGuest"] = jamGuest.get().toString()
     // The app's own updater (P41, update/): ON unless -PnexusUpdater=false, which leaves it
     // out altogether, its two permissions and its receiver with it (src/updater/, added to
     // the manifest only when on): a copy for the Play Store, which allows no app that updates

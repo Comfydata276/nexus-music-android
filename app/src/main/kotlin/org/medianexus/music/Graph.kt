@@ -244,6 +244,11 @@ class Graph(
     }
     internal val jams = jamDesk?.let { org.medianexus.music.jam.JamSide(it.link) } ?: org.medianexus.music.jam.JamSide()
 
+    /** Text from another app that may have a Jam's link in it (core finds it): for the Join page. */
+    internal fun jamOffered(text: String) {
+        if (jamDesk != null) scope.launch { jams.offer(org.medianexus.music.core.Core.jamLink(text)) }
+    }
+
     internal val phoneLink: org.medianexus.music.nexus.PhoneLink? = liveForeground?.let {
         org.medianexus.music.nexus.PhoneLink(
             scope,

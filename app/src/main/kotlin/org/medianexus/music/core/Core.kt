@@ -452,6 +452,9 @@ object Core {
     internal fun jamWords(): JamWords =
         JamWords(acrossPrivately(JsonObject(emptyMap()), JsonObject.serializer(), MapSerializer(String.serializer(), String.serializer()), ::jamWords))
 
+    /** The one Jam link in [text], or the beginning of the text if there is none, or two. */
+    internal fun jamLink(text: String): String = acrossPrivately(text, String.serializer(), String.serializer(), ::jamLink)
+
     /** A new machine for the account of that name (null: for nobody, and there is none), and the
      *  one before gone. */
     internal fun jamAccount(name: String?, before: Long?): JamAnswer =
@@ -1082,6 +1085,7 @@ object Core {
     @JvmStatic private external fun nexusRecordingNotice(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusForm(input: ByteArray): ByteArray?
     @JvmStatic private external fun jamWords(input: ByteArray): ByteArray?
+    @JvmStatic private external fun jamLink(input: ByteArray): ByteArray?
     @JvmStatic private external fun jamAccount(input: ByteArray): ByteArray?
     @JvmStatic private external fun jamTurn(input: ByteArray): ByteArray?
     @JvmStatic private external fun nexusLink(input: ByteArray, port: Any): ByteArray?

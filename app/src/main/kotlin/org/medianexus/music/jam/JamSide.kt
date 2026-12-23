@@ -1,6 +1,7 @@
 package org.medianexus.music.jam
 
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,14 +24,16 @@ class JamSide(val link: StateFlow<JamLink?> = MutableStateFlow(null)) {
     /** Whether there is one, as it changes. */
     val inJam: Flow<Boolean> = link.flatMapLatest { it?.shown ?: flowOf(null) }.map { it?.stage == Stage.IN }.distinctUntilChanged()
 
+    /** In one or on the way into one: a place somebody would lose if the app were stopped now. */
+    val placeHeld: Boolean get() = link.value?.shown?.value?.stage.let { it == Stage.IN || it == Stage.JOINING }
+
     fun press(press: Press) {
         link.value?.press(press)
     }
 
     /** Out of it, or no longer joining it, where there is one to be out of. */
     fun leave() {
-        val stage = link.value?.shown?.value?.stage
-        if (stage == Stage.IN || stage == Stage.JOINING) press(Press.Leave)
+        if (placeHeld) press(Press.Leave)
     }
 
     private val asking = MutableStateFlow<(() -> Unit)?>(null)
@@ -51,6 +54,22 @@ class JamSide(val link: StateFlow<JamLink?> = MutableStateFlow(null)) {
         asking.value = null
         if (joined != null) press(Press.Leave)
         play()
+    }
+
+    private val given = MutableStateFlow<String?>(null)
+    /** What stands ready for the box "Jam link", from another app: until a page has taken it, and
+     *  with nobody signed in until somebody is. In memory only. */
+    val offered: StateFlow<String?> = given
+
+    fun offer(text: String) {
+        given.value = text
+    }
+
+    /** The Jam's page is about to open for [text]. With a Jam on, or a join under way, the box is
+     *  left as it is: one tap elsewhere does not cost anybody their place. */
+    fun take(text: String, link: JamLink) {
+        if (!given.compareAndSet(text, null) || placeHeld) return
+        seen(link).linkBox.setTextAndPlaceCursorAtEnd(text)
     }
 
     private var beside: Pair<JamLink, JamSeen>? = null

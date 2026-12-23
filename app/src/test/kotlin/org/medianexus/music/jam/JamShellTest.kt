@@ -558,6 +558,66 @@ class JamShellTest {
         assertFalse(sees("Offline mode is on. Turn it off to join a Jam."))
     }
 
+    // ---- A link from another app ---------------------------------------------------------------
+
+    @Test
+    fun aLinkFromAnotherAppOpensTheJoinPageWithItInTheBoxAndNothingIsPressed() {
+        val given = "https://jam.example.org/jam/given"
+        // Before there is anybody signed in, or a machine: it waits.
+        app.graph.jams.offer(given)
+        open()
+        assertFalse(sees("Jam link"))
+        val link = jam("door")
+        waitToSee("Jam link")
+        assertEquals(given, holds("Jam link"))
+        assertNull("taken once", app.graph.jams.offered.value)
+        // Over what was typed, on the page or not, and once more the same one after it was changed.
+        type("Jam link", "something typed")
+        app.graph.jams.offer("$given-2")
+        waitFor("the newer link") { true.takeIf { holds("Jam link") == "$given-2" } }
+        type("Jam link", "")
+        tap("Back")
+        app.graph.jams.offer("$given-2")
+        waitToSee("Jam link")
+        assertEquals("$given-2", holds("Jam link"))
+        assertEquals(emptyList<Press>(), link.presses.toList())
+    }
+
+    @Test
+    fun aLinkFromAnotherAppCostsNobodyTheirPlace() {
+        open()
+        val link = jam("door")
+        openJoinPage()
+        type("Jam link", "typed before")
+        tap("Back")
+        for (stage in listOf("steering", "joining")) {
+            jam(stage)
+            app.graph.jams.offer("https://jam.example.org/jam/given")
+            waitToSee(if (stage == "joining") "Joining…" else "You can choose what plays.")
+            assertNull(app.graph.jams.offered.value)
+            tap("Back")
+        }
+        // (Back while joining was Cancel, and that is all that was pressed.)
+        assertEquals(listOf<Press>(Press.Leave), link.presses.toList())
+        jam("door")
+        assertEquals("typed before", holds("Jam link"))
+    }
+
+    @Test
+    fun aBoxSomebodyEmptiedStaysEmpty() {
+        open()
+        jam("door")
+        openJoinPage()
+        assertEquals("Wren", holds("Your name"))
+        type("Your name", "")
+        type("Jam link", "")
+        tap("Back")
+        tap("Join a Jam")
+        waitToSee("Jam link")
+        assertEquals("", holds("Your name"))
+        assertEquals("", holds("Jam link"))
+    }
+
     /** On its side Join is at the top and there is room for two boxes: the page goes to what is said. */
     @Test
     fun aRefusalIsBroughtIntoSightWithThePhoneOnItsSide() {

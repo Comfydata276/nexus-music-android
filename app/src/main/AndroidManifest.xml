@@ -89,6 +89,31 @@
             </intent-filter>
         </activity>
 
+        <!-- A Jam's link: shared to the app, or from the button on a Jam's own page. For the box on
+             the Join page and nothing else (see jam/JamLinkActivity.kt). Never https: with no
+             server named, the app would be offered for every link on the phone. Only in a build
+             with joining a Jam in it (-PnexusJamGuest=true). -->
+        <activity
+            android:name=".jam.JamLinkActivity"
+            android:enabled="${jamGuest}"
+            android:exported="true"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexusmusic" android:host="*" android:pathPrefix="/jam/" />
+            </intent-filter>
+        </activity>
+
         <!-- "Play X on Nexus Music", said to the phone. -->
         <activity
             android:name=".playback.VoiceActivity"

@@ -13,8 +13,8 @@ import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
 
 /**
- * What of a Jam stands over whatever page is open: what it has to say, once each; "Find a song",
- * opened once for a song of the person's own that it did not have; and the question before it is
+ * What of a Jam stands over whatever page is open: what it has to say, once each; the Join page for a
+ * link another app has given; "Find a song", opened once for a song of the person's own that it did not have; and the question before it is
  * left for something played here.
  */
 @Composable
@@ -29,6 +29,13 @@ internal fun JamAround() {
     }
     val (link, shown) = now
     val seen = jams.seen(link)
+    val offered by jams.offered.collectAsStateWithLifecycle()
+    LaunchedEffect(link, offered) {
+        offered?.let {
+            jams.take(it, link)
+            ui.openJam()
+        }
+    }
     val message = shown.message
     LaunchedEffect(link, message?.n) {
         if (message != null && message.n > seen.message) {
