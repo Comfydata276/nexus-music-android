@@ -333,11 +333,11 @@ class JamDeskTest {
     }
 
     @Test
-    fun aLineThatCannotEvenBeginIsALineLost() {
+    fun aLineThatCannotEvenBeginIsAServerNotReached() {
         desk = JamDesk({ _, _ -> throw IllegalArgumentException("no") }, clock)
         val link = signIn("Ash")
         link.press(Press.Join(door.link, "Ash"))
         until("said") { link.now.stage == Stage.DOOR && link.now.door.wrong != null }
-        assertEquals("The connection was lost. Join again.", link.now.door.wrong)
+        assertEquals("The Jam's server can't be reached. Check the link and your connection, then try again.", link.now.door.wrong)
     }
 }
