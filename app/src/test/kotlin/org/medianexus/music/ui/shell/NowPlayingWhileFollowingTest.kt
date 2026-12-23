@@ -261,6 +261,21 @@ class NowPlayingWhileFollowingTest {
     }
 
     @Test
+    fun leftAgainBeforeTheLinkIsBackItIsStillOpenTheNextTime() {
+        backBeforeTheLink()
+        screenOff()
+        // (Longer than the link is given.)
+        frames(11_000)
+        Thread.sleep(11_000)
+        screenOn()
+        assertTrue("not closed out of sight", nowPlayingIsOpen())
+        thePlayerReports()
+        assertTrue("open while it is still not known", nowPlayingIsOpen())
+        linkSays(Word.DEN)
+        assertTrue(nowPlayingIsOpen())
+    }
+
+    @Test
     fun backWithNobodyPlayingItClosesOnceTheLinkSaysSo() {
         backBeforeTheLink()
         linkSays(Word.NOBODY)
