@@ -158,6 +158,13 @@ class DownloadsTest {
         }
     }
 
+    /** What the engine fetches with here unless a test brings its own: it never gives up on a
+     *  quiet connection by itself. OkHttp's own limit is ten seconds without a byte, and a song
+     *  held at a [Gate] is quiet for as long as the test needs: past ten seconds (the first page
+     *  drawn, on a machine with much to do) the fetch ended, was carried on past the gate at
+     *  once, and the song was done where a test had it "on its way". */
+    private val patient = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+
     /** The gates not yet met, by song id, and every gate made. */
     private val ahead = java.util.concurrent.ConcurrentHashMap<String, Gate>()
     private val allGates: MutableList<Gate> = Collections.synchronizedList(mutableListOf())
@@ -368,7 +375,7 @@ class DownloadsTest {
         removeSelectedLyrics: (Set<String>) -> Boolean = { true },
         storageIo: CoroutineDispatcher = Dispatchers.IO,
         provider: DatabaseProvider = database,
-        http: OkHttpClient = OkHttpClient(),
+        http: OkHttpClient = patient,
     ): Downloads {
         val api = Subsonic(server.url("/").toString(), "tester", "pass", OkHttpClient())
         val covers = CoverStore(folder.newFolder(), scope, Dispatchers.IO, fetch = { _, _ -> throw ApiError.Network("none") }, pinned = pinned)
