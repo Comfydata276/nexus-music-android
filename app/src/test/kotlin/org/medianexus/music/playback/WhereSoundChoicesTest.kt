@@ -69,6 +69,7 @@ class WhereSoundChoicesTest {
         "frontChanged", "carChanged", "displayedMuted", "displayedVolume", "hardwareVolume",
         "queueViewChanged", "target", "clearTrouble", "anotherPlayerForScreen", "appTransportChanged",
         "likeSettled", "playlistSettled",
+        "jamChanged", // the news that a Jam was joined or left; joining takes its place in `PlayerConnection.pauseOwn`
     )
 
     /** `PhoneLink`'s own entries (members at the class's indent that are not private). */
