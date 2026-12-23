@@ -26,6 +26,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Rule
@@ -81,7 +82,9 @@ class NowPlayingWhileFollowingTest {
     private var original: Any? = null
     private var screen: ActivityController<ComponentActivity>? = null
     private lateinit var link: PhoneLink
-    @Volatile private var following = true
+    /** What the link says: Den plays, nobody does, or (its line down) it doesn't know yet. */
+    private enum class Word { DEN, NOBODY, NOT_YET }
+    @Volatile private var word = Word.DEN
 
     @Before
     fun start() {
@@ -112,7 +115,7 @@ class NowPlayingWhileFollowingTest {
         standIn.stop()
     }
 
-    /** A link to "Den", which is playing, for as long as [following]. */
+    /** A link to "Den", which is playing, for as long as [word] says so. */
     private fun stoodInFor(): PhoneLink {
         val line = """{"account_generation":1,"line_generation":2}"""
         val song = """"controls_remote": true, "remote_preview": {"title": "Bridge Street", "artist": "Fable"},
@@ -120,8 +123,8 @@ class NowPlayingWhileFollowingTest {
         val made = PhoneLink(scope, { true }, {}, { emptyMap() }, oneHost = oneHost, nativeTurn = { _, _ ->
             buildJsonObject {
                 put("snapshot", Json.parseToJsonElement(when {
-                    !following -> if (oneHost) """{"host": {"shown": "nobody"}}""" else "{}"
-                    oneHost -> """{"host": {"shown": {"there": {"device": 8}}, "host_name": "Den"}, $song}"""
+                    word != Word.DEN -> if (oneHost) """{"host": {"judging": "${if (word == Word.NOBODY) "yes" else "waiting"}", "shown": "nobody"}}""" else "{}"
+                    oneHost -> """{"host": {"judging": "yes", "shown": {"there": {"device": 8}}, "host_name": "Den"}, $song}"""
                     else -> """{"routing": {"steering": true}, "route_handle": 3, "route_target": 1, "steering": "Den",
                         "selected_row": 1, "selected": {"device": 8, "place": "den", "line": $line}, $song}"""
                 }).jsonObject)
@@ -136,10 +139,11 @@ class NowPlayingWhileFollowingTest {
 
     private fun followed() = if (oneHost) link.host.value?.another == true else link.state.value?.steering != null
 
-    private fun follow(on: Boolean) {
-        following = on
+    private fun linkSays(what: Word) {
+        word = what
+        val asked = link.lastAsked
         link.wake()
-        waitFor("following is $on") { followed() == on }
+        waitFor("the link says $what") { link.taken.value > asked && followed() == (what == Word.DEN) }
         frames()
     }
 
@@ -149,16 +153,24 @@ class NowPlayingWhileFollowingTest {
         frames(600)
     }
 
-    /** What the screens hear of this phone's own player when the screen goes off and on again. */
-    private fun screenOffAndOn() {
+    /** Out of sight the screens let go of the player, and what it said is no longer its word. */
+    private fun screenOff() {
+        screen!!.pause().stop()
         playerSays("reportedNow", false)
-        playerSays("reportedNow", true)
     }
+
+    private fun screenOn() {
+        screen!!.start().resume()
+        frames()
+    }
+
+    /** Connected again, the player says what it holds. */
+    private fun thePlayerReports() = playerSays("reportedNow", true)
 
     private fun frames(millis: Long = 300) = shadowOf(Looper.getMainLooper()).idleFor(millis, TimeUnit.MILLISECONDS)
 
-    private fun waitFor(what: String, seen: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+    private fun waitFor(what: String, seconds: Long = 8, seen: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
         while (!seen()) {
             if (System.nanoTime() > deadline) throw AssertionError("$what: not so; there is ${nodes().flatMap(::says).distinct().take(60)}")
             frames(50)
@@ -198,12 +210,17 @@ class NowPlayingWhileFollowingTest {
         frames(600)
     }
 
+    private fun sees(text: String) = nodes().any { text in says(it) }
+    private val nothing = app.getString(R.string.nothing_playing)
+
     @Test
     fun followingWithNothingOfItsOwnTheScreenOffAndOnLeavesNowPlayingOpen() {
-        follow(true)
+        linkSays(Word.DEN)
         openNowPlaying()
         repeat(2) {
-            screenOffAndOn()
+            screenOff()
+            screenOn()
+            thePlayerReports()
             assertTrue("following still", followed())
             assertTrue("Now Playing is still open on the followed device's song", nowPlayingIsOpen())
         }
@@ -212,31 +229,74 @@ class NowPlayingWhileFollowingTest {
     @Test
     fun followingWhenItsOwnSongGoesNowPlayingStaysOpen() {
         playerSays<Song?>("currentSong", Song("own", "Own Song"))
-        follow(true)
+        linkSays(Word.DEN)
         openNowPlaying()
-        playerSays("reportedNow", true)
+        thePlayerReports()
         assertTrue(nowPlayingIsOpen())
         playerSays<Song?>("currentSong", null)
         assertTrue("what it shows is the followed device's song", nowPlayingIsOpen())
     }
 
-    @Test
-    fun onceNoLongerFollowingTheRuleForItsOwnPlayerIsAsItWas() {
-        follow(true)
+    /** Away for more than the ten seconds the last host is held, the phone comes back with its
+     *  line down: "nobody" then is not the server's word. */
+    private fun backBeforeTheLink() {
+        assumeTrue("steering is this phone's own choice, and is kept while the line is down", oneHost)
+        linkSays(Word.DEN)
         openNowPlaying()
-        playerSays("reportedNow", false)
-        follow(false)
+        screenOff()
+        linkSays(Word.NOT_YET)
+        screenOn()
+        thePlayerReports()
+        assertTrue("open while it is not known", nowPlayingIsOpen())
+    }
+
+    @Test
+    fun thePlayerHeardBeforeTheLinkIsBackClosesNothing() {
+        backBeforeTheLink()
+        linkSays(Word.DEN)
+        frames(1_000)
+        assertTrue(nowPlayingIsOpen())
+        assertTrue("the followed device's song", sees("Bridge Street"))
+        assertFalse(sees(nothing))
+    }
+
+    @Test
+    fun backWithNobodyPlayingItClosesOnceTheLinkSaysSo() {
+        backBeforeTheLink()
+        linkSays(Word.NOBODY)
+        waitFor("Now Playing closes") { !nowPlayingIsOpen() }
+    }
+
+    @Test
+    fun backWithALinkThatNeverComesItClosesAllTheSame() {
+        backBeforeTheLink()
+        waitFor("Now Playing closes", seconds = 14) { !nowPlayingIsOpen() }
+    }
+
+    @Test
+    fun followingThatEndsInSightSaysNothingIsPlayingAndTheNextScreenOffAndOnClosesIt() {
+        linkSays(Word.DEN)
+        openNowPlaying()
+        thePlayerReports()
+        assertTrue(sees("Bridge Street"))
+        linkSays(Word.NOBODY)
+        frames(1_000)
+        assertTrue("not closed under the finger, as before", nowPlayingIsOpen())
+        assertTrue("and it says so", sees(nothing))
+        assertFalse(sees("Bridge Street"))
+        screenOff()
+        screenOn()
         assertTrue("nothing is known yet of this phone's own player", nowPlayingIsOpen())
-        playerSays("reportedNow", true)
+        thePlayerReports()
         assertFalse("its own player has no song, and nothing is followed", nowPlayingIsOpen())
     }
 
     @Test
     fun notFollowingItClosesWhenItsOwnSongGoes() {
         playerSays<Song?>("currentSong", Song("own", "Own Song"))
-        follow(false)
+        linkSays(Word.NOBODY)
         openNowPlaying()
-        playerSays("reportedNow", true)
+        thePlayerReports()
         assertTrue("open on its own song", nowPlayingIsOpen())
         playerSays<Song?>("currentSong", null)
         assertFalse("its own player has no song", nowPlayingIsOpen())
