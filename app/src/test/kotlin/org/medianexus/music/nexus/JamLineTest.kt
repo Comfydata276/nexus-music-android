@@ -102,10 +102,14 @@ class JamLineTest {
 
     @Test
     fun noServerIsClosedOnce() {
-        door.close()
-        open()
-        assertEquals("closed", event())
-        nothingMore()
+        // (A port held and never listened on: one let go may be another test's door a moment later.)
+        java.net.Socket().use { held ->
+            held.bind(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0))
+            val nobody = "https://localhost:${held.localPort}"
+            open(address = "$nobody/jam/${JamDoor.CODE}/live", origin = nobody)
+            assertEquals("closed", event())
+            nothingMore()
+        }
     }
 
     @Test
