@@ -30,7 +30,7 @@ object Moment {
     data class Now(
         /** A downloaded and verified update is waiting to be installed. */
         val ready: Boolean,
-        /** Music is sounding, or buffering to sound. */
+        /** Music is sounding, or buffering to sound; or this person is in a Jam ([Updates.music]). */
         val sounding: Boolean,
         /** Android Auto is connected. */
         val car: Boolean,

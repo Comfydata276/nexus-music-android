@@ -32,6 +32,8 @@ internal class JamDesk(
     /** Pauses this phone's own player, as a Jam begins; and calls back once it was done, or could
      *  not be. */
     private val pauseOwn: (done: () -> Unit) -> Unit = { it() },
+    /** Runs each change of what is shown (the updater's last look must see it whole). */
+    private val changing: (() -> Unit) -> Unit = { it() },
 ) {
     private val thread = ScheduledThreadPoolExecutor(1) { Thread(it, THREAD).apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
@@ -148,7 +150,7 @@ internal class JamDesk(
         for (each in answer.todo) does(to, each)
         answer.shown?.let { shown ->
             val last = to.state.value.jam?.song?.picture
-            to.state.value = if (answer.samePicture) shown.with(last) else shown
+            changing { to.state.value = if (answer.samePicture) shown.with(last) else shown }
         }
         next?.cancel(false)
         // (Never at once again and again, and never slept through: this delay does not count the

@@ -1,8 +1,14 @@
 package org.medianexus.music.jam
 
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -303,6 +309,27 @@ class JamDeskTest {
         busy.countDown()
         door.guest().welcome()
         link.reaches(Stage.IN)
+    }
+
+    /** The updater's last look is under the same lock: it is before a Join or after it, never within. */
+    @Test
+    fun whatIsShownChangesOnlyInsideWhatItIsGivenForThat() {
+        val within = ThreadLocal.withInitial { false }
+        val outside = CopyOnWriteArrayList<Stage>()
+        desk = JamDesk({ what, heard -> JamLine(http, what, heard) }, clock) { change ->
+            within.set(true)
+            change()
+            within.set(false)
+        }
+        val link = signIn("Ash")
+        val watching = CoroutineScope(Dispatchers.Unconfined)
+        // (Unconfined: told on the thread that changes it, as it does.)
+        watching.launch { link.shown.drop(1).collect { if (!within.get()) outside += it.stage } }
+        link.join()
+        link.press(Press.Leave)
+        link.reaches(Stage.DOOR)
+        watching.cancel()
+        assertEquals(emptyList<Stage>(), outside.toList())
     }
 
     @Test

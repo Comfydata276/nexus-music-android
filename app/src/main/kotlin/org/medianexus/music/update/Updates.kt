@@ -66,7 +66,7 @@ object Updates {
             override fun quick(): Updater.Quick = Updater.Quick(
                 // Sounding, or asked to play and not yet sounding (playWhenReady before the player
                 // has left idle counts: PlaybackService), or a Play on its way (InstallGate).
-                sounding = graph.sounding.value || gate.playPending(),
+                sounding = music(graph) || gate.playPending(),
                 downloading = downloading(),
                 writing = writing(),
                 onScreen = graph.front.value,
@@ -123,11 +123,22 @@ object Updates {
         }
     }
 
+    /**
+     * Whether music plays, as the updater counts it: here, or in a Jam this person is in or is
+     * joining. In a Jam nothing sounds here, but the app stopped to be replaced is out of it and
+     * keeps nothing to come back with. So the Jam is waited for in every way music is, by hand
+     * too, and the quiet minute begins when it is left.
+     */
+    internal fun music(graph: Graph): Boolean = graph.sounding.value || graph.jams.placeHeld
+
+    internal fun musics(graph: Graph): kotlinx.coroutines.flow.Flow<Boolean> =
+        combine(graph.sounding, graph.jams.placeHolds) { sounding, jam -> sounding || jam }.distinctUntilChanged()
+
     /** Tells the updater how things stand from now on (the music, the car, the screens, the
      *  network, offline mode), then starts it. */
     internal suspend fun follow(graph: Graph, updater: Updater, carPresence: CarPresence) {
         val car = carPresence.state
-        val playback = combine(graph.sounding, InstallGate.app.pendingPlay) { sounding, pending -> sounding to pending }
+        val playback = combine(musics(graph), InstallGate.app.pendingPlay) { sounding, pending -> sounding to pending }
         val offline: kotlinx.coroutines.flow.Flow<Boolean> = graph.settings.state.map { it.offline }
         val facts = combine(playback, car, graph.front, graph.network.state, offline) { (sounding, pending), inCar, front, network, off ->
             Updater.Around(sounding = sounding, car = inCar.connected, onScreen = front, connected = network.connected, unmetered = network.unmetered, offline = off, startingPlayback = pending)

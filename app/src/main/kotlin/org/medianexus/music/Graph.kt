@@ -240,7 +240,11 @@ class Graph(
      *  machine, no thread, no line, and nothing of a Jam to open or to see. */
     internal val jamDesk = if (!BuildConfig.NEXUS_JAM_GUEST) null else {
         val http = lazy { org.medianexus.music.nexus.jamHttp() }
-        org.medianexus.music.jam.JamDesk({ what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) }, pauseOwn = ::pauseForJam)
+        org.medianexus.music.jam.JamDesk(
+            { what, heard -> org.medianexus.music.nexus.JamLine(http.value, what, heard) },
+            pauseOwn = ::pauseForJam,
+            changing = { org.medianexus.music.update.InstallGate.app.locked(it) },
+        )
     }
 
     /** This phone's own player pauses as a Jam begins. The link is told first: a followed computer

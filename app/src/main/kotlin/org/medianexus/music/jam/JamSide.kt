@@ -22,10 +22,16 @@ class JamSide(val link: StateFlow<JamLink?> = MutableStateFlow(null)) {
     val joined: JamLink? get() = link.value?.takeIf { it.shown.value.stage == Stage.IN }
 
     /** Whether there is one, as it changes. */
-    val inJam: Flow<Boolean> = link.flatMapLatest { it?.shown ?: flowOf(null) }.map { it?.stage == Stage.IN }.distinctUntilChanged()
+    val inJam: Flow<Boolean> = stages { it == Stage.IN }
 
     /** In one or on the way into one: a place somebody would lose if the app were stopped now. */
-    val placeHeld: Boolean get() = link.value?.shown?.value?.stage.let { it == Stage.IN || it == Stage.JOINING }
+    val placeHeld: Boolean get() = holdsAPlace(link.value?.shown?.value?.stage)
+    val placeHolds: Flow<Boolean> = stages(::holdsAPlace)
+
+    private fun holdsAPlace(stage: Stage?) = stage == Stage.IN || stage == Stage.JOINING
+
+    private fun stages(fits: (Stage?) -> Boolean): Flow<Boolean> =
+        link.flatMapLatest { it?.shown ?: flowOf(null) }.map { fits(it?.stage) }.distinctUntilChanged()
 
     fun press(press: Press) {
         link.value?.press(press)
