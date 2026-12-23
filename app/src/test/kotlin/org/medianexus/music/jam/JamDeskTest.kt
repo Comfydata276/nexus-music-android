@@ -201,6 +201,25 @@ class JamDeskTest {
         assertNotNull(pauses.poll(5, SECONDS))
     }
 
+    /** Silent as the Jam begins, with a Play tapped a moment before: it reaches the player before the
+     *  pause does, and the Jam has already said something more. */
+    @Test
+    fun aPlayTappedJustBeforeTheJamDoesNotLeaveItWhenThePhoneWasSilent() {
+        withAnOwnPlayer()
+        val link = signIn("Ash")
+        val guest = link.join()
+        val done = pauses.poll(5, SECONDS)!!
+        guest.says(JamDoor.view(n = 2, title = "Still now"))
+        until("the next view") { link.now.jam?.song?.title == "Still now" }
+        desk.sounds(true)
+        stays(link, "its Play is from before the Jam, and the pause is on its way")
+        desk.sounds(false)
+        done()
+        stays(link, "paused")
+        desk.sounds(true)
+        link.reaches(Stage.DOOR)
+    }
+
     @Test
     fun withNothingSoundingAsTheJamBeginsAPlayLeavesAllTheSame() {
         withAnOwnPlayer()
