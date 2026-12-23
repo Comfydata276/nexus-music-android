@@ -150,14 +150,17 @@ internal class JamDesk(
             val last = to.state.value.jam?.song?.picture
             to.state.value = if (answer.samePicture) shown.with(last) else shown
         }
-        if (answer.pause) {
-            pausing++
-            pauseOwn { thread.execute { pausing--; tellSounds(clock()) } }
-        }
         next?.cancel(false)
         // (Never at once again and again, and never slept through: this delay does not count the
         // time asleep, and the machine is always told the real time.)
         next = answer.due?.let { due -> thread.schedule({ take(to, JamWhat.Tick, clock()) }, (due - clock()).coerceIn(1, 60_000), MILLISECONDS) }
+        // Last, as it is a turn of its own: the machine hears at once that it counts as sounding,
+        // also on a phone that was silent.
+        if (answer.pause) {
+            pausing++
+            tellSounds(now)
+            pauseOwn { thread.execute { pausing--; tellSounds(clock()) } }
+        }
     }
 
     private fun does(to: One, what: JamDo) {
