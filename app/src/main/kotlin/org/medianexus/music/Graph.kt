@@ -61,6 +61,9 @@ class Graph(
         nexus?.musicLooked(true, false, pass.handed.count, pass.generation)
     }
 
+    /** What the last screen left for one made in its place while the app runs on. */
+    val screenPutAway = org.medianexus.music.ui.shell.Navigator.PutAway()
+
     val notices = Notices()
 
     /** What the player has met, for Settings to show and share (see [Diagnostics]). */

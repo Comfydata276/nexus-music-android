@@ -98,7 +98,12 @@ import org.medianexus.music.ui.theme.Theme
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Shell(graph: Graph) {
-    val navigator = rememberNavigator()
+    // How many times December had been withdrawn when this screen began, and since then as far as
+    // it has acted on it: read before the history is put back, so none falls between the two.
+    val listening = graph.nexus?.listening
+    val decemberInvalidated = listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L to 0L) }
+    var seenDecemberRevoked by remember { mutableStateOf(decemberInvalidated.value.first) }
+    val navigator = rememberNavigator(graph.screenPutAway) { seenDecemberRevoked }
     // Rotating, or coming back after Android stopped the app, keeps Now Playing open if it
     // was: what was saved is where it starts, before anything else can look at it. It closes
     // for want of a song only once the player has said there is none: on coming back,
@@ -134,15 +139,17 @@ fun Shell(graph: Graph) {
             graph.toasts.show(org.medianexus.music.requests.RequestsWords["revoked"])
         }
     }
-    val listening = graph.nexus?.listening
     androidx.compose.runtime.DisposableEffect(listening, navigator) {
         listening?.bindPlaceWatermark { navigator.nextPlaceId }
         onDispose { listening?.bindPlaceWatermark(null) }
     }
-    val decemberRevoked by (listening?.decemberInvalidated ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L to 0L) }).collectAsStateWithLifecycle()
-    var seenDecemberRevoked by remember { mutableStateOf(decemberRevoked.first) }
+    val decemberRevoked by decemberInvalidated.collectAsStateWithLifecycle()
     LaunchedEffect(decemberRevoked) {
-        if (decemberRevoked.first != seenDecemberRevoked) { seenDecemberRevoked = decemberRevoked.first; navigator.removeDecember(decemberRevoked.second) }
+        if (decemberRevoked.first != seenDecemberRevoked) {
+            seenDecemberRevoked = decemberRevoked.first
+            // (0: withdrawn as this screen was being made, before it said which places are its own.)
+            navigator.removeDecember(decemberRevoked.second.takeIf { it > 0L } ?: Long.MAX_VALUE)
+        }
     }
 
     val upgrades by graph.requestsUpgrade.notices.collectAsStateWithLifecycle()

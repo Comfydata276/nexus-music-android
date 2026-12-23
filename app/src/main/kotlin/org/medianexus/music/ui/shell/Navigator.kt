@@ -7,6 +7,8 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -113,7 +115,7 @@ private data class Saved(val tab: Tab, val stacks: Map<Tab, List<Place>>, val ne
  * Home's first page it leaves the app.
  */
 @Stable
-class Navigator private constructor(saved: Saved?) {
+class Navigator private constructor(saved: Saved?, keepDecember: Boolean = false) {
     var tab: Tab by mutableStateOf(saved?.tab ?: Tab.HOME)
         private set
     var motion: Motion = Motion.SWITCH
@@ -123,10 +125,11 @@ class Navigator private constructor(saved: Saved?) {
     private val stacks: Map<Tab, SnapshotStateList<Place>> = Tab.entries.associateWith { tab ->
         mutableStateListOf<Place>().apply {
             // (A history saved by a build with pages this one doesn't have, requests' or jams',
-            // comes back without them: never a blank page in their place. Cold restore also strips
-            // December so a fresh launch never wakes on a stale child route.)
+            // comes back without them: never a blank page in their place. A fresh start also leaves
+            // December out, so it never wakes on a page that may have been withdrawn; a screen made
+            // anew in a running app keeps it, and the page asks for its right to be shown again.)
             addAll(
-                saved?.stacks?.get(tab)?.filterNot { it.route == Route.December }?.takeIf { it.isNotEmpty() }
+                saved?.stacks?.get(tab)?.filterNot { it.route == Route.December && !keepDecember }?.takeIf { it.isNotEmpty() }
                     ?: listOf(Place(tab.root, next++))
             )
         }
@@ -206,32 +209,47 @@ class Navigator private constructor(saved: Saved?) {
         route == Route.Requests || route is Route.OutsideAlbum || route is Route.OutsideArtist
 
     /** What a screen put away in this run of the app left behind, for the one made in its place
-     *  (a change of text size makes the screen anew). In memory only: a fresh start has none. */
+     *  (a change of text size makes the screen anew). In memory only, so a fresh start has none:
+     *  that is how the two are told apart. */
     class PutAway {
-        internal var history: String? = null
-        internal var withdrawals = 0L
+        private var history: String? = null
+        private var withdrawals = 0L
+
+        internal fun keep(history: String, withdrawals: Long) {
+            this.history = history
+            this.withdrawals = withdrawals
+        }
+
+        /** Whether [history] is what this run put away last, with December not withdrawn since. */
+        internal fun stands(history: String, withdrawals: Long): Boolean = this.history == history && this.withdrawals == withdrawals
     }
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
-        /** [saver], for a screen that leaves [putAway] behind. `withdrawals`: how many times
-         *  December has been withdrawn, as far as this screen has acted on it. */
-        @Suppress("UNUSED_PARAMETER")
-        fun saver(putAway: PutAway, withdrawals: () -> Long): Saver<Navigator, String> = saver
-
         /** Kept through the activity being rebuilt and the process being stopped. A saved
          *  history that no longer reads is dropped for a fresh one. */
-        val saver: Saver<Navigator, String> = Saver(
-            save = { navigator ->
-                json.encodeToString(Saved.serializer(), Saved(navigator.tab, navigator.stacks.mapValues { it.value.toList() }, navigator.next))
-            },
-            restore = { text -> Navigator(runCatching { json.decodeFromString(Saved.serializer(), text) }.getOrNull()) },
+        val saver: Saver<Navigator, String> = Saver(save = { it.written() }, restore = { read(it) })
+
+        /** [saver], for a screen that leaves [putAway] behind. [withdrawals]: how many times
+         *  December has been withdrawn, as far as this screen has acted on it. */
+        fun saver(putAway: PutAway, withdrawals: () -> Long): Saver<Navigator, String> = Saver(
+            save = { navigator -> navigator.written().also { putAway.keep(it, withdrawals()) } },
+            restore = { text -> read(text, keepDecember = putAway.stands(text, withdrawals())) },
         )
+
+        private fun Navigator.written(): String =
+            json.encodeToString(Saved.serializer(), Saved(tab, stacks.mapValues { it.value.toList() }, next))
+
+        private fun read(text: String, keepDecember: Boolean = false) =
+            Navigator(runCatching { json.decodeFromString(Saved.serializer(), text) }.getOrNull(), keepDecember)
 
         fun fresh() = Navigator(null)
     }
 }
 
 @Composable
-fun rememberNavigator(): Navigator = rememberSaveable(saver = Navigator.saver) { Navigator.fresh() }
+fun rememberNavigator(putAway: Navigator.PutAway, withdrawals: () -> Long): Navigator {
+    val now by rememberUpdatedState(withdrawals)
+    return rememberSaveable(saver = remember(putAway) { Navigator.saver(putAway) { now() } }) { Navigator.fresh() }
+}
