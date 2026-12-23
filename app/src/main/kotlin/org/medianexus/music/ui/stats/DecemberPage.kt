@@ -44,8 +44,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.medianexus.music.R
@@ -267,12 +265,10 @@ private fun Heading(text: String) {
     )
 }
 
-/** Block A's card, heard as core's one sentence. Only the title may shorten (two lines); the
- *  time has a line of its own and wraps, never cut. */
+/** Block A's card, heard as core's one sentence. Its title takes the lines it needs: here is
+ *  the one place it stands whole (its row in the list below is shortened). */
 @Composable
 private fun FirstSongCard(song: DecemberView.FirstSong) {
-    val style = Theme.type.rowTitle.copy(color = Theme.colors.text)
-    val measurer = rememberTextMeasurer()
     Column(
         Modifier
             .fillMaxWidth()
@@ -284,16 +280,7 @@ private fun FirstSongCard(song: DecemberView.FirstSong) {
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         BasicText(song.heading, Modifier.fillMaxWidth(), style = muted)
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val room = constraints.maxWidth
-            val bounded = constraints.hasBoundedWidth
-            val shown = remember(song.title, style, room, measurer) {
-                if (!bounded || room <= 0) song.title else fitTitleToLines(song.title) { candidate ->
-                    !measurer.measure(text = candidate, style = style, maxLines = 2, constraints = Constraints(maxWidth = room)).hasVisualOverflow
-                }
-            }
-            BasicText(shown, Modifier.fillMaxWidth(), style = style, maxLines = 2)
-        }
+        BasicText(song.title, Modifier.fillMaxWidth(), style = Theme.type.rowTitle.copy(color = Theme.colors.text))
         for (line in listOfNotNull(song.artist, song.album, song.playlist, song.time)) BasicText(line, Modifier.fillMaxWidth(), style = muted)
     }
 }
