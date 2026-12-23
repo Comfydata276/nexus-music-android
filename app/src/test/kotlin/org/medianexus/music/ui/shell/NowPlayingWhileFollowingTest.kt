@@ -202,6 +202,10 @@ class NowPlayingWhileFollowingTest {
             NexusTheme(THEMES[0]) { CompositionLocalProvider(LocalToasts provides app.graph.toasts) { Shell(app.graph) } }
         }
         frames()
+        openFromTheMiniPlayer()
+    }
+
+    private fun openFromTheMiniPlayer() {
         val opens = app.getString(R.string.open_now_playing)
         fun mini() = nodes().firstOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.label == opens }
         waitFor("the mini player") { mini() != null }
@@ -246,8 +250,22 @@ class NowPlayingWhileFollowingTest {
         screenOff()
         linkSays(Word.NOT_YET)
         screenOn()
+        showsWhatItShowed()
         thePlayerReports()
         assertTrue("open while it is not known", nowPlayingIsOpen())
+        showsWhatItShowed()
+    }
+
+    /** The followed device's song still, and nothing to press that would steer nobody. */
+    private fun showsWhatItShowed() {
+        assertTrue("its song", sees("Bridge Street"))
+        assertFalse(sees(nothing))
+        // (The mini player under Now Playing has no song to show, so these are Now Playing's.)
+        val pressable = nodes().filter { it.config.getOrNull(SemanticsActions.OnClick) != null && !it.config.contains(SemanticsProperties.Disabled) }.flatMap(::says)
+        for (control in listOf(R.string.play, R.string.pause, R.string.next, R.string.previous, R.string.shuffle, R.string.repeat)) {
+            assertFalse("${app.getString(control)} can't be pressed", app.getString(control) in pressable)
+        }
+        assertTrue("they are there, greyed", nodes().any { app.getString(R.string.next) in says(it) && it.config.contains(SemanticsProperties.Disabled) })
     }
 
     @Test
@@ -286,6 +304,30 @@ class NowPlayingWhileFollowingTest {
     fun backWithALinkThatNeverComesItClosesAllTheSame() {
         backBeforeTheLink()
         waitFor("Now Playing closes", seconds = 14) { !nowPlayingIsOpen() }
+        // As when it closed at once: it stays closed, and once the link is there it is opened by hand.
+        linkSays(Word.DEN)
+        frames(1_000)
+        assertFalse(nowPlayingIsOpen())
+        openFromTheMiniPlayer()
+        assertTrue(sees("Bridge Street"))
+        assertTrue("and can be pressed", nodes().any { app.getString(R.string.next) in says(it) && !it.config.contains(SemanticsProperties.Disabled) })
+    }
+
+    @Test
+    fun withASongOfItsOwnNothingIsWaitedForAndItsOwnIsShown() {
+        assumeTrue(oneHost)
+        playerSays<Song?>("currentSong", Song("own", "Own Song"))
+        linkSays(Word.DEN)
+        openNowPlaying()
+        assertTrue(sees("Bridge Street"))
+        screenOff()
+        linkSays(Word.NOT_YET)
+        screenOn()
+        thePlayerReports()
+        assertTrue("as before", sees("Own Song"))
+        assertTrue(nowPlayingIsOpen())
+        playerSays<Song?>("currentSong", null)
+        assertFalse("its own player has no song", nowPlayingIsOpen())
     }
 
     @Test
