@@ -1606,6 +1606,53 @@ class LeftPlaceServiceTest {
         svc.freshSwipeAndUnplug()
     }
 
+    // One read that fails is not a return to the car. "Not connected" was read, and four seconds
+    // on Android Auto can't be asked (its process went away): nothing is known at the mark.
+    private fun swipedAndTheAnswerMissingAtTheMark(): PlaybackService {
+        val svc = playingInProjection()
+        svc.pauseAndSwipe()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+        broadcastAutoState(null)
+        shadowOf(Looper.getMainLooper()).idleFor(3, TimeUnit.SECONDS)
+        assertFalse("a missing answer proves no departure", shadowOf(svc).isStoppedBySelf)
+        return svc
+    }
+
+    @Test
+    fun projectedSwipe_one_failed_read_at_the_mark_delays_the_stop_and_does_not_lose_it() {
+        val svc = swipedAndTheAnswerMissingAtTheMark()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(4_900, TimeUnit.MILLISECONDS)
+        assertFalse("five seconds from the answer that could be read", shadowOf(svc).isStoppedBySelf)
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        assertTrue("the paused player goes once the departure can be read again", shadowOf(svc).isStoppedBySelf)
+    }
+
+    @Test
+    fun projectedSwipe_a_return_to_the_car_after_a_failed_read_still_forgets_the_swipe() {
+        val svc = swipedAndTheAnswerMissingAtTheMark()
+        broadcastAutoState(CarPresence.PROJECTION)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("the swipe belonged to the drive before", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
+    @Test
+    fun projectedSwipe_play_then_pause_after_a_failed_read_still_forgets_the_swipe() {
+        val svc = swipedAndTheAnswerMissingAtTheMark()
+        svc.inside().exo.play()
+        shadowOf(Looper.getMainLooper()).idle()
+        svc.inside().exo.pause()
+        shadowOf(Looper.getMainLooper()).idle()
+        broadcastAutoState(CarPresence.NOT_CONNECTED)
+        shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+        assertFalse("a Play since the swipe keeps the player", shadowOf(svc).isStoppedBySelf)
+        svc.freshSwipeAndUnplug()
+    }
+
     @Test
     fun projectedSwipe_requires_readable_zero_even_after_the_last_controller_leaves() {
         val svc = playingInProjection()
