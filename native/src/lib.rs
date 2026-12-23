@@ -22,6 +22,7 @@
 //! of what it said goes anywhere.
 
 mod client;
+mod jam_guest;
 mod live_gate;
 mod link_ingress;
 mod link_contract;
