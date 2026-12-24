@@ -102,6 +102,14 @@ private fun following(link: PhoneLink?): Boolean = when {
     else -> link.state.value?.steering != null
 }
 
+/**
+ * Back on the screen with the link not back yet, and no song of this phone's own: what was shown of the
+ * followed device as the screens were left, until the link says who plays (see [Shell]). For all that
+ * draws that device's player; null when there is nothing to wait for.
+ */
+internal fun Ui.waitingFor(localSong: org.medianexus.music.net.Song?, host: org.medianexus.music.ui.link.HostUi?): LeftFollowing? =
+    leftFollowing?.takeIf { localSong == null && host?.another != true && host?.judged != true }
+
 /** A followed device's player as last shown: its look only, greyed, and nothing of it to press. */
 internal class LeftFollowing(val host: org.medianexus.music.ui.link.HostUi, val snapshot: PhoneLink.Snapshot?) {
     companion object {

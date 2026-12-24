@@ -79,6 +79,7 @@ import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalNetworkBar
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.shell.waitingFor
 import org.medianexus.music.ui.theme.Theme
 
 /**
@@ -100,7 +101,7 @@ fun NowPlaying(onClose: () -> Unit) {
     val localSong by player.song.collectAsStateWithLifecycle()
     // Back on the screen with the link not back yet, and no song of this phone's own: what was
     // shown as it was left, greyed, until the link says who plays (see [Shell]).
-    val left = ui.leftFollowing?.takeIf { localSong == null && liveHost?.another != true && liveHost?.judged != true }
+    val left = ui.waitingFor(localSong, liveHost)
     val snapshot = if (left != null) left.snapshot else liveSnapshot
     val hostState = if (left != null) left.host else liveHost
     val follows = !oneHost || hostState?.another == true

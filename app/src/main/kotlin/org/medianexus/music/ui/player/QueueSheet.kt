@@ -90,6 +90,7 @@ import org.medianexus.music.ui.parts.IconButton
 import org.medianexus.music.ui.parts.LinkText
 import org.medianexus.music.ui.parts.clock
 import org.medianexus.music.ui.shell.LocalUi
+import org.medianexus.music.ui.shell.waitingFor
 import org.medianexus.music.ui.theme.Theme
 
 /**
@@ -139,17 +140,21 @@ internal fun QueueList() {
     val ui = LocalUi.current
     val player = ui.player
     val colors = Theme.colors
-    val snapshot = linkSnapshot()
+    val liveSnapshot = linkSnapshot()
     // One-host mode: the host's queue while another device is the host.
-    val host = if (oneHost) LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value else null
+    val liveHost = if (oneHost) LocalHostLink.current?.host?.collectAsStateWithLifecycle()?.value else null
+    val localSong by player.song.collectAsStateWithLifecycle()
+    // As Now Playing under it: what was shown as it was left, until the link says who plays.
+    val left = ui.waitingFor(localSong, liveHost)
+    val snapshot = if (left != null) left.snapshot else liveSnapshot
+    val host = if (left != null) left.host else liveHost
     val steering = if (oneHost) host?.another == true else snapshot?.steering != null
     val remote = snapshot?.remote?.takeIf { !oneHost || steering }
     val localQueue by player.queue.collectAsStateWithLifecycle()
-    val localSong by player.song.collectAsStateWithLifecycle()
     val localPlaying by player.playing.collectAsStateWithLifecycle()
     val upNext = if (steering) remote?.queue ?: org.medianexus.music.playback.UpNext() else localQueue
-    val song = if (steering) remote?.song else localSong
-    val playing = if (steering) remote?.playing == true else localPlaying
+    val song = if (steering) remote?.song ?: left?.snapshot?.previewSong else localSong
+    val playing = if (steering) left == null && remote?.playing == true else localPlaying
     var connectOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (connectOpen) ConnectSheet { connectOpen = false }
     val list = rememberLazyListState()
@@ -171,8 +176,9 @@ internal fun QueueList() {
     // P74 R9: in the window before the followed player's next Full, the rows keep their place
     // and look and take no press: a jump, a removal, a move or a clear made on that view is one
     // core refuses ("That control was for an older player view…"). The playing row's Play and
-    // Pause stay pressable.
-    val window = steering && shownRemote?.window == true
+    // Pause stay pressable. (While it waits for the link that row takes no press either: there is
+    // nobody to steer.)
+    val window = left != null || steering && shownRemote?.window == true
     val aim = paintedPlayer(shownQueue, host, snapshot, shownRemote)
     val nowAim = paintedPlayer(localQueue, host, snapshot, remote)
     // The playing row's press is aimed at what was painted when its finger went down (rule A).
@@ -182,7 +188,7 @@ internal fun QueueList() {
 
     fun send(move: EntryMove?, view: Steered? = shownRemote, local: UpNext = shownQueue) {
         if (move == null) return
-        if (steering && view?.window == true) return
+        if (steering && (left != null || view?.window == true)) return
         if (!steering) {
             player.move(move.uid, move.after, move.queued, local)
             return
@@ -204,7 +210,7 @@ internal fun QueueList() {
     // the removal it saw then), a menu when it opened, an accessibility action at its moment.
     fun remoteRowControl(action: String, row: QueueRow.Entry, painted: Pair<PlayerAim, Steered?>) {
         val (at, view) = painted
-        if (view?.window == true) return
+        if (left != null || view?.window == true) return
         val index = view?.queue?.uids?.indexOf(row.uid) ?: -1
         if (view != null && index >= 0) player.linkedControl(PhoneLink.press(action, JsonPrimitive(index)), at)
         else if (oneHost) ui.graph.phoneLink?.appTransportChanged()
@@ -220,7 +226,7 @@ internal fun QueueList() {
     fun clear(queued: Boolean) {
         val (at, shown) = pressedRows.forPress()
         val captured = if (steering) shown ?: return else null
-        if (captured?.window == true) return
+        if (left != null || captured?.window == true) return
         val expected = captured?.queue ?: if (oneHost) shownQueue else upNext
         val manual = expected.totalQueuedAhead
         val count = manual?.let { if (queued) it else expected.total - it }
@@ -314,15 +320,15 @@ internal fun QueueList() {
         item(key = "now-heading", contentType = "heading") { Heading(stringResource(R.string.now_playing)) }
         item(key = "now", contentType = "song") {
             Box(Modifier.aimAtFingerDown(pressedNow)) {
-                SongLine(now, current = true, playing = playing, onClick = { player.playPause(pressedNow.forPress(), wasPlaying = playing) }, onMenu = { ui.menu = ui.playerSongMenu(now, nowAim) })
+                SongLine(now, current = true, playing = playing, takesPress = left == null, onClick = { player.playPause(pressedNow.forPress(), wasPlaying = playing) }, onMenu = { ui.menu = ui.playerSongMenu(now, nowAim) })
             }
         }
         item(key = "next-heading", contentType = "heading") {
             // As the rows show it, edits not yet answered included.
             when {
                 rows.isEmpty() -> Heading(stringResource(R.string.nothing_queued))
-                (rows.first() as? QueueRow.Entry)?.queued == true -> Heading(nextInQueue, stringResource(R.string.clear_queue)) { clear(queued = true) }
-                else -> Heading(nextFrom, stringResource(R.string.clear)) { clear(queued = false) }
+                (rows.first() as? QueueRow.Entry)?.queued == true -> Heading(nextInQueue, stringResource(R.string.clear_queue), takesPress = left == null) { clear(queued = true) }
+                else -> Heading(nextFrom, stringResource(R.string.clear), takesPress = left == null) { clear(queued = false) }
             }
         }
         itemsIndexed(rows, key = { _, row -> row.key }, contentType = { _, row -> if (row is QueueRow.Gap) "gap" else "song" }) { index, row ->
@@ -332,7 +338,7 @@ internal fun QueueList() {
                 .then(if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = dragOffset } else Modifier.animateItem(fadeOutSpec = null))
             when (row) {
                 QueueRow.Gap -> Box(place.height(ROW), contentAlignment = Alignment.BottomStart) {
-                    Heading(nextFrom, stringResource(R.string.clear)) { clear(queued = false) }
+                    Heading(nextFrom, stringResource(R.string.clear), takesPress = left == null) { clear(queued = false) }
                 }
                 is QueueRow.Entry -> {
                     // For screen readers: a step up or down, against the rows as shown. Only
@@ -353,7 +359,7 @@ internal fun QueueList() {
                                 if (steering) remoteRowControl("jump", row, pressedRows.forPress()) else player.jump(row.uid, shownQueue)
                             },
                             takesPress = !window,
-                            onMenu = { ui.menu = ui.playerSongMenu(row.song, aim) { removeRow(row) } },
+                            onMenu = { ui.menu = if (left != null) ui.playerSongMenu(row.song, aim) else ui.playerSongMenu(row.song, aim) { removeRow(row) } },
                             handle = if (window) Modifier else Modifier.pointerInput(row.key, drag, shownRemote?.handle) {
                                 detectDragGestures(
                                     onDragStart = {
@@ -411,7 +417,7 @@ private fun ElsewhereCard(there: org.medianexus.music.sync.Elsewhere, shared: Bo
 }
 
 @Composable
-private fun Heading(text: String, action: String? = null, onAction: () -> Unit = {}) {
+private fun Heading(text: String, action: String? = null, takesPress: Boolean = true, onAction: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = Theme.dimens.touch).padding(start = Theme.dimens.pagePad, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -423,7 +429,9 @@ private fun Heading(text: String, action: String? = null, onAction: () -> Unit =
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (action != null) LinkText(action, onAction)
+        if (action != null && takesPress) LinkText(action, onAction)
+        // (In the same place, greyed.)
+        else if (action != null) BasicText(action, Modifier.padding(horizontal = 8.dp), style = Theme.type.label.copy(color = Theme.colors.faint), maxLines = 1)
     }
 }
 
