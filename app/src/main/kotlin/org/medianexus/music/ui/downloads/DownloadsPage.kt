@@ -183,7 +183,8 @@ internal fun DownloadsRows(titled: Boolean, state: DownloadsState) {
             }
         }
         if (state.removing) return@LazyColumn
-        if (!sideways) item(key = "actions", contentType = "actions") { actions(false) }
+        // (With nothing to play and nothing on its way there is no button to put in it.)
+        if (!sideways && (view.songs.isNotEmpty() || state.downloading)) item(key = "actions", contentType = "actions") { actions(false) }
         // Why what is waiting isn't moving, or how far the batch has got.
         val held = when (state.held) {
             Held.WIFI -> res.getString(R.string.waiting_for_wifi)
