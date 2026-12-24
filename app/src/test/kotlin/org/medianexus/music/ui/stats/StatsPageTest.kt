@@ -935,6 +935,59 @@ class StatsPageTest {
      * mounted in the All-time filter row while a different period is held in Loading, stay
      * mounted if that period fails, and disappear once the account's history life changes.
      */
+    /** PHONE-FIX3 E: the app begun with no way to its server. "Getting your stats" stood beside
+     *  "Can't reach server" while core tried again every few seconds; and the page still fills by itself. */
+    @Test
+    @Config(qualifiers = "w360dp-h2400dp-mdpi")
+    fun withTheServerOutOfReachItIsNotSaidToBeGettingTheStats() {
+        signedInWithStatsFixture(sampleOverview())
+        val there = standIn.answer
+        retire(app.graph)
+        standIn.answer = { MockResponse.Builder().code(503).build() }
+        standIn.failing += "ping"
+        val graph = Graph(app, object : SecretBox {
+            override fun seal(plain: ByteArray) = plain
+            override fun open(sealed: ByteArray): ByteArray? = sealed
+        }).also { App::class.java.getDeclaredField("graph").apply { isAccessible = true }.set(app, it) }
+        graph.resumed.value = true
+        graph.started()
+        val account = found("the account, kept on the phone") { graph.accounts.state.value }
+        val ui = Ui(graph, Navigator.fresh())
+        ui.account = account
+        ui.navigator.open(Route.Stats())
+        val route = ui.navigator.visible.last().route as Route.Stats
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                CompositionLocalProvider(LocalUi provides ui) {
+                    org.medianexus.music.ui.shell.WithOfflinePill { StatsPage(route) }
+                }
+            }
+        }
+        fun said(): List<String> {
+            settle(controller.get(), 100)
+            return composeRoot(controller.get().window.decorView)?.semanticsOwner?.rootSemanticsNode?.let(::nodes).orEmpty().map(::words)
+        }
+        fun session() = graph.nexus?.appSession?.value
+        val pill = app.getString(org.medianexus.music.R.string.cant_reach_server_short)
+        found("the pill, while core tries again", diag = { "${session()} ${graph.watch.state.value} ${said()}" }) {
+            Unit.takeIf { pill in said() && session()?.let { !it.verified && it.checking } == true }
+        }
+        repeat(20) {
+            val words = said()
+            if (pill in words && session()?.verified == false) {
+                assertFalse("getting them, and out of reach: $words", StatsWords["checking"] in words)
+                assertTrue("it says why nothing is there: $words", StatsWords["unreachable"] in words)
+            }
+        }
+        assertEquals("still trying by itself", true, session()?.checking)
+
+        standIn.failing -= "ping"
+        standIn.answer = there
+        found("the figures, nothing pressed", seconds = 25, diag = { "${session()} ${said()}" }) { Unit.takeIf { said().any { "45" in it } } }
+    }
+
     @Test
     @Config(qualifiers = "w360dp-h2400dp-mdpi")
     fun knownYearsStayMountedAcrossHeldAndFailedFilterChangeAndClearOnLifeMove() {
