@@ -320,12 +320,15 @@ internal fun StatsPage(
         }
     }
 
+    val blocked by ui.graph.localAccess.blocked.collectAsStateWithLifecycle()
+    val outOfReach = org.medianexus.music.ui.downloads.reachNow().pill(blocked)
     val status = when {
         viewOverride != null -> null
         session == null -> StatsWords["sign_in"]
         session.offline -> StatsWords["offline"]
-        // (Core C34: "checking" exactly while the session's check is out or near.)
-        !session.verified -> if (session.checking) StatsWords["checking"] else StatsWords["unreachable"]
+        // (Core C34: "checking" exactly while the session's check is out or near: for the first two minutes
+        // it tries every few seconds. Not beside the title's "Can't reach server".)
+        !session.verified -> if (session.checking && !outOfReach) StatsWords["checking"] else StatsWords["unreachable"]
         held -> HeldWords.stats
         !session.statsOverview -> StatsWords["update_server"]
         activeScreen?.words != null -> activeScreen.words
