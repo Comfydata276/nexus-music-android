@@ -113,7 +113,7 @@ internal fun GroupRemovalNotice() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DownloadsRows(titled: Boolean, state: DownloadsState) {
+internal fun DownloadsRows(titled: Boolean, state: DownloadsState) {
     val ui = LocalUi.current
     val context = LocalContext.current
     val res = LocalResources.current
