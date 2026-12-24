@@ -42,8 +42,8 @@ class ABuildThatFails(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True, capture_output=True, text=True).stdout
 
-    def release(self, build, *options, turn='"$@"'):
-        """The script on a commit whose build (`scripts/dx`) does `build`, in a turn that does `turn`."""
+    def release(self, build, *options, turn='"$@"', receipt=False):
+        """The script on a commit whose build (`scripts/dx`) does `build`, in a turn that does `turn`, with a gate's `receipt` or none."""
         self.repo = self.home / "repo"
         shutil.copytree(HERE, self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         self.put(self.repo / "scripts/dx", build)
@@ -53,7 +53,12 @@ class ABuildThatFails(unittest.TestCase):
         self.git("commit", "-q", "-m", "one")
         self.git("init", "-q", "--bare", self.env["RELEASE_REMOTE"], cwd=self.home)
         self.git("push", "-q", self.env["RELEASE_REMOTE"], "work")
-        self.put(self.home / ".cache/nexus-music-android/bin/build-turn", turn)
+        kept = self.home / ".cache/nexus-music-android"
+        self.put(kept / "bin/build-turn", turn)
+        if receipt:
+            commit = self.git("rev-parse", "HEAD").strip()
+            (kept / "gates/receipts").mkdir(parents=True, exist_ok=True)
+            (kept / f"gates/receipts/{commit}.off+on.full").write_text(f"commit={commit}\nmode=full\npositions=off+on\nverdict=PASS\n")
         r = subprocess.run([str(self.repo / "scripts/release-beta"), *options, VERSION, str(self.notes)],
                            env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual("", self.git("ls-remote", self.env["RELEASE_REMOTE"], "refs/tags/*"), "no tag was made")
@@ -76,11 +81,11 @@ class ABuildThatFails(unittest.TestCase):
     def test_the_debug_tests_before_it(self):
         self.failed(self.release('case "$*" in *testDebugUnitTest*) exit 1 ;; esac', "--one-host"), "The debug tests failed")
 
-    def steps(self, *options, build="exit 0"):
+    def steps(self, *options, build="exit 0", receipt=False):
         """What Gradle was asked for, run by run, and how many turns were taken."""
         asked = self.home / "asked"
         turns = self.home / "turns"
-        r = self.release(f'echo "$*" >> {asked}\n{build}', *options, turn=f'echo turn >> {turns}; "$@"')
+        r = self.release(f'echo "$*" >> {asked}\n{build}', *options, turn=f'echo turn >> {turns}; "$@"', receipt=receipt)
         self.assertEqual(["turn"], turns.read_text().split(), "one turn on the machine for all of it")
         return r, [run.split() for run in asked.read_text().splitlines() if "gradlew" in run]
 
@@ -106,6 +111,29 @@ class ABuildThatFails(unittest.TestCase):
                 self.assertEqual(flags, [flag for flag in checks if flag.startswith("-")], "both are the same build")
                 self.assertEqual(1, sum(":app:testDebugUnitTest" in run for run in runs), "the debug tests, once")
             self.again()
+
+    def test_after_a_full_gate_the_debug_tests_are_not_run_again(self):
+        # As every morning's release is made.
+        for options in ((), ("--one-host",)):
+            with self.subTest(options=options):
+                _, runs = self.steps(*options, receipt=True)
+                self.assertEqual([[":app:lintDebug"], [":app:testReleaseUnitTest", ":app:assembleRelease"]],
+                                 [[task for task in run if task.startswith(":")] for run in runs])
+                for run in runs:
+                    self.assertEqual(bool(options), "-PnexusOneHost=true" in run)
+            self.again()
+
+    def test_the_builds_container_has_the_gates_memory(self):
+        said = self.home / "memory"
+        self.release(f'echo "$NEXUS_MEMORY" >> {said}')
+        self.assertEqual({"8g"}, set(said.read_text().split()))
+
+    def test_a_github_that_cannot_be_asked_for_the_tag(self):
+        self.put(self.bin / "git", f'case "$*" in "ls-remote "*" refs/tags/v{VERSION}") exit 128 ;; esac; exec /usr/bin/git "$@"')
+        asked = self.home / "asked"
+        r = self.release(f'echo "$*" >> {asked}')
+        self.failed(r, "for its tags")
+        self.assertFalse(asked.exists(), "nothing is built")
 
     def test_a_release_test_that_fails_beside_the_shrunk_build(self):
         # The build itself may have ended well by then, its file ready to publish.
