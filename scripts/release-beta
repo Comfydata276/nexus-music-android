@@ -182,13 +182,15 @@ if [ "$one_host" = true ]; then
   debug_tests=()
   one_host_flags=(-PnexusOneHost=true)
 fi
-build=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
-  "${beta[@]}" "${one_host_flags[@]}")
-# Both Gradle runs in ONE build turn (the queue once, not twice): 91 is the debug tests failing,
-# 92 the build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
+# Two Gradle runs, each with a heap of its own: lint and R8 work inside Gradle's process, and all
+# of it in one filled its 2 GiB (25 Dec 2026, "the JVM garbage collector is thrashing").
+checks=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug "${beta[@]}" "${one_host_flags[@]}")
+build=("${gradle[@]}" :app:assembleRelease "${beta[@]}" "${one_host_flags[@]}")
+# All the Gradle runs in ONE build turn (the queue once): 91 is the debug tests failing, 92 the
+# build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
 in_turn=""
 if [ "${#debug_build[@]}" -gt 0 ]; then in_turn="$(printf '%q ' "${debug_build[@]}")|| exit 91"$'\n'; fi
-in_turn+="$(printf '%q ' "${build[@]}")|| exit 92"
+in_turn+="$(printf '%q ' "${checks[@]}")|| exit 92"$'\n'"$(printf '%q ' "${build[@]}")|| exit 92"
 whole=(env NEXUS_SIGN=1 NEXUS_SCCACHE=0 "$turn" bash -c "$in_turn")
 claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
 publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
@@ -201,6 +203,7 @@ if [ -n "$dry" ]; then
   if [ "${#debug_build[@]}" -gt 0 ]; then
     printf ' %q' "${debug_build[@]}"; echo
   fi
+  printf ' %q' "${checks[@]}"; echo
   printf ' %q' "${build[@]}"; echo
   echo "then check: one-host linking $kind, the updater ON, a pre-release, version $version / $code, package"
   echo "org.medianexus.music, signed by exactly the certificate that signs $(basename "$reference");"
