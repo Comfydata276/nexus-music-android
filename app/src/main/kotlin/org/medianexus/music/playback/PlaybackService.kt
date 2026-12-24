@@ -561,8 +561,9 @@ class PlaybackService : MediaLibraryService() {
         scope.launch { graph.settings.state.collect { sound.update(it, player.queue.shuffle) } }
         main.postDelayed(ticker, TICK_MILLIS)
         // The server found to be out of reach, with a song chosen that isn't on the phone:
-        // passed over then, not after the stream's own tries have run their course.
-        scope.launch { graph.watch.state.map { it.unreachable && it.sure && !it.manual }.distinctUntilChanged().collect { if (it) passOverOutOfReach() } }
+        // passed over then, not after the stream's own tries have run their course. (Asked
+        // again when an answer that was only late has failed to come: see Reach.late.)
+        scope.launch { graph.watch.state.map { if (it.unreachable && it.sure && !it.manual) it.late else null }.distinctUntilChanged().collect { if (it != null) passOverOutOfReach() } }
         // Fetching ahead stops the moment offline mode goes on, or the server is gone.
         scope.launch { graph.watch.state.map { it.offline }.distinctUntilChanged().collect { aheadNow() } }
         scope.launch { graph.settings.state.map { it.cacheAhead to it.cacheLimitMb }.distinctUntilChanged().collect { aheadNow() } }
@@ -2736,7 +2737,7 @@ class PlaybackService : MediaLibraryService() {
                 offline(error) -> passOverToThePhone()
                 // Chosen with the server known to be out of reach, and not on the phone:
                 // the next that is, at once, with a line saying so. Not "Reconnecting…".
-                network(error) && passOverOutOfReach() -> Unit
+                network(error) && passOverOutOfReach(failed = true) -> Unit
                 network(error) -> {
                     // Is the server there at all? (Windows asks it, as here: a ping.) Out of
                     // reach, the app is offline until it is back: what plays, plays from the
@@ -2913,9 +2914,13 @@ class PlaybackService : MediaLibraryService() {
      * the next in the queue that can be played is started at once, and a short line says
      * why; with none, the player stops where it is and says that. Returns whether it did
      * either. Asked when the server is found to be out of reach, when the player comes to
-     * another song, and when a stream fails.
+     * another song, and when a stream fails (`failed`).
+     *
+     * **Not stopped while the server's first answer is only late** ([Reach.late]) and the
+     * stream hasn't failed: on a slow connection both come a moment after the look at the
+     * server was given up, and a player stopped by then stayed so.
      */
-    private fun passOverOutOfReach(): Boolean {
+    private fun passOverOutOfReach(failed: Boolean = false): Boolean {
         val era = era ?: return false
         val reach = graph.watch.state.value
         val song = player.queue.current() ?: return false
@@ -2923,6 +2928,7 @@ class PlaybackService : MediaLibraryService() {
         val onPhone = song.radioUrl.isEmpty() && era.account.availability.plays(song)
         if (!Recovery.passesOverOutOfReach(known, onPhone, heard = heardUid == player.queue.currentUid(), meansToPlay = exo.playWhenReady)) return false
         val next = nextOnThePhone()
+        if (next == null && reach.late && !failed) return false
         stopWaiting()
         if (next == null) {
             // Nothing further on is on the phone: stopped here, and said (not left trying).

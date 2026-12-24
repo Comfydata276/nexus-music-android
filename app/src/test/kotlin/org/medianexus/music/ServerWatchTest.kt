@@ -414,11 +414,12 @@ class ServerWatchTest {
         runCurrent()
         assertTrue("given up: out of reach", watch.state.value.unreachable)
         assertTrue(watch.state.value.sure)
+        assertTrue("its answer may still come", watch.state.value.late)
         assertEquals(1, pings)
         advanceTimeBy(2_000)
         runCurrent()
         assertEquals("its answer came: asked again at once", 2, pings)
-        assertFalse(watch.state.value.unreachable)
+        assertEquals(Reach(), watch.state.value)
         assertEquals(1, online)
         assertEquals(0, signedOut)
     }
@@ -454,14 +455,30 @@ class ServerWatchTest {
         answer = { if (++asked == 1) { kotlinx.coroutines.delay(6_000); throw ApiError.Network("gone") } }
         val watch = givingUp()
         watch.begin(networkThere = true)
-        advanceTimeBy(4_001 + 3_000)
+        advanceTimeBy(4_001)
         runCurrent()
-        assertTrue(watch.state.value.unreachable)
+        assertTrue(watch.state.value.late)
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertEquals("out of reach, and nothing more to come", Reach(unreachable = true), watch.state.value)
         assertEquals(1, pings)
         advanceTimeBy(ServerWatch.AGAIN_MILLIS)
         runCurrent()
         assertEquals("the watch's turn", 2, pings)
         assertFalse(watch.state.value.unreachable)
+    }
+
+    /** The network lost while its answer is awaited: nothing more is to come. */
+    @Test
+    fun aFirstAskGivenUpIsNoLongerLateOnceTheNetworkIsLost() = runTest {
+        answer = { kotlinx.coroutines.delay(60_000) }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(watch.state.value.late)
+        watch.noNetwork()
+        assertEquals(Reach(unreachable = true), watch.state.value)
     }
 
     /** Its late answer for an account that has gone meanwhile: nothing is asked for it. */
