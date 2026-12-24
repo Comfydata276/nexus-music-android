@@ -535,10 +535,13 @@ class SoundProcessorTest {
         val frames = 22_050
         val files = listOf("a", "b").map { name -> folder.newFile("$name.wav").apply { writeBytes(wav(steady(frames, 10_000))) } }
         val songs = listOf(song("a", gain = ReplayGain(trackGain = -6f, trackPeak = 1f)), song("b", gain = ReplayGain(trackGain = -12f, trackPeak = 1f)))
-        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).build()
+        // (The fake clock runs on while the real loader reads the file: held up half a second on a busy machine, the
+        // player counts ten minutes without sound and gives up as stuck. No person's clock does that.)
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).setStuckBufferingDetectionTimeoutMs(Int.MAX_VALUE).build()
         try {
             player.setMediaItems(songs.mapIndexed { i, s -> MediaItem.Builder().setMediaId(s.id).setUri(Uri.fromFile(files[i])).setTag(QueuePlayer.SongTag(s, i + 1L)).build() })
             player.prepare()
+            TestPlayerRunHelper.run(player).untilFullyBuffered() // both files read: a second one later than the first's end is no join
             player.play()
             TestPlayerRunHelper.run(player).untilState(Player.STATE_ENDED)
         } finally {

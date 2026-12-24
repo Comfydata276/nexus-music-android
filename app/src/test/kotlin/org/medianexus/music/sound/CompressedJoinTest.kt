@@ -218,7 +218,9 @@ class CompressedJoinTest {
         // Two seconds each (77 frames).
         val files = listOf(mp3(mark = 1, frames = FRAMES), mp3(mark = 3, frames = FRAMES)).mapIndexed { i, bytes -> folder.newFile("$i.mp3").apply { writeBytes(bytes) } }
         val transitions = ArrayList<Int>()
-        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).build()
+        // (The fake clock runs on while the real loader reads the file: held up half a second on a busy machine, the
+        // player counts ten minutes without sound and gives up as stuck. No person's clock does that.)
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).setStuckBufferingDetectionTimeoutMs(Int.MAX_VALUE).build()
         try {
             player.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -227,6 +229,7 @@ class CompressedJoinTest {
             })
             player.setMediaItems(songs.mapIndexed { i, s -> MediaItem.Builder().setMediaId(s.id).setUri(Uri.fromFile(files[i])).setTag(QueuePlayer.SongTag(s, i + 1L)).build() })
             player.prepare()
+            TestPlayerRunHelper.run(player).untilFullyBuffered() // both files read: a second one later than the first's end is no join
             player.play()
             TestPlayerRunHelper.run(player).untilState(Player.STATE_ENDED)
         } finally {
