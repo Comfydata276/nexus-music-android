@@ -367,8 +367,8 @@ private fun RankedRow(section: Section, row: DecemberView.Row, targets: December
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (section != Section.GENRES) Box(Modifier.size(Theme.dimens.rowCover)) {
-            if (!action?.cover.isNullOrEmpty()) Cover(action!!.cover, Modifier.fillMaxSize(), CoverShape.ROW)
+        if (section != Section.GENRES) {
+            Cover(action?.cover.orEmpty(), Modifier.size(Theme.dimens.rowCover), CoverShape.ROW, iconOf(section))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             BasicText(row.name, style = Theme.type.rowTitle.copy(color = Theme.colors.text))
@@ -377,6 +377,14 @@ private fun RankedRow(section: Section, row: DecemberView.Row, targets: December
         }
         if (!large) BasicText(row.count, style = muted)
     }
+}
+
+/** Stands in for a picture that is missing or not here yet, as on the app's cards (MediaCard). */
+private fun iconOf(section: Section) = when (section) {
+    Section.ARTISTS -> R.drawable.ic_user_round
+    Section.ALBUMS -> R.drawable.ic_disc_3
+    Section.PLAYLISTS -> R.drawable.ic_list_music
+    Section.SONGS, Section.GENRES -> R.drawable.ic_music
 }
 
 /** A chart block's heading, heard as core's whole sentence for the block (as on the PC), so
