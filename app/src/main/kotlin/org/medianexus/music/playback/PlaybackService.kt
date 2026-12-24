@@ -3676,6 +3676,9 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
             val request = beginPlay(controller, player.beginStart(PlaybackPress(PlaybackPress.Kind.Start, origin)))
+            // A Play this sender sent along with its song (the phone's Assistant does) was asked
+            // about before the song took its place: it is this start's own, not an older one.
+            if (readyPress?.from == controller) readyPress = null
             // And the service is in the foreground now, at the request's arrival, whoever
             // sent it. Android gives a command from a car a short allowance to enter the
             // foreground, and the sound goes only to a service that is in it: what follows
