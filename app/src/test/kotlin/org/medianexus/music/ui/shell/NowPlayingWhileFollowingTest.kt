@@ -54,6 +54,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 /**
  * Now Playing closes once this phone's own player says it has no song. While the phone follows
@@ -121,7 +122,8 @@ class NowPlayingWhileFollowingTest {
         // (Its whole player, not the short word of a new song: only then is the seek bar drawn.)
         val song = """"controls_remote": true, "remote": {"handle": 5, "position_ms": 9000, "view": {
             "against": {"queue_number": 9, "at": {"generation": 1, "minute": 1}}, "pending": false, "stale": false,
-            "player": {"playing": true, "full": {"shuffle": false, "now": {"id": "bridge", "title": "Bridge Street", "artist": "Fable", "duration": 200}}}}},
+            "player": {"playing": true, "full": {"shuffle": false, "now": {"id": "bridge", "title": "Bridge Street", "artist": "Fable", "duration": 200},
+                "queue": [{"id": "lantern", "title": "Lantern Row", "artist": "Fable", "duration": 180}, {"id": "tin", "title": "Tin Roof", "artist": "Fable", "duration": 190}]}}}},
             "shown": {"playing": true, "waiting": false, "words": ""}"""
         val made = PhoneLink(scope, { true }, {}, { emptyMap() }, oneHost = oneHost, nativeTurn = { _, _ ->
             buildJsonObject {
@@ -191,7 +193,9 @@ class NowPlayingWhileFollowingTest {
             else -> emptyList()
         }
         val decor = screen?.get()?.window?.decorView ?: return emptyList()
-        return roots(decor).onEach { it.measureAndLayoutForTest() }.flatMap { walk(it.semanticsOwner.rootSemanticsNode) }
+        // (The queue is a sheet, in a window of its own.)
+        val sheets = ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView }
+        return (listOf(decor) + sheets).flatMap(::roots).onEach { it.measureAndLayoutForTest() }.flatMap { walk(it.semanticsOwner.rootSemanticsNode) }
     }
 
     private fun says(node: SemanticsNode): List<String> = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
@@ -286,6 +290,64 @@ class NowPlayingWhileFollowingTest {
         assertTrue("the followed device's song", sees("Bridge Street"))
         assertFalse(sees(nothing))
         assertTrue("the seek bar can be moved again", seekBar().config.contains(SemanticsActions.SetProgress))
+    }
+
+    // ---- The queue over it --------------------------------------------------------------------
+
+    private val noQueue = app.getString(R.string.queue_nothing)
+
+    /** Now Playing open on Den's song, and the queue over it, as the phone comes back before its link. */
+    private fun queueOpenBeforeTheLink() {
+        assumeTrue("steering is this phone's own choice, and is kept while the line is down", oneHost)
+        linkSays(Word.DEN)
+        openNowPlaying()
+        nodes().last { app.getString(R.string.queue) in says(it) && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            .config[SemanticsActions.OnClick].action!!.invoke()
+        waitFor("the queue") { sees("Lantern Row") && sees("Tin Roof") }
+        assertTrue("its songs can be pressed", pressable("Lantern Row"))
+        assertTrue("and moved", steps("Lantern Row") > 0)
+        assertTrue("and cleared", pressable(app.getString(R.string.clear)))
+        screenOff()
+        linkSays(Word.NOT_YET)
+        screenOn()
+    }
+
+    private fun rowsOf(text: String) = nodes().filter { text in says(it) }
+    private fun pressable(text: String) = rowsOf(text).any { it.config.getOrNull(SemanticsActions.OnClick) != null && !it.config.contains(SemanticsProperties.Disabled) }
+    private fun steps(title: String) = rowsOf(title).sumOf { it.config.getOrNull(SemanticsActions.CustomActions).orEmpty().size }
+
+    private fun theQueueShowsWhatItShowed() {
+        assertFalse("it does not say that nothing is playing", sees(noQueue))
+        for (song in listOf("Bridge Street", "Lantern Row", "Tin Roof")) {
+            assertTrue(song, sees(song))
+            assertFalse("$song can't be pressed", pressable(song))
+            assertTrue("nor moved, nor taken out ($song)", steps(song) == 0)
+        }
+        assertFalse("nor can they be cleared", pressable(app.getString(R.string.clear)))
+    }
+
+    @Test
+    fun theQueueShowsWhatItShowedUntilTheLinkIsBackAndTakesNoPress() {
+        queueOpenBeforeTheLink()
+        theQueueShowsWhatItShowed()
+        thePlayerReports()
+        theQueueShowsWhatItShowed()
+        linkSays(Word.DEN)
+        frames(1_000)
+        assertFalse(sees(noQueue))
+        assertTrue("its songs can be pressed again", pressable("Lantern Row"))
+        assertTrue("and moved", steps("Lantern Row") > 0)
+        assertTrue("and cleared", pressable(app.getString(R.string.clear)))
+    }
+
+    @Test
+    fun withNobodyPlayingTheQueueSaysSoOnceTheLinkHas() {
+        queueOpenBeforeTheLink()
+        thePlayerReports()
+        theQueueShowsWhatItShowed()
+        linkSays(Word.NOBODY)
+        waitFor("the queue says so") { sees(noQueue) }
+        assertFalse(sees("Lantern Row"))
     }
 
     @Test
