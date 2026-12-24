@@ -446,11 +446,12 @@ class JamRoutesTest {
                 InTheApp.set(app, "off")
                 InTheApp.set(app, before)
                 val jam = app.graph.jams.link.value as StandInJam
-                app.graph.watch.noNetwork()
-                until("out of reach") { app.graph.watch.state.value.offline }
+                // (Said again at each look: an answer still on its way puts the server back within reach.)
+                until("out of reach") { app.graph.watch.noNetwork(); app.graph.watch.state.value.offline }
                 moment()
                 assertEquals("$before, out of reach", emptyList<Press>(), jam.presses.toList())
                 app.graph.settings.update { it.copy(offline = true) }
+                if (leaves) until("$before: Leave") { jam.presses.isNotEmpty() }
                 moment()
                 assertEquals("$before, offline mode", if (leaves) listOf<Press>(Press.Leave) else emptyList(), jam.presses.toList())
                 app.graph.settings.update { it.copy(offline = false) }
