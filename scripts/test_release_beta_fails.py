@@ -84,24 +84,42 @@ class ABuildThatFails(unittest.TestCase):
         self.assertEqual(["turn"], turns.read_text().split(), "one turn on the machine for all of it")
         return r, [run.split() for run in asked.read_text().splitlines() if "gradlew" in run]
 
-    def test_the_tests_and_lint_come_before_the_shrunk_build_in_a_gradle_of_their_own(self):
-        # Lint four times over and R8 in one Gradle filled its heap (25 Dec 2026).
+    def again(self):
+        shutil.rmtree(self.repo)
+        shutil.rmtree(self.env["RELEASE_REMOTE"])
+        (self.home / "asked").unlink()
+        (self.home / "turns").unlink()
+
+    def test_the_debug_builds_work_comes_first_and_the_releases_has_a_gradle_of_its_own(self):
+        # Lint and R8 in one Gradle filled its heap, and the debug and the release app at once the
+        # Kotlin compiler's (25 Dec 2026).
         for options, linking in (((), []), (("--one-host",), ["-PnexusOneHost=true"])):
             with self.subTest(options=options):
                 _, runs = self.steps(*options)
                 checks, build = runs[-2:]
-                self.assertIn(":app:testReleaseUnitTest", checks)
                 self.assertIn(":app:lintDebug", checks)
-                self.assertEqual([":app:assembleRelease"], [task for task in build if task.startswith(":")])
+                self.assertFalse([task for task in checks if "Release" in task])
+                self.assertEqual([":app:testReleaseUnitTest", ":app:assembleRelease"], [task for task in build if task.startswith(":")])
                 self.assertFalse([run for run in runs[:-1] if ":app:assembleRelease" in run])
                 flags = [flag for flag in build if flag.startswith("-")]
                 self.assertEqual(["--no-daemon", f"-PversionName={VERSION}", "-PnexusChannel=beta", *linking], flags)
                 self.assertEqual(flags, [flag for flag in checks if flag.startswith("-")], "both are the same build")
                 self.assertEqual(1, sum(":app:testDebugUnitTest" in run for run in runs), "the debug tests, once")
-            shutil.rmtree(self.repo)
-            shutil.rmtree(self.env["RELEASE_REMOTE"])
-            (self.home / "asked").unlink()
-            (self.home / "turns").unlink()
+            self.again()
+
+    def test_a_release_test_that_fails_beside_the_shrunk_build(self):
+        # The build itself may have ended well by then, its file ready to publish.
+        leaves = "mkdir -p app/build/outputs/apk/release; echo a build > app/build/outputs/apk/release/app-release.apk"
+        for options in ((), ("--one-host",)):
+            with self.subTest(options=options):
+                r, runs = self.steps(*options, build=f'case "$*" in *testReleaseUnitTest*) {leaves}; exit 1 ;; esac')
+                self.failed(r, "The build, its tests or lint failed")
+                self.assertIn(":app:testReleaseUnitTest", runs[-1])
+                self.assertIn(":app:assembleRelease", runs[-1])
+                checkout = self.repo / "build/release-beta-checkout"
+                self.assertTrue((checkout / "app/build/outputs/apk/release/app-release.apk").exists(), "the stand-in left a file")
+                self.assertFalse((checkout / "build/release-beta").exists(), "and it was not put by to publish")
+            self.again()
 
     def test_lint_that_fails_before_the_shrunk_build(self):
         r, runs = self.steps("--one-host", build='case "$*" in *lintDebug*) exit 1 ;; esac')

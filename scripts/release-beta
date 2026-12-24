@@ -182,10 +182,12 @@ if [ "$one_host" = true ]; then
   debug_tests=()
   one_host_flags=(-PnexusOneHost=true)
 fi
-# Two Gradle runs, each with a heap of its own: lint and R8 work inside Gradle's process, and all
-# of it in one filled its 2 GiB (25 Dec 2026, "the JVM garbage collector is thrashing").
-checks=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug "${beta[@]}" "${one_host_flags[@]}")
-build=("${gradle[@]}" :app:assembleRelease "${beta[@]}" "${one_host_flags[@]}")
+# Two Gradle runs, the debug build's work and then the release's, each with heaps of its own. Lint
+# and R8 work inside Gradle's process, and all of it in one filled its 2 GiB; and the Kotlin
+# compiler's process, 2 GiB too, does not hold the debug and the release app at once when nothing
+# is kept from before (both seen on 25 Dec 2026).
+checks=("${gradle[@]}" "${debug_tests[@]}" :app:lintDebug "${beta[@]}" "${one_host_flags[@]}")
+build=("${gradle[@]}" :app:testReleaseUnitTest :app:assembleRelease "${beta[@]}" "${one_host_flags[@]}")
 # All the Gradle runs in ONE build turn (the queue once): 91 is the debug tests failing, 92 the
 # build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
 in_turn=""
