@@ -268,9 +268,12 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
       step native native_tests || true
       [ -f build/gate-native.peak ] && cp build/gate-native.peak "$run/native.peak"
       for pos in ${positions/+/ }; do jvm "jvm-$pos" "$pos" || true; done
+      # Lint holds over 1.5 GB of Gradle's heap (25 Dec 2026) and grows with the app: 3 GB here, not
+      # gradle.properties' 2. The Kotlin compiler, which would take the same, keeps its 2.
+      lint_heap=("-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" -Pkotlin.daemon.jvmargs=-Xmx2g)
       for pos in ${positions/+/ }; do
         switch "$pos"
-        step "lint-debug-$pos" gradle "lint-debug-$pos" "${sw[@]}" :app:lintDebug :app:assembleDebug || true
+        step "lint-debug-$pos" gradle "lint-debug-$pos" "${sw[@]}" "${lint_heap[@]}" :app:lintDebug :app:assembleDebug || true
         [ -f "build/gate-lint-debug-$pos.peak" ] && cp "build/gate-lint-debug-$pos.peak" "$run/lint-debug-$pos.peak"
         cp app/build/reports/lint-results-debug.txt "$run/lint-debug-$pos.txt" 2>/dev/null || true
       done

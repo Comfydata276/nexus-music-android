@@ -193,7 +193,10 @@ fi
 # and R8 work inside Gradle's process, and all of it in one filled its 2 GiB; and the Kotlin
 # compiler's process, 2 GiB too, does not hold the debug and the release app at once when nothing
 # is kept from before (both seen on 25 Dec 2026).
-checks=("${gradle[@]}" "${debug_tests[@]}" :app:lintDebug "${beta[@]}" "${one_host_flags[@]}")
+# Lint holds over 1.5 GB of Gradle's 2 and grows with the app: it has 3 here, as in scripts/gate.
+# The compiler, which would take the same, keeps its 2.
+lint_heap=("-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" -Pkotlin.daemon.jvmargs=-Xmx2g)
+checks=("${gradle[@]}" "${debug_tests[@]}" :app:lintDebug "${beta[@]}" "${one_host_flags[@]}" "${lint_heap[@]}")
 build=("${gradle[@]}" :app:testReleaseUnitTest :app:assembleRelease "${beta[@]}" "${one_host_flags[@]}")
 # All the Gradle runs in ONE build turn (the queue once): 91 is the debug tests failing, 92 the
 # build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).

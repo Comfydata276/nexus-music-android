@@ -15,6 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VERSION = "0.9.999"
+LINT_HEAP = ["-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8", "-Pkotlin.daemon.jvmargs=-Xmx2g"]
 
 
 class ABuildThatFails(unittest.TestCase):
@@ -85,9 +86,9 @@ class ABuildThatFails(unittest.TestCase):
         """What Gradle was asked for, run by run, and how many turns were taken."""
         asked = self.home / "asked"
         turns = self.home / "turns"
-        r = self.release(f'echo "$*" >> {asked}\n{build}', *options, turn=f'echo turn >> {turns}; "$@"', receipt=receipt)
+        r = self.release(f"printf '%s\\t' \"$@\" >> {asked}; echo >> {asked}\n{build}", *options, turn=f'echo turn >> {turns}; "$@"', receipt=receipt)
         self.assertEqual(["turn"], turns.read_text().split(), "one turn on the machine for all of it")
-        return r, [run.split() for run in asked.read_text().splitlines() if "gradlew" in run]
+        return r, [run.rstrip("\t").split("\t") for run in asked.read_text().splitlines() if "gradlew" in run]
 
     def again(self):
         shutil.rmtree(self.repo)
@@ -108,7 +109,8 @@ class ABuildThatFails(unittest.TestCase):
                 self.assertFalse([run for run in runs[:-1] if ":app:assembleRelease" in run])
                 flags = [flag for flag in build if flag.startswith("-")]
                 self.assertEqual(["--no-daemon", f"-PversionName={VERSION}", "-PnexusChannel=beta", *linking], flags)
-                self.assertEqual(flags, [flag for flag in checks if flag.startswith("-")], "both are the same build")
+                self.assertEqual([*flags, *LINT_HEAP], [flag for flag in checks if flag.startswith("-")],
+                                 "both are the same build, and lint has a larger heap (it holds 1.5 of 2 GB)")
                 self.assertEqual(1, sum(":app:testDebugUnitTest" in run for run in runs), "the debug tests, once")
             self.again()
 
