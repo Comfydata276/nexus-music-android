@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/release-beta, when its build fails: its exit status says so, and nothing is published.
+"""scripts/release-beta's build: its steps, and when one fails its exit status says so and nothing is published.
 python3 scripts/test_release_beta_fails.py
 
 The script itself, whole, on a small repository of the test's own with a local remote, and with a
@@ -75,6 +75,38 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_the_debug_tests_before_it(self):
         self.failed(self.release('case "$*" in *testDebugUnitTest*) exit 1 ;; esac', "--one-host"), "The debug tests failed")
+
+    def steps(self, *options, build="exit 0"):
+        """What Gradle was asked for, run by run, and how many turns were taken."""
+        asked = self.home / "asked"
+        turns = self.home / "turns"
+        r = self.release(f'echo "$*" >> {asked}\n{build}', *options, turn=f'echo turn >> {turns}; "$@"')
+        self.assertEqual(["turn"], turns.read_text().split(), "one turn on the machine for all of it")
+        return r, [run.split() for run in asked.read_text().splitlines() if "gradlew" in run]
+
+    def test_the_tests_and_lint_come_before_the_shrunk_build_in_a_gradle_of_their_own(self):
+        # Lint four times over and R8 in one Gradle filled its heap (25 Dec 2026).
+        for options, linking in (((), []), (("--one-host",), ["-PnexusOneHost=true"])):
+            with self.subTest(options=options):
+                _, runs = self.steps(*options)
+                checks, build = runs[-2:]
+                self.assertIn(":app:testReleaseUnitTest", checks)
+                self.assertIn(":app:lintDebug", checks)
+                self.assertEqual([":app:assembleRelease"], [task for task in build if task.startswith(":")])
+                self.assertFalse([run for run in runs[:-1] if ":app:assembleRelease" in run])
+                flags = [flag for flag in build if flag.startswith("-")]
+                self.assertEqual(["--no-daemon", f"-PversionName={VERSION}", "-PnexusChannel=beta", *linking], flags)
+                self.assertEqual(flags, [flag for flag in checks if flag.startswith("-")], "both are the same build")
+                self.assertEqual(1, sum(":app:testDebugUnitTest" in run for run in runs), "the debug tests, once")
+            shutil.rmtree(self.repo)
+            shutil.rmtree(self.env["RELEASE_REMOTE"])
+            (self.home / "asked").unlink()
+            (self.home / "turns").unlink()
+
+    def test_lint_that_fails_before_the_shrunk_build(self):
+        r, runs = self.steps("--one-host", build='case "$*" in *lintDebug*) exit 1 ;; esac')
+        self.failed(r, "The build, its tests or lint failed")
+        self.assertFalse([run for run in runs if ":app:assembleRelease" in run], "nothing is built after it")
 
     def test_a_build_that_is_killed(self):
         self.failed(self.release('kill -KILL $$'), "The build, its tests or lint failed")
