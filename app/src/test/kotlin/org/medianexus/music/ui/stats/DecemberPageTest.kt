@@ -1,5 +1,7 @@
 package org.medianexus.music.ui.stats
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
@@ -9,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
@@ -33,6 +36,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -45,10 +49,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.medianexus.music.App
+import org.medianexus.music.R
 import org.medianexus.music.graph
 import org.medianexus.music.net.Song
 import org.medianexus.music.ui.ComposeAwake
 import org.medianexus.music.ui.downloads.RowMark
+import org.medianexus.music.ui.parts.Cover
+import org.medianexus.music.ui.parts.CoverShape
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Navigator
 import org.medianexus.music.ui.shell.Ui
@@ -254,6 +261,51 @@ class DecemberPageTest {
             val short = unmerged(show(360, 4000, scale, mutableStateOf(DecemberFixtures.several("Harbour Lantern")))).first { words(it) == "Harbour Lantern" }
             assertEquals("$tag: an ordinary title on one line", 1, layout(short).lineCount)
         }
+    }
+
+    /** PHONE-FIX3 D: a row whose artist, album or playlist has no picture (or is not in the library)
+     *  shows the icon the app uses for that kind on its cards, not an empty place. */
+    @Test fun aRowWithoutAPictureShowsItsKindsIcon() {
+        fun block(section: DecemberView.Section, name: String) = DecemberView.Block.Ranked(section, section.name, null, "",
+            listOf(DecemberView.Row(name, "", "2 plays", null, "$name, 2 plays")), emptyList())
+        val kinds = listOf(
+            Triple(DecemberView.Section.SONGS, "Night Drive", R.drawable.ic_music),
+            Triple(DecemberView.Section.ARTISTS, "Pale Ferry", R.drawable.ic_user_round),
+            Triple(DecemberView.Section.ALBUMS, "Paper Tracks", R.drawable.ic_disc_3),
+            Triple(DecemberView.Section.PLAYLISTS, "Sunday", R.drawable.ic_list_music),
+        )
+        val activity = show(360, 2400, 1.0f, mutableStateOf(DecemberFixtures.view(DecemberView.Status.READY,
+            blocks = kinds.map { (section, name) -> block(section, name) })))
+        val side = Theme.dimens.rowCover.value.roundToInt()
+        val left = Theme.dimens.pagePad.value.roundToInt()
+        val page = picture(composeRoot(activity.window.decorView) as View)
+        for ((_, name, icon) in kinds) {
+            val row = merged(activity).single { said(it) == "$name, 2 plays" }.boundsInRoot
+            val slot = Bitmap.createBitmap(page, left, (row.center.y - side / 2f).roundToInt(), side, side)
+            assertTrue("$name: its place holds its kind's icon", looksLike(slot, iconAlone(icon, side)))
+        }
+    }
+
+    private fun picture(view: View) = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
+
+    /** The same picture but for the rounding of an edge's smoothing, which its place on the page moves by a step. */
+    private fun looksLike(one: Bitmap, other: Bitmap) = (0 until one.width * one.height).all { i ->
+        val a = one.getPixel(i % one.width, i / one.width)
+        val b = other.getPixel(i % one.width, i / one.width)
+        listOf(16, 8, 0).all { abs((a shr it and 0xff) - (b shr it and 0xff)) <= 2 }
+    }
+
+    /** The shared Cover with no picture, as every list row draws it. */
+    private fun iconAlone(icon: Int, side: Int): Bitmap {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controllers += controller
+        controller.get().setContent {
+            NexusTheme(THEMES[0]) {
+                Box(Modifier.fillMaxSize().background(Theme.colors.base)) { Cover("", Modifier.size(side.dp), CoverShape.ROW, icon) }
+            }
+        }
+        settle(controller.get())
+        return Bitmap.createBitmap(picture(composeRoot(controller.get().window.decorView) as View), 0, 0, side, side)
     }
 
     /** Plan's TalkBack test: the title says the title only; the summary is announced, never a
