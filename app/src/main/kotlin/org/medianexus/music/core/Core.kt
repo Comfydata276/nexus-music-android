@@ -93,9 +93,9 @@ object Core {
         }
     }
 
-    /** Whether no load has begun. (As it was: only whether one is under way is asked.) */
-    @Suppress("UNUSED_PARAMETER")
-    internal inline fun notBegun(loading: () -> Boolean, ready: () -> Boolean): Boolean = !loading()
+    /** Whether no load has begun. In this order: one that ends between the two questions has set
+     *  `ready` before it takes `loading` back, and is not to be taken for one that never began. */
+    internal inline fun notBegun(loading: () -> Boolean, ready: () -> Boolean): Boolean = !loading() && !ready()
 
     private const val LIBRARY = "nexus_core_android"
 
