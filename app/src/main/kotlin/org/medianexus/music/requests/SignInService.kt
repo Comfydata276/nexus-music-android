@@ -12,8 +12,8 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import java.util.concurrent.atomic.AtomicBoolean
-import org.medianexus.music.MainActivity
 import org.medianexus.music.R
+import org.medianexus.music.openAppIntent
 
 /** Holds the process while the Nexus server signs in, including when another app covers the form. */
 class SignInService : Service() {
@@ -110,8 +110,7 @@ class SignInService : Service() {
             // (A request code of its own: the player's notification opens the same screen with
             // code 0, and the first made of two with the same code lends the other its flags.)
             val open = PendingIntent.getActivity(
-                context, ID,
-                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                context, ID, openAppIntent(context),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             return NotificationCompat.Builder(context, CHANNEL)

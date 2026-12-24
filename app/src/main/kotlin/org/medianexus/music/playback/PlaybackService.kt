@@ -69,7 +69,6 @@ import kotlinx.coroutines.withContext
 import org.medianexus.music.AccountGraph
 import org.medianexus.music.BuildConfig
 import org.medianexus.music.Graph
-import org.medianexus.music.MainActivity
 import org.medianexus.music.R
 import org.medianexus.music.SessionState
 import org.medianexus.music.nexus.PhoneLink
@@ -94,6 +93,7 @@ import org.medianexus.music.net.ApiError
 import org.medianexus.music.net.Http
 import org.medianexus.music.library.columns
 import org.medianexus.music.net.Song
+import org.medianexus.music.openAppIntent
 import org.medianexus.music.sync.NexusQueue
 
 internal fun canStartLinkedPlayback(
@@ -1707,7 +1707,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(
-        this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        this, 0, openAppIntent(this),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 

@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import org.medianexus.music.MainActivity
 import org.medianexus.music.R
 import org.medianexus.music.graph
+import org.medianexus.music.openAppIntent
 
 /**
  * What keeps the app running while downloads are under way, and brings it back to finish
@@ -195,7 +196,7 @@ object DownloadKeeper {
     fun notification(context: Context, state: DownloadsState): Notification {
         channel(context)
         val open = PendingIntent.getActivity(
-            context, 1, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            context, 1, openAppIntent(context),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val title = when {

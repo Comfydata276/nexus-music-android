@@ -3,8 +3,8 @@ package org.medianexus.music.jam
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
-import org.medianexus.music.MainActivity
 import org.medianexus.music.graph
+import org.medianexus.music.openAppIntent
 
 /**
  * Where a Jam's link arrives from outside: text shared to the app, and the Jam page's own button
@@ -21,7 +21,7 @@ class JamLinkActivity : Activity() {
         super.onCreate(savedInstanceState)
         // (Made again by Android from what it was opened with: that was read then.)
         if (savedInstanceState == null) read(intent)?.let(graph::jamOffered)
-        startActivity(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startActivity(openAppIntent(this))
         finish()
     }
 

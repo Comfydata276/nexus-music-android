@@ -10,7 +10,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import org.medianexus.music.MainActivity
+import org.medianexus.music.openAppIntent
 
 /**
  * Where "play X on Nexus Music" said to the phone's Assistant arrives (the car's requests go
@@ -58,7 +58,7 @@ class VoiceActivity : Activity() {
             // is let go once the request has had time to be looked up.
             android.os.Handler(mainLooper).postDelayed({ controller.release() }, RELEASE_AFTER_MILLIS)
         }, ContextCompat.getMainExecutor(applicationContext))
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startActivity(openAppIntent(this))
         finish()
     }
 
