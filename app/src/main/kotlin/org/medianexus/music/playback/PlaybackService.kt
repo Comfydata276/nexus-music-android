@@ -562,8 +562,14 @@ class PlaybackService : MediaLibraryService() {
         main.postDelayed(ticker, TICK_MILLIS)
         // The server found to be out of reach, with a song chosen that isn't on the phone:
         // passed over then, not after the stream's own tries have run their course. (Asked
-        // again when an answer that was only late has failed to come: see Reach.late.)
-        scope.launch { graph.watch.state.map { if (it.unreachable && it.sure && !it.manual) it.late else null }.distinctUntilChanged().collect { if (it != null) passOverOutOfReach() } }
+        // again when an answer that was only late has failed to come: see Reach.late. Not once
+        // the player has been stopped: Media3's Stop leaves it meaning to play.)
+        scope.launch {
+            graph.watch.state.map { if (it.unreachable && it.sure && !it.manual) it.late else null }.distinctUntilChanged().collect {
+                val stopped = exo.playbackState == Player.STATE_IDLE && exo.playerError == null
+                if (it != null && !stopped) passOverOutOfReach()
+            }
+        }
         // Fetching ahead stops the moment offline mode goes on, or the server is gone.
         scope.launch { graph.watch.state.map { it.offline }.distinctUntilChanged().collect { aheadNow() } }
         scope.launch { graph.settings.state.map { it.cacheAhead to it.cacheLimitMb }.distinctUntilChanged().collect { aheadNow() } }
