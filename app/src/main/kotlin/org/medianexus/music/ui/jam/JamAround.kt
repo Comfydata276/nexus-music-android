@@ -1,9 +1,13 @@
 package org.medianexus.music.ui.jam
 
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.medianexus.music.R
+import org.medianexus.music.jam.JamSide
 import org.medianexus.music.jam.JamWord
 import org.medianexus.music.jam.Looked
 import org.medianexus.music.jam.Stage
@@ -11,6 +15,7 @@ import org.medianexus.music.ui.parts.TextButton
 import org.medianexus.music.ui.settings.ListeningDialogFrame
 import org.medianexus.music.ui.shell.LocalUi
 import org.medianexus.music.ui.shell.Route
+import org.medianexus.music.ui.theme.Theme
 
 /**
  * What of a Jam stands over whatever page is open: what it has to say, once each; the Join page for a
@@ -64,4 +69,20 @@ internal fun JamAround() {
             TextButton(link.words[JamWord.LEAVE_AND_PLAY], jams::leaveAndPlay, primary = true, maxLines = Int.MAX_VALUE)
         }) {}
     }
+}
+
+/**
+ * On the sign-in form, with a Jam's link waiting for somebody to sign in ([JamSide.offered]): that it
+ * waits, and that nobody needs an account to join. [backLeaves]: Back leads out of the app, to the page
+ * the link was pressed on. Nothing of the link itself.
+ */
+@Composable
+internal fun JamWaits(jams: JamSide, backLeaves: Boolean) {
+    val offered by jams.offered.collectAsStateWithLifecycle()
+    // (What another app shared may hold no Jam's link: that opens the Join page, but no Jam.)
+    if (offered?.contains("/jam/") != true) return
+    BasicText(
+        stringResource(if (backLeaves) R.string.jam_waits_sign_in_or_back else R.string.jam_waits_sign_in),
+        style = Theme.type.body.copy(color = Theme.colors.text),
+    )
 }

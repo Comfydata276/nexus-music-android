@@ -41,6 +41,9 @@
     <!-- Sign-in (LoginPage on Windows) -->
     <string name="sign_in_title">Sign in to Nexus Music</string>
     <string name="sign_in_intro">Type your Nexus server\'s address, and the email and password of your account there.</string>
+    <!-- With a Jam's link waiting (never in a build without joining a Jam). The second only where Back leaves the app. -->
+    <string name="jam_waits_sign_in">Sign in and the Jam opens here.</string>
+    <string name="jam_waits_sign_in_or_back">Sign in and the Jam opens here. To join without signing in, press Back and join in your browser.</string>
     <string name="code_title">Your first sign-in</string>
     <string name="code_intro">Type your Nexus server\'s address, the one-time code its admin gave you, and the password you\'ll sign in with from now on.</string>
     <string name="one_time_code_hint">ABCD EFGH JKMN</string>

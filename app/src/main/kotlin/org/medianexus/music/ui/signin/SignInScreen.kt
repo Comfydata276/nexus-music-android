@@ -288,6 +288,7 @@ private fun SignInForm(graph: Graph, shown: NexusShown?, onBack: (() -> Unit)?) 
                 // **The code form is a first sign-in**, with a heading and words of its own.
                 BasicText(stringResource(if (withCode) R.string.code_title else R.string.sign_in_title), Modifier.semantics { heading() }, style = Theme.type.hero.copy(color = colors.text))
                 BasicText(stringResource(if (withCode) R.string.code_intro else R.string.sign_in_intro), style = Theme.type.body.copy(color = colors.muted))
+                org.medianexus.music.ui.jam.JamWaits(graph.jams, backLeaves = !withCode && onBack == null)
                 // **Offline mode can be switched off from here** (nothing is asked while it is on).
                 if (settings.offline) {
                     BasicText(stringResource(R.string.offline_mode_on), style = Theme.type.rowDetail.copy(color = colors.warm))
