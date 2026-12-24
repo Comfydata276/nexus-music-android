@@ -13,6 +13,9 @@
 #   --one-host  builds with one-host linking ON. Without it linking stays OFF. Give each
 #               option at most once, before the version and notes file.
 #
+# This is the 0.x line: a version that doesn't begin with "0." is refused before anything is
+# asked, and nothing said gets round it. 1.x is only ever published from nexus-1x.
+#
 # Commit and push this branch first: the beta is built in its own checkout of the pushed commit
 # (build/release-beta-checkout, kept between runs), never from files that may be edited. It is
 # built with the project's signing key (NEXUS_SIGN=1, which hands the key to the build: this
@@ -57,6 +60,7 @@ if [ "$one_host" = true ]; then kind=ON; fi
 [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] \
   || fail "The version ($version) isn't three plain numbers each below 1000, so the updater would pass it over."
 code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
+[[ "$version" == 0.* ]] || fail "This is the 0.x line, and it was to publish $version. 1.x is published only from its own branch, nexus-1x. Nothing was built or published."
 [ -f "$notes" ] && [ -s "$notes" ] || fail "Give a file with the release notes. Usage: $usage"
 notes="$(realpath "$notes")"
 tag="v$version"
