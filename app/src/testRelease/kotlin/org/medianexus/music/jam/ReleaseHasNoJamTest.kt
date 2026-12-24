@@ -44,6 +44,10 @@ class ReleaseHasNoJamTest {
             assertNull("nothing that keeps a Jam's machine", graph.jamDesk)
             assertNull(graph.jams.link.value)
             assertNull(graph.jams.joined)
+            // A link given to it all the same waits nowhere: the sign-in form has nothing to say of it.
+            graph.jamOffered("https://jam.example.org/jam/x")
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertNull(graph.jams.offered.value)
             // No other app is offered it for a Jam's link, by a share or from a page.
             val link = ComponentName(app, JamLinkActivity::class.java)
             assertFalse(app.packageManager.getActivityInfo(link, PackageManager.MATCH_DISABLED_COMPONENTS).enabled)
