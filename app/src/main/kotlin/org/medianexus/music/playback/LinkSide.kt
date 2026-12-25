@@ -184,7 +184,9 @@ internal class LinkSide(
     private fun soundRead(): LinkSound.Read {
         val current = exo.currentMediaItem?.let { (it.localConfiguration?.tag as? QueuePlayer.SongTag)?.uid }
             ?: uidAt(slot()).takeIf { !queue.isEmpty }
-        val nextIndex = exo.nextMediaItemIndex
+        // (On repeat one it is the song itself that comes again; Media3 names the next in the list all
+        // the same. The song was then taken for that one from its second round on.)
+        val nextIndex = if (exo.repeatMode == Player.REPEAT_MODE_ONE) exo.currentMediaItemIndex else exo.nextMediaItemIndex
         val next = if (nextIndex == androidx.media3.common.C.INDEX_UNSET || nextIndex >= exo.mediaItemCount) null
             else (exo.getMediaItemAt(nextIndex).localConfiguration?.tag as? QueuePlayer.SongTag)?.uid
         val entry = current.takeIf { !queue.isEmpty }
