@@ -30,6 +30,8 @@ internal class CarLog(
     private val thread: ScheduledExecutorService? = if (run == null) Executors.newSingleThreadScheduledExecutor { Thread(it, "car-record").apply { isDaemon = true } } else null
     private val run: (Runnable) -> Unit = run ?: { task -> thread!!.execute(task) }
     private val every: (Long, Runnable) -> ScheduledFuture<*>? = every ?: { ms, task -> thread!!.scheduleWithFixedDelay(task, ms, ms, TimeUnit.MILLISECONDS) }
+    /** To the app's main thread; a test that stands in for `run` alone has one that answers at once. */
+    private val main: (Runnable) -> Unit = main ?: if (run != null) Runnable::run else ({ task -> android.os.Handler(android.os.Looper.getMainLooper()).post(task) })
     private lateinit var record: CarRecord
     private var beat: ScheduledFuture<*>? = null
 
@@ -62,7 +64,11 @@ internal class CarLog(
     }
 
     /** `notAnswering`: when Android ended the app for not answering ([endedForNotAnswering]). */
-    fun processBegan(startedSince: Long, notAnswering: () -> List<Long> = { emptyList() }) = change { processBegan(startedSince) }
+    fun processBegan(startedSince: Long, notAnswering: () -> List<Long> = { emptyList() }) = change {
+        processBegan(startedSince)
+        val times = try { notAnswering() } catch (_: RuntimeException) { emptyList() }
+        endedForNotAnswering(times)
+    }
     fun cause(by: String) = change { cause(by) }
     fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean) = change { client(pkg, outcome, car, refused) }
     fun clientGone(pkg: String, car: Boolean, legacyTransport: Boolean = false) = change { clientGone(pkg, car, legacyTransport) }
@@ -80,15 +86,30 @@ internal class CarLog(
     fun car(connected: Boolean) = post {
         val changed = try { record.car(connected) } catch (_: RuntimeException) { false }
         if (changed) save()
-        if (connected && beat == null) beat = every(CarRecord.TICK_MS, Runnable { change { tick() } })
+        if (connected && beat == null) {
+            beat = every(CarRecord.TICK_MS, Runnable { tick() })
+            askMain()
+        }
         if (!connected) {
             beat?.cancel(false)
             beat = null
         }
     }
 
-    /** The beat, by hand (for the tests). */
-    fun tick() = change { tick() }
+    /** The beat (the tests call it by hand). */
+    fun tick() = post {
+        if (record.tick()) save()
+        askMain()
+    }
+
+    /**
+     * Asks the main thread for a sign of life; the next beat says so if none has come. A car's
+     * questions are answered on the main thread, so with that one frozen the record would
+     * otherwise only show a car that asks nothing. On the record's own thread, which never waits.
+     */
+    private fun askMain() {
+        if (record.askMain()) main(Runnable { change { mainAnswered() } })
+    }
 
     /** The export's section, read on the record's own thread. */
     fun section(): String {
@@ -106,7 +127,11 @@ internal class CarLog(
 }
 
 /** When Android ended the app because it did not answer: the times it still remembers. */
-internal fun endedForNotAnswering(context: android.content.Context): List<Long> = emptyList()
+internal fun endedForNotAnswering(context: android.content.Context): List<Long> =
+    context.getSystemService(android.app.ActivityManager::class.java)
+        .getHistoricalProcessExitReasons(null, 0, 0)
+        .filter { it.reason == android.app.ApplicationExitInfo.REASON_ANR }
+        .map { it.timestamp }
 
 /** Words for the car record. */
 internal object CarRecordWords {

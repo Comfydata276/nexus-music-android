@@ -863,7 +863,7 @@ class Graph(
 
     init {
         quietMedia3(BuildConfig.DEBUG)
-        carLog.processBegan(android.os.Process.getStartElapsedRealtime())
+        carLog.processBegan(android.os.Process.getStartElapsedRealtime()) { org.medianexus.music.playback.endedForNotAnswering(context) }
         DebugHosts.load(context)
         car.listen(context)
         scope.launch { car.state.collect { if (it.changes > 0) carLog.car(it.connected) } }
