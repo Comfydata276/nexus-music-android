@@ -219,6 +219,10 @@ class PlaybackService : MediaLibraryService() {
     private val plays = PlayReporter(nowPlaying = ::reportNowPlaying, played = ::counted, started = ::recordStarted)
     private var failures = 0
 
+    /** The player's error that ended in "That isn't downloaded…": what stays on the screen says
+     *  that, and not that it reconnects (see [passOverOutOfReach]). */
+    private var stoppedFor: PlaybackException? = null
+
     /** The songs passed over, with no server, since something last played (see
      *  [passOverToThePhone]). */
     private val passing = Recovery.PassingOver()
@@ -561,8 +565,15 @@ class PlaybackService : MediaLibraryService() {
         scope.launch { graph.settings.state.collect { sound.update(it, player.queue.shuffle) } }
         main.postDelayed(ticker, TICK_MILLIS)
         // The server found to be out of reach, with a song chosen that isn't on the phone:
-        // passed over then, not after the stream's own tries have run their course.
-        scope.launch { graph.watch.state.map { it.unreachable && it.sure && !it.manual }.distinctUntilChanged().collect { if (it) passOverOutOfReach() } }
+        // passed over then, not after the stream's own tries have run their course. (Asked
+        // again when an answer that was only late has failed to come: see Reach.late. Not once
+        // the player has been stopped: Media3's Stop leaves it meaning to play.)
+        scope.launch {
+            graph.watch.state.map { if (it.unreachable && it.sure && !it.manual) it.late else null }.distinctUntilChanged().collect {
+                val stopped = exo.playbackState == Player.STATE_IDLE && exo.playerError == null
+                if (it != null && !stopped) passOverOutOfReach()
+            }
+        }
         // Fetching ahead stops the moment offline mode goes on, or the server is gone.
         scope.launch { graph.watch.state.map { it.offline }.distinctUntilChanged().collect { aheadNow() } }
         scope.launch { graph.settings.state.map { it.cacheAhead to it.cacheLimitMb }.distinctUntilChanged().collect { aheadNow() } }
@@ -2635,6 +2646,10 @@ class PlaybackService : MediaLibraryService() {
                     if (call) waitForCall() else cannotStart("Android would not give it the sound")
                 }
             }
+            // Play on a queue laid paused, with no network on the phone: there is nothing to wait
+            // for. (With a network, the server that was out of reach may be back: it has just been
+            // asked, and the song is tried.)
+            if (playWhenReady && !graph.network.state.value.connected) passOverOutOfReach()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -2662,10 +2677,14 @@ class PlaybackService : MediaLibraryService() {
                 // An internet radio station is somewhere else on the internet, not the music
                 // server: joined again a few times (see QueuePlayer.rejoinStation), then
                 // passed over, as Windows does. Nothing is asked of the server about it.
-                // Offline (switched on while it played): not joined again. Paused (by the person
+                // Offline (switched on while it played): not joined again; but it is while the
+                // server's first answer is only late (see Reach.late). Paused (by the person
                 // or the sleep timer) before the failure arrived: left as it is, nothing joined
                 // again or passed over; Play tries it afresh.
-                song.radioUrl.isNotEmpty() -> if (exo.playWhenReady && (graph.watch.offline || !player.rejoinStation())) passOver()
+                song.radioUrl.isNotEmpty() -> {
+                    val offline = graph.watch.state.value.let { it.offline && !it.late }
+                    if (exo.playWhenReady && (offline || !player.rejoinStation())) passOver()
+                }
                 // The copy the song was playing from has gone (its download removed or
                 // replaced), or a download has arrived while its stream failed: made ready
                 // again from where it is, by time, on whatever is best now. Nothing failed.
@@ -2737,7 +2756,7 @@ class PlaybackService : MediaLibraryService() {
                 offline(error) -> passOverToThePhone()
                 // Chosen with the server known to be out of reach, and not on the phone:
                 // the next that is, at once, with a line saying so. Not "Reconnecting…".
-                network(error) && passOverOutOfReach() -> Unit
+                network(error) && passOverOutOfReach(failed = true) -> Unit
                 network(error) -> {
                     // Is the server there at all? (Windows asks it, as here: a ping.) Out of
                     // reach, the app is offline until it is back: what plays, plays from the
@@ -2914,9 +2933,13 @@ class PlaybackService : MediaLibraryService() {
      * the next in the queue that can be played is started at once, and a short line says
      * why; with none, the player stops where it is and says that. Returns whether it did
      * either. Asked when the server is found to be out of reach, when the player comes to
-     * another song, and when a stream fails.
+     * another song, and when a stream fails (`failed`).
+     *
+     * **Not stopped while the server's first answer is only late** ([Reach.late]) and the
+     * stream hasn't failed: on a slow connection both come a moment after the look at the
+     * server was given up, and a player stopped by then stayed so.
      */
-    private fun passOverOutOfReach(): Boolean {
+    private fun passOverOutOfReach(failed: Boolean = false): Boolean {
         val era = era ?: return false
         val reach = graph.watch.state.value
         val song = player.queue.current() ?: return false
@@ -2924,6 +2947,7 @@ class PlaybackService : MediaLibraryService() {
         val onPhone = song.radioUrl.isEmpty() && era.account.availability.plays(song)
         if (!Recovery.passesOverOutOfReach(known, onPhone, heard = heardUid == player.queue.currentUid(), meansToPlay = exo.playWhenReady)) return false
         val next = nextOnThePhone()
+        if (next == null && reach.late && !failed) return false
         stopWaiting()
         if (next == null) {
             // Nothing further on is on the phone: stopped here, and said (not left trying).
@@ -2931,6 +2955,9 @@ class PlaybackService : MediaLibraryService() {
             exo.pause()
             exo.stop()
             linkSide?.soundFailed()
+            // (An error the player had stays with it.)
+            stoppedFor = exo.playerError
+            player.refresh()
             say(getString(R.string.cant_play_offline))
             return true
         }
@@ -3047,7 +3074,7 @@ class PlaybackService : MediaLibraryService() {
         // for it to come back would be waiting for ever. Say what will put it right.
         // The player's own error is not passed on as the cause: a playback error goes to
         // every app with a controller, cause and all.
-        offline(error) -> PlaybackException(getString(R.string.cant_play_offline), null, error.errorCode)
+        offline(error) || error === stoppedFor -> PlaybackException(getString(R.string.cant_play_offline), null, error.errorCode)
         (error.cause as? StreamFailure)?.signIn == true -> PlaybackException(carSignInLine(), null, error.errorCode, openAppButton())
         // A station given up on after its rejoins: as a song that can't be played.
         song?.radioUrl?.isNotEmpty() == true && player.stationGaveUp() -> PlaybackException(getString(R.string.couldnt_play_song), null, error.errorCode)

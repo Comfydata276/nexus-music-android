@@ -22,6 +22,10 @@ data class Reach(
      *  first, and nothing waits on the server that has an answer here (the car, started
      *  cold in a dead spot, must not sit waiting to find out there is no signal). */
     val sure: Boolean = true,
+    /** Out of reach only because the first look at the server was given up (a slow first
+     *  connection): its answer may still come. Until it has, or has failed, a song asked for
+     *  that has nothing on the phone to give way to is left to its own tries. */
+    val late: Boolean = false,
 ) {
     /** Nothing should be expected of the server (Windows' `is_offline`). */
     val offline: Boolean get() = manual || unreachable
@@ -203,7 +207,7 @@ class ServerWatch(
 
     /** The phone has lost its network: the server is out of reach until it answers. */
     fun noNetwork() = synchronized(lock) {
-        if (!now.value.manual && !now.value.unreachable) gone()
+        if (!now.value.manual && (!now.value.unreachable || now.value.late)) gone()
     }
 
     /**
@@ -220,13 +224,13 @@ class ServerWatch(
             if (was.manual == on) return
             if (on) {
                 switchedOff = false; owed = false
-                now.value = was.copy(manual = true)
+                now.value = was.copy(manual = true, late = false)
                 return
             }
             // (Its first answer after this is no return worth announcing: see [answered].)
             switchedOff = true
             goneAt = pollNow()
-            now.value = was.copy(manual = false, unreachable = true, sure = false)
+            now.value = was.copy(manual = false, unreachable = true, sure = false, late = false)
         }
         ask(first = true, afresh = true)
     }
@@ -268,7 +272,7 @@ class ServerWatch(
             asking?.cancel()
             asking = null
             assumed = false; owed = false
-            now.value = now.value.copy(unreachable = false, sure = true)
+            now.value = now.value.copy(unreachable = false, sure = true, late = false)
         }
     }
 
@@ -303,7 +307,7 @@ class ServerWatch(
                 // phone and keep asking.
                 Heard.GONE -> {
                     switchedOff = false
-                    gone()
+                    gone(late = error === TOO_SLOW)
                     null
                 }
             }
@@ -339,7 +343,8 @@ class ServerWatch(
             throw e
         }
         if (inTime) return reply.await()
-        scope.launch { if (reply.await() == null) lateAnswer(asked) }
+        // (A refusal of the login is the server's answer too: see [heard].)
+        scope.launch { if (reply.await().let { it == null || it.signInRefused }) lateAnswer(asked) else noAnswer(asked) }
         return TOO_SLOW
     }
 
@@ -349,6 +354,11 @@ class ServerWatch(
     private fun lateAnswer(asked: Long) {
         if (generation.get() != asked) return
         if (now.value.unreachable && !now.value.manual && wanted()) ask(afresh = true)
+    }
+
+    /** That ask has failed after all: nothing more is to come of it. */
+    private fun noAnswer(asked: Long) = synchronized(lock) {
+        if (generation.get() == asked && now.value.late) now.value = now.value.copy(late = false)
     }
 
     /** The server answered a ping: back, if it was out of reach; caught up with, if offline
@@ -365,10 +375,10 @@ class ServerWatch(
     }
 
     /** Under [lock]. */
-    private fun gone() {
+    private fun gone(late: Boolean = false) {
         if (now.value.manual) return
         if (!now.value.unreachable) goneAt = pollNow()
-        now.value = now.value.copy(unreachable = true, sure = true)
+        now.value = now.value.copy(unreachable = true, sure = true, late = late)
         if (loop?.isActive == true) return
         loop = scope.launch {
             while (true) {
@@ -389,7 +399,7 @@ class ServerWatch(
     private fun back(quiet: Boolean): (() -> Unit)? {
         val was = now.value
         if (!was.unreachable) return null
-        now.value = was.copy(unreachable = false, sure = true)
+        now.value = was.copy(unreachable = false, sure = true, late = false)
         loop?.cancel()
         loop = null
         // Taken to be out of reach only because the phone had no network when the app

@@ -1,6 +1,7 @@
 package org.medianexus.music.playback
 
 import android.app.Application
+import android.os.Looper
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -9,8 +10,10 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import org.medianexus.music.Reach
 import org.medianexus.music.graph
 import org.medianexus.music.signIn
+import org.robolectric.Shadows.shadowOf
 
 /**
  * A music server for the tests that run the playback service whole: it answers like
@@ -51,6 +54,10 @@ class StandInServer {
     @Volatile var secondPingUnanswered = false
     private val pingHeld = java.util.concurrent.CountDownLatch(1)
 
+    /** Set, every ping from the second on waits until it is let go (a minute at most): the app's
+     *  first look at the server, on a slow first connection, and any it takes meanwhile. */
+    @Volatile var holdSecondPing: java.util.concurrent.CountDownLatch? = null
+
     fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -60,6 +67,7 @@ class StandInServer {
                 holdOnce.remove(named)?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 if (named == "ping" && secondPingAfterMillis > 0 && asked.count { it == "ping" } == 2) Thread.sleep(secondPingAfterMillis)
                 if (named == "ping" && secondPingUnanswered && asked.count { it == "ping" } == 2) pingHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
+                if (named == "ping" && asked.count { it == "ping" } >= 2) holdSecondPing?.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 if (endpoint == "stream" && holdStreams) streamsHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 val refusal = refuses[endpoint]
                 val body = if (refusal != null) {
@@ -104,5 +112,21 @@ class StandInServer {
             }
         }
         checkNotNull(account) { "timed out waiting for $waitingFor" }
+    }
+
+    /**
+     * Waits until the app has heard that this server is there, and has no look at it under way.
+     * It gives its first look a few seconds of this machine's time (not of the clock a test
+     * moves on), and with no answer by then takes the server to be out of reach until it answers:
+     * a test about a server that is there begins after this, or how fast the machine is decides.
+     */
+    fun heard(app: Application) {
+        val watch = app.graph.watch
+        val limit = System.nanoTime() + 60_000_000_000L
+        while (watch.lastAskForTests()?.isCompleted != true || watch.state.value != Reach()) {
+            shadowOf(Looper.getMainLooper()).idle()
+            check(System.nanoTime() < limit) { "the app has not heard from the server within a minute (${watch.state.value}, asked $asked)" }
+            Thread.sleep(5)
+        }
     }
 }

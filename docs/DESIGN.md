@@ -800,9 +800,12 @@ Google draws the car's screen. We supply lists, artwork, what's playing and a fe
   - **A song that isn't on the phone, at the cursor when the server is known to be out of
     reach and not yet heard, is passed over at once** for the next in the queue that can be
     played, with a line saying so ("Can't reach your server: skipped to a song on this
-    phone"); with none, the player stops where it is and says that
+    phone"); with none, the player stops where it is and says that. Not while the first
+    check, given up after its four seconds, may still be answered (`Reach.late`, a slow
+    connection): then the song's own tries decide
     (`PlaybackService.passOverOutOfReach`, asked when the check fails, when the player comes
-    to such a song, and when its stream fails). **"The next" is the next in the order the
+    to such a song, when Play is pressed with no network on the phone, and when its stream
+    fails). **"The next" is the next in the order the
     queue will play** (`Recovery.nextThatPlays`, asked of the queue itself): on through the
     playing order, which is the shuffled order when shuffle is on, through all of the queue
     and not only the part of it the player holds, and round from the end to the top when
