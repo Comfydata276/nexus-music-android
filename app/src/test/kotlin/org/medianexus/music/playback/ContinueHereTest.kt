@@ -11,6 +11,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +30,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 /**
  * Another device's queue put in the player (M5a fixes, B2): the playback service's side of
@@ -451,6 +454,29 @@ class ContinueHereTest {
         settle()
         assertEquals("pc1", inside.player.queue.current()?.id)
         assertTrue(inside.exo.playWhenReady)
+    }
+
+    @Test
+    fun continueHereByWayOfTheNexusServerIsToldToLinkingAsThePersonsPress() {
+        // Nothing is played here first: the first start since the app was opened, with no
+        // press before it that could be taken for this one's.
+        assertTrue(inside.player.queue.isEmpty)
+        val side = checkNotNull(ReflectionHelpers.getField<LinkSide?>(service, "linkSide")) { "the service has no side to linking" }
+        // (Linking's own turns take what the service reports, on this thread. From here on
+        // only this test does.)
+        app.graph.phoneLink!!.detach(side)
+        side.takeEvents()
+        assertTrue(wait { here().pickUpSharing(theirs(), 1, 30_000, "From another device", 0, Choices.take(), { true }) {} })
+        settle()
+        assertEquals("pc1", inside.player.queue.current()?.id)
+        assertTrue(inside.exo.playWhenReady)
+        // A press, and then the start it made: linking times a start from its press.
+        val told = side.takeEvents()
+        assertEquals("$told", listOf("press", "went"), told.take(2).flatMap { it.keys })
+        val went = told[1].getValue("went").jsonObject
+        assertEquals("true", went.getValue("going").jsonPrimitive.content)
+        assertEquals("true", went.getValue("new_queue").jsonPrimitive.content)
+        assertEquals("false", went.getValue("by_core").jsonPrimitive.content)
     }
 
     @Test
