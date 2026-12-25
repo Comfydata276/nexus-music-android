@@ -317,6 +317,77 @@ class StartingTest {
         }
     }
 
+    // ---- The server's first answer, late ----
+
+    /** The song is being asked for: the player has been made ready again. */
+    private fun askedFor() = inside.exo.playbackState != Player.STATE_IDLE
+
+    /** Runs the main thread for up to `seconds` of real time, until `so`. */
+    private fun within(seconds: Int, so: () -> Boolean): Boolean {
+        val until = System.nanoTime() + seconds * 1_000_000_000L
+        while (System.nanoTime() < until) {
+            settle()
+            if (so()) return true
+            Thread.sleep(10)
+        }
+        return so()
+    }
+
+    private fun current() = inside.player.queue.current()?.id
+
+    /** A song asked for on a slow first connection (a car, started where the signal is poor):
+     *  the app's first look at the server is still out after the four seconds it is given.
+     *  Nothing of the queue is on the phone. What comes of it is `then`'s. */
+    private fun playedWhileTheFirstLookIsOut(then: (StandInServer, java.util.concurrent.CountDownLatch) -> Unit) {
+        val server = StandInServer()
+        val answer = java.util.concurrent.CountDownLatch(1)
+        try {
+            server.start()
+            server.holdStreams = true
+            server.holdSecondPing = answer
+            server.signIn(app)
+            assertTrue("the first look is out", within(60) { server.asked.count { it == "ping" } >= 2 })
+            inside.player.play(songs(3), 0, "A list")
+            settle()
+            assertTrue("asked for", askedFor())
+            // (It is given up by this machine's time, not by the clock a test moves on.)
+            assertTrue("given up", within(60) { app.graph.watch.state.value.let { it.sure && it.unreachable } })
+            settle()
+            then(server, answer)
+        } finally {
+            answer.countDown()
+            server.stop()
+        }
+    }
+
+    /** It was paused and stopped there, with "That isn't downloaded, so it can't play while you're
+     *  offline"; the server answered a moment later, and nothing started. */
+    @Test
+    fun aSongAskedForWhileTheServersFirstAnswerIsLateIsNotStopped() = playedWhileTheFirstLookIsOut { _, answer ->
+        assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
+        answer.countDown()
+        assertTrue("the late answer is the server there", within(60) { app.graph.watch.state.value == org.medianexus.music.Reach() })
+        assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
+        assertEquals("s0", current())
+    }
+
+    /** No answer after all: then it does stop, and says why, as with a server known to be gone. */
+    @Test
+    fun aSongAskedForWhenTheServersFirstAnswerNeverComesIsStoppedAndSaid() = playedWhileTheFirstLookIsOut { server, answer ->
+        server.refuses["ping"] = "busy"
+        answer.countDown()
+        assertTrue("still tried", within(60) { !inside.exo.playWhenReady && !askedFor() })
+        assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
+        assertEquals("s0", current())
+    }
+
+    /** With no network at all there is nothing to wait for: stopped at once, as ever. */
+    @Test
+    fun aSongAskedForWithNoNetworkIsStoppedAtOnce() = playedWhileTheFirstLookIsOut { _, _ ->
+        app.graph.watch.noNetwork()
+        assertTrue("still tried", within(60) { !inside.exo.playWhenReady && !askedFor() })
+    }
+
     @Test
     fun mediaThreeIsNotTakenToHoldTheForegroundUnlessAndroidSaysTheServiceIsInIt() {
         inside.player.play(songs(3), 0, "A list", playNow = false)

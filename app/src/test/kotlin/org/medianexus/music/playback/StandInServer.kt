@@ -51,6 +51,10 @@ class StandInServer {
     @Volatile var secondPingUnanswered = false
     private val pingHeld = java.util.concurrent.CountDownLatch(1)
 
+    /** Set, every ping from the second on waits until it is let go (a minute at most): the app's
+     *  first look at the server, on a slow first connection, and any it takes meanwhile. */
+    @Volatile var holdSecondPing: java.util.concurrent.CountDownLatch? = null
+
     fun start() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -60,6 +64,7 @@ class StandInServer {
                 holdOnce.remove(named)?.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 if (named == "ping" && secondPingAfterMillis > 0 && asked.count { it == "ping" } == 2) Thread.sleep(secondPingAfterMillis)
                 if (named == "ping" && secondPingUnanswered && asked.count { it == "ping" } == 2) pingHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
+                if (named == "ping" && asked.count { it == "ping" } >= 2) holdSecondPing?.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 if (endpoint == "stream" && holdStreams) streamsHeld.await(60, java.util.concurrent.TimeUnit.SECONDS)
                 val refusal = refuses[endpoint]
                 val body = if (refusal != null) {
