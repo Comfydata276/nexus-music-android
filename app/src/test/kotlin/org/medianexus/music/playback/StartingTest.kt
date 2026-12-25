@@ -417,6 +417,7 @@ class StartingTest {
             inside.player.play()
             settle()
             assertTrue("still tried: ${noted().takeLast(4)}", !inside.exo.playWhenReady && !askedFor())
+            assertEquals("and it goes on saying why", app.getString(R.string.cant_play_offline), inside.player.playerError?.message)
             assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
             assertEquals(laid[0].id, current())
         } finally {
