@@ -343,7 +343,8 @@ class ServerWatch(
             throw e
         }
         if (inTime) return reply.await()
-        scope.launch { if (reply.await() == null) lateAnswer(asked) else noAnswer(asked) }
+        // (A refusal of the login is the server's answer too: see [heard].)
+        scope.launch { if (reply.await().let { it == null || it.signInRefused }) lateAnswer(asked) else noAnswer(asked) }
         return TOO_SLOW
     }
 
