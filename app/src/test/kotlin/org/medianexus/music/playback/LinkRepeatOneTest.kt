@@ -87,23 +87,28 @@ class LinkRepeatOneTest {
         plays("round 1")
     }
 
-    /** The renderer has read the stream to its end and goes on into another: the output reaches it. */
+    /** The renderer has read the stream to its end and goes on into another, while the output still
+     *  plays the last of this one, and is read there: what sounds after the join is known from that. */
     private fun joins() {
-        round++
-        val start = START + round * LENGTH_US
+        val start = START + (round + 1) * LENGTH_US
         clock.read(false, start)
         sink.setOutputStreamOffsetUs(start)
+        plays("the last of round ${round + 1}", LENGTH_US / 1000 - LAST_MS)
+        round++
     }
 
     /** The whole of the stream that begins now, read four times a second as the service reads it. */
     private fun plays(what: String) {
-        for (ms in STEP_MS..LENGTH_US / 1000 - STEP_MS step STEP_MS) {
-            sinkUs = START + round * LENGTH_US + ms * 1000
-            sink.getCurrentPositionUs(false)
-            idle(STEP_MS)
-            val sound = side.capture().wire()["sound"]?.jsonObject
-            assertEquals("$what, at $ms ms", "playing" to ms, sound?.status() to sound?.place())
-        }
+        for (ms in STEP_MS..LENGTH_US / 1000 - STEP_MS step STEP_MS) plays(what, ms)
+    }
+
+    /** The output at one place in the stream it plays: the song is playing, there. */
+    private fun plays(what: String, ms: Long) {
+        sinkUs = START + round * LENGTH_US + ms * 1000
+        sink.getCurrentPositionUs(false)
+        idle(STEP_MS)
+        val sound = side.capture().wire()["sound"]?.jsonObject
+        assertEquals("$what, at $ms ms", "playing" to ms, sound?.status() to sound?.place())
     }
 
     private fun JsonObject.status() = this["status"]?.jsonPrimitive?.content
@@ -144,5 +149,7 @@ class LinkRepeatOneTest {
         const val START = 1_000_000_000_000L
         const val LENGTH_US = 6_000_000L
         const val STEP_MS = 250L
+        /** How long before a stream's end its last moment is read. */
+        const val LAST_MS = 125L
     }
 }
