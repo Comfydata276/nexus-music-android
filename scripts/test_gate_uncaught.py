@@ -313,7 +313,7 @@ esac
         git.chmod(0o755)
         env = dict(HOME=str(home), PATH=f"{self.home}:/usr/bin:/bin",
                    RELEASE_REMOTE="/local", RELEASE_STAND_IN="http://127.0.0.1:1")
-        result = subprocess.run([release, "--dry-run", "1.2.3", notes],
+        result = subprocess.run([release, "--dry-run", "0.2.3", notes],
                                 capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 1)
         self.assertIn("says FAIL", result.stderr)
