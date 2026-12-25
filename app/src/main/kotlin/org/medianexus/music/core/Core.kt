@@ -71,7 +71,7 @@ object Core {
      */
     private fun load() {
         if (ready) return
-        if (onMainThread() && !loading) throw CoreException("The shared library was asked for on the main thread before it had been loaded.")
+        if (onMainThread() && notBegun({ loading }, { ready })) throw CoreException("The shared library was asked for on the main thread before it had been loaded.")
         synchronized(loadLock) {
             if (ready) return
             if (onMainThread()) throw CoreException("The shared library was asked for on the main thread before it had been loaded.")
@@ -92,6 +92,10 @@ object Core {
             }
         }
     }
+
+    /** Whether no load has begun. In this order: one that ends between the two questions has set
+     *  `ready` before it takes `loading` back, and is not to be taken for one that never began. */
+    internal inline fun notBegun(loading: () -> Boolean, ready: () -> Boolean): Boolean = !loading() && !ready()
 
     private const val LIBRARY = "nexus_core_android"
 
