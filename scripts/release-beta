@@ -3,15 +3,17 @@
 # of this repository. Phones on the Beta update channel update to it by themselves (update/);
 # phones on Stable never see it. It never makes a full release.
 #
-#   scripts/release-beta [--dry-run] [--one-host] <version> <file with release notes>
+#   scripts/release-beta [--dry-run] --one-host|--linking-off <version> <file with release notes>
 #
 #   <version>   three plain numbers, each below 1000 (0.9.1), above every version published
 #               so far (releases and betas alike); its versionCode is made from it
 #               (app/build.gradle.kts), so the app and Android compare it the same way.
 #   --dry-run   makes every check that needs no build, says what it would build and publish,
 #               and stops.
-#   --one-host  builds with one-host linking ON. Without it linking stays OFF. Give each
-#               option at most once, before the version and notes file.
+#   --one-host | --linking-off
+#               whether one-host linking is ON in this build. One of the two is always said: a
+#               forgotten word would take linking away from every phone on Beta.
+#               Give each option once, before the version and notes file.
 #
 # Commit and push this branch first: the beta is built in its own checkout of the pushed commit
 # (build/release-beta-checkout, kept between runs), never from files that may be edited. It is
@@ -40,13 +42,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 fail() { echo "release-beta: $*" >&2; exit 1; }
-usage="scripts/release-beta [--dry-run] [--one-host] <version> <notes file>"
+usage="scripts/release-beta [--dry-run] --one-host|--linking-off <version> <notes file>"
 dry=""
-one_host=false
+linking=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) [ -z "$dry" ] || fail "--dry-run given twice. Usage: $usage"; dry=1 ;;
-    --one-host) [ "$one_host" = false ] || fail "--one-host given twice. Usage: $usage"; one_host=true ;;
+    --one-host|--linking-off) [ -z "$linking" ] || fail "Give --one-host or --linking-off, one of them and once. Usage: $usage"; linking="$1" ;;
     -*) fail "Unknown option $1. Usage: $usage" ;;
     *) break ;;
   esac
@@ -55,9 +57,10 @@ done
 [ $# -eq 2 ] || fail "Usage: $usage"
 version="$1"
 notes="$2"
-case "$notes" in --dry-run|--one-host) fail "Give the version and the notes file after the options. Usage: $usage" ;; esac
+case "$notes" in --dry-run|--one-host|--linking-off) fail "Give the version and the notes file after the options. Usage: $usage" ;; esac
+one_host=false
 kind=OFF
-if [ "$one_host" = true ]; then kind=ON; fi
+if [ "$linking" = --one-host ]; then one_host=true; kind=ON; fi
 [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] \
   || fail "The version ($version) isn't three plain numbers each below 1000, so the updater would pass it over."
 code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} ))
@@ -130,6 +133,10 @@ for property in nexusOneHost nexusUpdater nexusChannel nexusMinifiedDebug nexusJ
   env | grep -q "^ORG_GRADLE_PROJECT_$property=" && fail "ORG_GRADLE_PROJECT_$property is set in the environment; unset it."
 done
 [ -z "${NEXUS_CORE_LOCAL:-}" ] || fail "NEXUS_CORE_LOCAL is set: a beta is built from the core at its pinned commit. Unset it."
+
+# What only the caller knows, asked for after all that this checkout says, and before the first
+# question to GitHub.
+[ -n "$linking" ] || fail "Say --one-host or --linking-off: whether this beta has one-host linking. With it off, phones on Beta that have linking lose it. Usage: $usage. Nothing was built or published."
 
 # The branch itself (refs/heads/), never a tag of the same name.
 heads="$(git ls-remote "$remote" "refs/heads/$branch")" || fail "Couldn't ask $remote for its branches. Nothing was published."

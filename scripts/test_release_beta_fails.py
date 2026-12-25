@@ -74,13 +74,13 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_the_build(self):
         # (As on 25 Dec 2026: Gradle's daemon stopped, and Gradle ended with 1.)
-        self.failed(self.release('case "$*" in *assembleRelease*) echo "FAILURE: Build failed" >&2; exit 1 ;; esac'), "The build or its tests failed")
+        self.failed(self.release('case "$*" in *assembleRelease*) echo "FAILURE: Build failed" >&2; exit 1 ;; esac', "--linking-off"), "The build or its tests failed")
 
     def test_the_build_with_linking_on(self):
         self.failed(self.release('case "$*" in *assembleRelease*) exit 1 ;; esac', "--one-host"), "The build or its tests failed")
 
     def test_the_debug_tests_before_it(self):
-        for options in ((), ("--one-host",)):
+        for options in (("--linking-off",), ("--one-host",)):
             with self.subTest(options=options):
                 r, runs = self.steps(*options, build='case "$*" in *testDebugUnitTest*) exit 1 ;; esac')
                 self.failed(r, "The debug tests failed")
@@ -106,7 +106,7 @@ class ABuildThatFails(unittest.TestCase):
     def test_the_debug_builds_work_comes_first_and_the_releases_has_a_gradle_of_its_own(self):
         # Lint and R8 in one Gradle filled its heap, and the debug and the release app at once the
         # Kotlin compiler's (25 Dec 2026).
-        for options, linking in (((), []), (("--one-host",), ["-PnexusOneHost=true"])):
+        for options, linking in ((("--linking-off",), []), (("--one-host",), ["-PnexusOneHost=true"])):
             with self.subTest(options=options):
                 _, runs = self.steps(*options)
                 checks, build = runs[-2:]
@@ -122,13 +122,13 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_after_a_full_gate_the_debug_tests_are_not_run_again(self):
         # As every morning's release is made.
-        for options in ((), ("--one-host",)):
+        for options in (("--linking-off",), ("--one-host",)):
             with self.subTest(options=options):
                 _, runs = self.steps(*options, receipt=True)
                 self.assertEqual([[":app:lintDebug"], [":app:testReleaseUnitTest", ":app:assembleRelease"]],
                                  [[task for task in run if task.startswith(":")] for run in runs])
                 for run in runs:
-                    self.assertEqual(bool(options), "-PnexusOneHost=true" in run)
+                    self.assertEqual("--one-host" in options, "-PnexusOneHost=true" in run)
             self.again()
 
     def test_a_run_that_does_not_say_whether_linking_is_on(self):
@@ -151,20 +151,20 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_the_builds_container_has_the_gates_memory(self):
         said = self.home / "memory"
-        self.release(f'echo "$NEXUS_MEMORY" >> {said}')
+        self.release(f'echo "$NEXUS_MEMORY" >> {said}', "--linking-off")
         self.assertEqual({"8g"}, set(said.read_text().split()))
 
     def test_a_github_that_cannot_be_asked_for_the_tag(self):
         self.put(self.bin / "git", f'case "$*" in "ls-remote "*" refs/tags/v{VERSION}") exit 128 ;; esac; exec /usr/bin/git "$@"')
         asked = self.home / "asked"
-        r = self.release(f'echo "$*" >> {asked}')
+        r = self.release(f'echo "$*" >> {asked}', "--linking-off")
         self.failed(r, "for its tags")
         self.assertFalse(asked.exists(), "nothing is built")
 
     def test_a_release_test_that_fails_beside_the_shrunk_build(self):
         # The build itself may have ended well by then, its file ready to publish.
         leaves = "mkdir -p app/build/outputs/apk/release; echo a build > app/build/outputs/apk/release/app-release.apk"
-        for options in ((), ("--one-host",)):
+        for options in (("--linking-off",), ("--one-host",)):
             with self.subTest(options=options):
                 r, runs = self.steps(*options, build=f'case "$*" in *testReleaseUnitTest*) {leaves}; exit 1 ;; esac')
                 self.failed(r, "The build or its tests failed")
@@ -181,13 +181,13 @@ class ABuildThatFails(unittest.TestCase):
         self.assertFalse([run for run in runs if ":app:assembleRelease" in run], "nothing is built after it")
 
     def test_a_build_that_is_killed(self):
-        self.failed(self.release('case "$*" in *assembleRelease*) kill -KILL $$ ;; esac'), "The build or its tests failed")
+        self.failed(self.release('case "$*" in *assembleRelease*) kill -KILL $$ ;; esac', "--linking-off"), "The build or its tests failed")
 
     def test_no_turn_on_the_machine(self):
-        self.failed(self.release("exit 0", turn="exit 75"), "No build turn was had")
+        self.failed(self.release("exit 0", "--linking-off", turn="exit 75"), "No build turn was had")
 
     def test_a_build_that_ends_well_and_leaves_nothing(self):
-        self.failed(self.release("exit 0"), "left no BuildConfig")
+        self.failed(self.release("exit 0", "--linking-off"), "left no BuildConfig")
 
 
 if __name__ == "__main__":
