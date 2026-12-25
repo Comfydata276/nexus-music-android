@@ -912,6 +912,14 @@ How it is built (M1a):
   app with a controller. So is a playback error: "Couldn't play this song", never its name. The phone's own Assistant reaches the same code through `VoiceActivity`.
 - **Buttons**: like, shuffle and repeat as Media3 command buttons (the notification shows the
   first two); shuffle and repeat are also the standard actions.
+- **The car record says when the app's main thread was frozen.** A car's questions are answered
+  on the main thread, and the sound comes from the player's own, so a frozen main thread looks
+  like a car that plays and shows no library. While the phone is in a car, the record's own
+  thread asks the main thread for a sign of life every ten seconds, and never waits for it; if
+  none has come by the next time, one line says so, and one more says when it answered again. A
+  phone that slept, or an app Android held back, is not called frozen. As the app starts, the
+  record notes each time Android ended it for not answering (`playback/CarRecord.kt`,
+  `playback/CarLog.kt`).
 
 ## Data kept on the phone
 

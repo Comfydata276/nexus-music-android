@@ -45,6 +45,8 @@ internal data class CarBook(
     val openedAt: Long? = null,
     /** The last moment the app was seen running during a car session. */
     val alive: Long? = null,
+    /** The last time Android ended the app for not answering, of those told here already. */
+    val notAnswering: Long? = null,
 )
 
 /**
@@ -83,6 +85,9 @@ internal class CarRecord(
     private val recentAsks = HashMap<String, Long>()
     private var askedInProcess = false
     private var proofTold = false
+    /** When (awake time) the main thread was asked for a sign of life it hasn't given yet. */
+    private var mainAsked: Long? = null
+    private var mainSilent = false
 
     init {
         // A session left open by a process that stopped during it: the app did not see its end.
@@ -276,6 +281,65 @@ internal class CarRecord(
         return true
     }
 
+    /** To be asked at each beat: whether to ask the main thread for a sign of life now. Not while
+     *  the last one is still to come: the time counts from the first that got no answer. */
+    fun askMain(): Boolean {
+        if (mainAsked != null) return false
+        mainAsked = awake()
+        return true
+    }
+
+    /** The main thread gave its sign of life. Said only if its silence was. */
+    fun mainAnswered(): Boolean {
+        val asked = mainAsked ?: return false
+        mainAsked = null
+        if (!mainSilent) return false
+        mainSilent = false
+        add("$MAIN_BACK ${span(awake() - asked)}", always = MAIN_BACK)
+        return true
+    }
+
+    /** At a beat: the main thread has not answered since the last one. A beat that came `late`
+     *  says nothing of it, as the whole app was not let run: the time counts anew. */
+    private fun mainCheck(late: Boolean): Boolean {
+        val asked = mainAsked ?: return false
+        if (mainSilent) return false
+        if (late) {
+            mainAsked = awake()
+            return false
+        }
+        val silent = awake() - asked
+        if (silent < TICK_MS - TICK_SLACK_MS) return false
+        mainSilent = true
+        add("$MAIN_SILENT ${span(silent)} (what a car asks waits for it)", always = MAIN_SILENT)
+        return true
+    }
+
+    /**
+     * Android ended the app at each of these `times` because it did not answer. Each is told
+     * once: in the car session it cut short, if the app was in one, or else with what happened
+     * outside a session.
+     */
+    fun endedForNotAnswering(times: List<Long>): Boolean {
+        val told = book.notAnswering
+        val fresh = times.filter { told == null || it > told }.sorted()
+        if (fresh.isEmpty()) return false
+        for (at in fresh) {
+            val event = CarEvent(at, "Android ended the app because it did not answer")
+            val index = book.sessions.indexOfLast { it.unseen && at >= it.began && at <= (it.ended ?: it.began) + UNSEEN_MS }
+            if (index >= 0) {
+                val session = book.sessions[index]
+                book = book.copy(sessions = book.sessions.toMutableList().also { it[index] = session.copy(events = session.events + event) })
+            } else {
+                val events = (book.outside + event).sortedBy { it.last }
+                val over = (events.size - OUTSIDE).coerceAtLeast(0)
+                book = book.copy(outside = events.drop(over), outsideDropped = book.outsideDropped + over)
+            }
+        }
+        book = book.copy(notAnswering = fresh.last())
+        return true
+    }
+
     /** Android put a new version of the app in place. */
     fun replaced(version: String): Boolean {
         val now = wall()
@@ -302,18 +366,18 @@ internal class CarRecord(
         var changed = false
         val nowSince = since()
         val nowAwake = awake()
+        val late = lastTick?.let { nowSince - it.first >= GAP_MS } == true
         lastTick?.let { (beforeSince, beforeAwake) ->
             val gap = nowSince - beforeSince
             if (gap >= GAP_MS) {
                 val awakeFor = nowAwake - beforeAwake
-                add(
-                    if (awakeFor >= GAP_MS - TICK_SLACK_MS) "the app did not run for ${span(gap)} while the phone was awake (Android froze or held it back)"
-                    else "the phone slept for about ${span(gap - awakeFor)}",
-                )
+                if (awakeFor >= GAP_MS - TICK_SLACK_MS) add("$HELD_BACK ${span(gap)} while the phone was awake (Android froze or held it back)", always = HELD_BACK)
+                else add("the phone slept for about ${span(gap - awakeFor)}")
                 changed = true
             }
         }
         lastTick = nowSince to nowAwake
+        if (mainCheck(late)) changed = true
         if (silenceCheck(ending = false)) changed = true
         val now = wall()
         book = book.copy(alive = now)
@@ -349,20 +413,28 @@ internal class CarRecord(
         book = book.copy(sessions = book.sessions.dropLast(1) + session)
     }
 
-    /** Adds `text` to the open session, or to the outside list; the same words again add to
-     *  the count of the line already there (unless `merge` is off). */
-    private fun add(text: String, merge: Boolean = true) {
+    /**
+     * Adds `text` to the open session, or to the outside list; the same words again add to
+     * the count of the line already there (unless `merge` is off).
+     *
+     * A session that is full only counts what comes after, but for a line that is never thrown
+     * away: `always` is how every line of its sort begins. The first [ALWAYS] of a sort have room
+     * of their own, and a later one adds to the count of the last of them.
+     */
+    private fun add(text: String, merge: Boolean = true, always: String? = null) {
         val line = text.take(MOST_CHARS)
         val now = wall()
         val current = open
         if (current != null) {
-            val index = if (merge) current.events.indexOfFirst { it.text == line } else -1
+            var index = if (merge) current.events.indexOfFirst { it.text == line } else -1
+            val ofItsSort = if (always == null) 0 else current.events.count { it.text.startsWith(always) }
+            if (index < 0 && always != null && current.events.size >= EVENTS && ofItsSort >= ALWAYS) index = current.events.indexOfLast { it.text.startsWith(always) }
             val events = current.events.toMutableList()
             var dropped = current.dropped
             if (index >= 0) {
                 val was = events[index]
                 events[index] = was.copy(count = was.count + 1, last = now)
-            } else if (events.size < EVENTS) {
+            } else if (events.size < EVENTS || always != null) {
                 events += CarEvent(now, line)
             } else {
                 dropped++
@@ -389,6 +461,11 @@ internal class CarRecord(
     companion object {
         const val SESSIONS = 24
         const val EVENTS = 40
+        /** The lines of one sort that a full session still has room for (see [add]). */
+        private const val ALWAYS = 8
+        private const val MAIN_SILENT = "the app's main thread did not answer for"
+        private const val MAIN_BACK = "the app's main thread answered again, after"
+        private const val HELD_BACK = "the app did not run for"
         const val OUTSIDE = 30
         const val FIRST_FOLDERS = 8
         const val GAVE_UP = "given up at the car's 7 s (shown as Tap to try again)"
@@ -400,6 +477,9 @@ internal class CarRecord(
         const val GAP_MS = 30_000L
         private const val TICK_SLACK_MS = 5_000L
         const val ALIVE_EVERY_MS = 30_000L
+        /** How long after the app was last seen alive in a session its end still belongs to it: a
+         *  save and a beat, and some room. */
+        const val UNSEEN_MS = 60_000L
 
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
 
