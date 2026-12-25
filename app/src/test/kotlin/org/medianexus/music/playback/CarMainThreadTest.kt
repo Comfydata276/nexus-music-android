@@ -103,6 +103,39 @@ class CarMainThreadTest {
         assertTrue(text(log()), text(log()).contains(SILENT))
     }
 
+    /** An ordinary drive with much browsing fills a session's lines; these are the ones it is all for. */
+    @Test
+    fun aFrozenMainThreadIsSaidInASessionThatIsFullToo() {
+        val log = log()
+        log.processBegan(since)
+        log.car(true)
+        repeat(CarRecord.EVENTS + 5) { log.client("made.up.app$it", "let in", car = false, refused = false) }
+        assertTrue("full", log.book().sessions.single().dropped > 0)
+        beat(log)
+        frozen = true
+        repeat(2) { beat(log) }
+        assertTrue(text(log), text(log).contains("the app's main thread did not answer for 10 s"))
+        thaw()
+        assertTrue(text(log), text(log).contains("the app's main thread answered again, after 10 s"))
+        pass(45_000)
+        log.tick()
+        assertTrue(text(log), text(log).contains("the app did not run for 45 s"))
+        // Again and again, each of another length: none is lost, and the lines have an end.
+        for (more in 1..12) {
+            beat(log)
+            frozen = true
+            beat(log)
+            pass(CarRecord.TICK_MS + more * 1_000)
+            log.tick()
+            thaw()
+        }
+        val events = log.book().sessions.single().events
+        assertEquals("every one counted", 13, events.filter { it.text.startsWith(SILENT) }.sumOf { it.count })
+        assertEquals("the lines of it", 8, events.count { it.text.startsWith(SILENT) })
+        assertTrue("${events.size}", events.size <= CarRecord.EVENTS + 3 * 8)
+        assertEquals("the latest is the last seen", events.filter { it.text.startsWith(SILENT) }.maxOf { it.last }, events.last { it.text.startsWith(SILENT) }.last)
+    }
+
     @Test
     fun aPhoneThatSleptOrAnAppHeldBackIsNotCalledFrozen() {
         val log = log()
