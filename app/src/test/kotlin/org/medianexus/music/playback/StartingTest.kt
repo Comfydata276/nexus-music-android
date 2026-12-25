@@ -388,6 +388,35 @@ class StartingTest {
         assertTrue("still tried", within(60) { !inside.exo.playWhenReady && !askedFor() })
     }
 
+    /** The song's own tries run out before the look's answer: that is its failure, however late the
+     *  answer is, and it is not waited for. */
+    @Test
+    fun aSongThatFailsWhileTheServersFirstAnswerIsLateIsStoppedAndSaid() = playedWhileTheFirstLookIsOut { _, _ ->
+        assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
+        inside.exo.stop()
+        inside.watcher.onPlayerError(androidx.media3.common.PlaybackException("gone", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        settle()
+        assertTrue("still tried: ${noted().takeLast(4)}", !inside.exo.playWhenReady && !askedFor())
+        assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
+        assertTrue("the answer is still out", app.graph.watch.state.value.late)
+    }
+
+    /** Stop (an assistant's, or a media key's) leaves the player meaning to play. When the look fails
+     *  after all, up to 45 seconds later, nothing is said to somebody who stopped it. */
+    @Test
+    fun aSongStoppedWhileTheServersFirstAnswerIsLateIsNotSpokenOfAfterwards() = playedWhileTheFirstLookIsOut { server, answer ->
+        inside.player.stop()
+        settle()
+        assertFalse("stopped", askedFor())
+        server.refuses["ping"] = "busy"
+        answer.countDown()
+        assertTrue("the look has failed", within(60) { app.graph.watch.state.value.let { it.unreachable && !it.late } })
+        settle()
+        assertFalse("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
+        assertFalse(askedFor())
+        assertEquals("s0", current())
+    }
+
     @Test
     fun mediaThreeIsNotTakenToHoldTheForegroundUnlessAndroidSaysTheServiceIsInIt() {
         inside.player.play(songs(3), 0, "A list", playNow = false)
