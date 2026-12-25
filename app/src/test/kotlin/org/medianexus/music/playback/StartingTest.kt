@@ -417,6 +417,7 @@ class StartingTest {
             inside.player.play()
             settle()
             assertTrue("still tried: ${noted().takeLast(4)}", !inside.exo.playWhenReady && !askedFor())
+            assertEquals("and it goes on saying why", app.getString(R.string.cant_play_offline), inside.player.playerError?.message)
             assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
             assertEquals(laid[0].id, current())
         } finally {
@@ -432,6 +433,64 @@ class StartingTest {
     @Test
     fun aStationLaidPausedAndThenPlayedWithNoNetworkIsStoppedAtOnce() = laidPausedAndThenPlayedWithNoNetwork {
         listOf(Song(id = "station", title = "A station", radioUrl = it.address + "stream"))
+    }
+
+    /** The words sent to a car are taken back by Media3 in the same millisecond, and Android may never
+     *  pass them on (seen in a walk: the car was told nothing). So the stopped player says it for as
+     *  long as it stands there, though no stream has failed; until Play is tried again, another song is
+     *  come to, or the server is back. */
+    @Test
+    fun aPlayerStoppedAtOnceForWantOfTheServerGoesOnSayingWhy() {
+        val server = StandInServer()
+        try {
+            server.start()
+            server.holdStreams = true
+            server.signIn(app)
+            server.heard(app)
+            settle()
+            val words = app.getString(R.string.cant_play_offline)
+            fun line() = inside.player.playerError?.message
+            val networks = app.getSystemService(ConnectivityManager::class.java)
+            val network = networks.activeNetwork!!
+            fun pressed() {
+                inside.exo.prepare()
+                inside.player.play()
+                settle()
+                assertTrue("still tried: ${noted().takeLast(4)}", !inside.exo.playWhenReady && !askedFor())
+                assertEquals("no stream has failed", null, inside.exo.playerError)
+            }
+            server.refuses["ping"] = "busy"
+            shadowOf(networks).networkCallbacks.toList().forEach { it.onLost(network) }
+            val gone = org.medianexus.music.Reach(unreachable = true)
+            assertTrue(within(60) { !app.graph.network.state.value.connected && app.graph.watch.state.value == gone })
+            inside.player.play(songs(3), 0, "A list", playNow = false)
+            settle()
+            assertEquals("a queue that is only laid there says nothing", null, line())
+            pressed()
+            assertEquals(words, line())
+
+            inside.player.seekToNext()
+            settle()
+            assertEquals("s1", current())
+            assertEquals("another song: nothing was tried", null, line())
+            pressed()
+            assertEquals(words, line())
+
+            server.refuses.remove("ping")
+            shadowOf(networks).networkCallbacks.toList().forEach { it.onAvailable(network) }
+            assertTrue(within(60) { app.graph.network.state.value.connected && !app.graph.watch.state.value.unreachable })
+            settle()
+            assertEquals("the server is back", null, line())
+
+            // Played and stopped by a person after that: not said again.
+            inside.exo.prepare()
+            settle()
+            inside.player.stop()
+            settle()
+            assertEquals(null, line())
+        } finally {
+            server.stop()
+        }
     }
 
     /** Stopped once the stream's own tries have run out: what stays on the screen is why, and not
