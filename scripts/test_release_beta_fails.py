@@ -131,6 +131,24 @@ class ABuildThatFails(unittest.TestCase):
                     self.assertEqual(bool(options), "-PnexusOneHost=true" in run)
             self.again()
 
+    def test_a_run_that_does_not_say_whether_linking_is_on(self):
+        # (It was built with linking off then, and phones on Beta would have lost it.)
+        asked = self.home / "asked-of-anyone"
+        self.put(self.bin / "curl", f"echo curl >> {asked}; echo '[]'")
+        self.put(self.bin / "git", f'case "$*" in "ls-remote "*" refs/heads/"*) echo git >> {asked} ;; esac; exec /usr/bin/git "$@"')
+        for options in ((), ("--dry-run",)):
+            with self.subTest(options=options):
+                self.failed(self.release(f"echo build >> {asked}", *options), "Say --one-host or --linking-off")
+                self.assertFalse(asked.exists(), "nothing is asked of GitHub, or built")
+            asked.unlink(missing_ok=True)
+            shutil.rmtree(self.repo)
+            shutil.rmtree(self.env["RELEASE_REMOTE"])
+
+    def test_a_run_that_says_both(self):
+        r = self.release("exit 0", "--one-host", "--linking-off")
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("--one-host or --linking-off, one of them and once", r.stderr)
+
     def test_the_builds_container_has_the_gates_memory(self):
         said = self.home / "memory"
         self.release(f'echo "$NEXUS_MEMORY" >> {said}')
