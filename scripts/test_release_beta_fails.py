@@ -74,13 +74,20 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_the_build(self):
         # (As on 25 Dec 2026: Gradle's daemon stopped, and Gradle ended with 1.)
-        self.failed(self.release('case "$*" in *assembleRelease*) echo "FAILURE: Build failed" >&2; exit 1 ;; esac'), "The build, its tests or lint failed")
+        self.failed(self.release('case "$*" in *assembleRelease*) echo "FAILURE: Build failed" >&2; exit 1 ;; esac'), "The build or its tests failed")
 
     def test_the_build_with_linking_on(self):
-        self.failed(self.release('case "$*" in *assembleRelease*) exit 1 ;; esac', "--one-host"), "The build, its tests or lint failed")
+        self.failed(self.release('case "$*" in *assembleRelease*) exit 1 ;; esac', "--one-host"), "The build or its tests failed")
 
     def test_the_debug_tests_before_it(self):
-        self.failed(self.release('case "$*" in *testDebugUnitTest*) exit 1 ;; esac', "--one-host"), "The debug tests failed")
+        for options in ((), ("--one-host",)):
+            with self.subTest(options=options):
+                r, runs = self.steps(*options, build='case "$*" in *testDebugUnitTest*) exit 1 ;; esac')
+                self.failed(r, "The debug tests failed")
+                self.assertEqual([[":app:testDebugUnitTest"]], [[task for task in run if task.startswith(":")] for run in runs],
+                                 "in a run of their own, and nothing after it")
+                self.assertIn("-PnexusOneHost=false", runs[0], "they check that linking is off unless asked for")
+            self.again()
 
     def steps(self, *options, build="exit 0", receipt=False):
         """What Gradle was asked for, run by run, and how many turns were taken."""
@@ -103,8 +110,7 @@ class ABuildThatFails(unittest.TestCase):
             with self.subTest(options=options):
                 _, runs = self.steps(*options)
                 checks, build = runs[-2:]
-                self.assertIn(":app:lintDebug", checks)
-                self.assertFalse([task for task in checks if "Release" in task])
+                self.assertEqual([":app:lintDebug"], [task for task in checks if task.startswith(":")], "lint has a Gradle to itself")
                 self.assertEqual([":app:testReleaseUnitTest", ":app:assembleRelease"], [task for task in build if task.startswith(":")])
                 self.assertFalse([run for run in runs[:-1] if ":app:assembleRelease" in run])
                 flags = [flag for flag in build if flag.startswith("-")]
@@ -143,7 +149,7 @@ class ABuildThatFails(unittest.TestCase):
         for options in ((), ("--one-host",)):
             with self.subTest(options=options):
                 r, runs = self.steps(*options, build=f'case "$*" in *testReleaseUnitTest*) {leaves}; exit 1 ;; esac')
-                self.failed(r, "The build, its tests or lint failed")
+                self.failed(r, "The build or its tests failed")
                 self.assertIn(":app:testReleaseUnitTest", runs[-1])
                 self.assertIn(":app:assembleRelease", runs[-1])
                 checkout = self.repo / "build/release-beta-checkout"
@@ -153,11 +159,11 @@ class ABuildThatFails(unittest.TestCase):
 
     def test_lint_that_fails_before_the_shrunk_build(self):
         r, runs = self.steps("--one-host", build='case "$*" in *lintDebug*) exit 1 ;; esac')
-        self.failed(r, "The build, its tests or lint failed")
+        self.failed(r, "Lint failed")
         self.assertFalse([run for run in runs if ":app:assembleRelease" in run], "nothing is built after it")
 
     def test_a_build_that_is_killed(self):
-        self.failed(self.release('kill -KILL $$'), "The build, its tests or lint failed")
+        self.failed(self.release('case "$*" in *assembleRelease*) kill -KILL $$ ;; esac'), "The build or its tests failed")
 
     def test_no_turn_on_the_machine(self):
         self.failed(self.release("exit 0", turn="exit 75"), "No build turn was had")
