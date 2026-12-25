@@ -801,8 +801,10 @@ Google draws the car's screen. We supply lists, artwork, what's playing and a fe
     reach and not yet heard, is passed over at once** for the next in the queue that can be
     played, with a line saying so ("Can't reach your server: skipped to a song on this
     phone"); with none, the player stops where it is and says that. The stopped player goes on
-    saying it, in its error line, until Play is tried again, another song is come to, or the
-    server is back (`PlaybackService.stoppedAt`): words that are only sent are taken back by
+    saying it, in its error line, until Play is tried again or another song is come to; and, if
+    it was stopped before its stream had failed (`PlaybackService.stoppedAt`), until the server
+    is back. (After a failed stream, `stoppedFor`, the line stays until Play, though the server
+    is back: it is the player's own error, which lasts as long.) Words that are only sent are taken back by
     Media3 in the same millisecond, and Android may never pass them on. (The words sent while
     the music plays on, "Couldn't find that in your library" for one, can still be lost so:
     Media3 has no way to let them stand without showing a stopped player.) Not while the first
