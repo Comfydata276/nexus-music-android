@@ -338,7 +338,10 @@ class StartingTest {
     /** A song asked for on a slow first connection (a car, started where the signal is poor):
      *  the app's first look at the server is still out after the four seconds it is given.
      *  Nothing of the queue is on the phone. What comes of it is `then`'s. */
-    private fun playedWhileTheFirstLookIsOut(then: (StandInServer, java.util.concurrent.CountDownLatch) -> Unit) {
+    private fun playedWhileTheFirstLookIsOut(
+        queue: (StandInServer) -> List<Song> = { songs(3) },
+        then: (StandInServer, java.util.concurrent.CountDownLatch) -> Unit,
+    ) {
         val server = StandInServer()
         val answer = java.util.concurrent.CountDownLatch(1)
         try {
@@ -347,7 +350,7 @@ class StartingTest {
             server.holdSecondPing = answer
             server.signIn(app)
             assertTrue("the first look is out", within(60) { server.asked.count { it == "ping" } >= 2 })
-            inside.player.play(songs(3), 0, "A list")
+            inside.player.play(queue(server), 0, "A list")
             settle()
             assertTrue("asked for", askedFor())
             // (It is given up by this machine's time, not by the clock a test moves on.)
@@ -386,6 +389,18 @@ class StartingTest {
     fun aSongAskedForWithNoNetworkIsStoppedAtOnce() = playedWhileTheFirstLookIsOut { _, _ ->
         app.graph.watch.noNetwork()
         assertTrue("still tried", within(60) { !inside.exo.playWhenReady && !askedFor() })
+    }
+
+    /** An internet radio station, which is somewhere else on the internet, and slow to answer on the
+     *  same connection: not stopped for the music server's sake either. */
+    @Test
+    fun aStationAskedForWhileTheServersFirstAnswerIsLateIsNotStopped() = playedWhileTheFirstLookIsOut(
+        { listOf(Song(id = "station", title = "A station", radioUrl = it.address + "stream")) },
+    ) { _, answer ->
+        assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
+        answer.countDown()
+        assertTrue("the late answer is the server there", within(60) { app.graph.watch.state.value == org.medianexus.music.Reach() })
+        assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
     }
 
     /** The song's own tries run out before the look's answer: that is its failure, however late the
