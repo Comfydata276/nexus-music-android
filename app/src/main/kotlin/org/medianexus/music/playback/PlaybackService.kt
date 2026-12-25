@@ -223,6 +223,13 @@ class PlaybackService : MediaLibraryService() {
      *  that, and not that it reconnects (see [passOverOutOfReach]). */
     private var stoppedFor: PlaybackException? = null
 
+    /** The same, stopped before any stream had failed: the queue entry it stopped at. The player's line
+     *  says it (see [notice]) while it stands stopped there, until Play is tried again or the server is
+     *  back. **The words are sent as well ([say]), and that alone is not enough:** Media3 puts them into
+     *  the session's state and takes them out in the same millisecond, and Android may pass on only the
+     *  second of the two: a car was told nothing. */
+    private var stoppedAt: Long? = null
+
     /** The songs passed over, with no server, since something last played (see
      *  [passOverToThePhone]). */
     private val passing = Recovery.PassingOver()
@@ -572,6 +579,11 @@ class PlaybackService : MediaLibraryService() {
             graph.watch.state.map { if (it.unreachable && it.sure && !it.manual) it.late else null }.distinctUntilChanged().collect {
                 val stopped = exo.playbackState == Player.STATE_IDLE && exo.playerError == null
                 if (it != null && !stopped) passOverOutOfReach()
+                // (The server is back: "while you're offline" is old news.)
+                if (it == null && stoppedAt != null) {
+                    stoppedAt = null
+                    player.refresh()
+                }
             }
         }
         // Fetching ahead stops the moment offline mode goes on, or the server is gone.
@@ -1056,8 +1068,12 @@ class PlaybackService : MediaLibraryService() {
      *  the player's error line, until the next start that works (see [cannotStart]). */
     private var cantStart = false
 
-    private fun notice(): PlaybackException? =
-        if (cantStart) PlaybackException(getString(R.string.car_open_to_play), null, PlaybackException.ERROR_CODE_INVALID_STATE, openAppButton()) else null
+    private fun notice(): PlaybackException? = when {
+        cantStart -> PlaybackException(getString(R.string.car_open_to_play), null, PlaybackException.ERROR_CODE_INVALID_STATE, openAppButton())
+        stoppedAt != null && stoppedAt == player.queue.currentUid() ->
+            PlaybackException(getString(R.string.cant_play_offline), null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        else -> null
+    }
 
     /**
      * Android will not let playing start from here: not into the foreground, or, straight
@@ -2571,6 +2587,8 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             linkSide?.soundState(playbackState)
+            // (Asked of the player: this may be the news of a moment ago, told after the stop.)
+            if (exo.playbackState != Player.STATE_IDLE) stoppedAt = null
             publishSounding()
             linkSide?.publishSteered()
             // The end of the queue. The same song started again from the top is a new play.
@@ -2951,6 +2969,8 @@ class PlaybackService : MediaLibraryService() {
         if (next == null) {
             // Nothing further on is on the phone: stopped here, and said (not left trying).
             graph.diagnostics.note("a song chosen with the server out of reach is not on the phone, and nor is anything after it: stopped")
+            // (Before the stop, so that a car sees the stopped player and the reason together.)
+            stoppedAt = player.queue.currentUid()
             exo.pause()
             exo.stop()
             linkSide?.soundFailed()

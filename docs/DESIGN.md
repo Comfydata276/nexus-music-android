@@ -800,7 +800,12 @@ Google draws the car's screen. We supply lists, artwork, what's playing and a fe
   - **A song that isn't on the phone, at the cursor when the server is known to be out of
     reach and not yet heard, is passed over at once** for the next in the queue that can be
     played, with a line saying so ("Can't reach your server: skipped to a song on this
-    phone"); with none, the player stops where it is and says that. Not while the first
+    phone"); with none, the player stops where it is and says that. The stopped player goes on
+    saying it, in its error line, until Play is tried again, another song is come to, or the
+    server is back (`PlaybackService.stoppedAt`): words that are only sent are taken back by
+    Media3 in the same millisecond, and Android may never pass them on. (The words sent while
+    the music plays on, "Couldn't find that in your library" for one, can still be lost so:
+    Media3 has no way to let them stand without showing a stopped player.) Not while the first
     check, given up after its four seconds, may still be answered (`Reach.late`, a slow
     connection): then the song's own tries decide
     (`PlaybackService.passOverOutOfReach`, asked when the check fails, when the player comes
