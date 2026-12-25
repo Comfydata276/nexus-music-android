@@ -219,6 +219,10 @@ class PlaybackService : MediaLibraryService() {
     private val plays = PlayReporter(nowPlaying = ::reportNowPlaying, played = ::counted, started = ::recordStarted)
     private var failures = 0
 
+    /** The player's error that ended in "That isn't downloaded…": what stays on the screen says
+     *  that, and not that it reconnects (see [passOverOutOfReach]). */
+    private var stoppedFor: PlaybackException? = null
+
     /** The songs passed over, with no server, since something last played (see
      *  [passOverToThePhone]). */
     private val passing = Recovery.PassingOver()
@@ -2641,6 +2645,10 @@ class PlaybackService : MediaLibraryService() {
                     if (call) waitForCall() else cannotStart("Android would not give it the sound")
                 }
             }
+            // Play on a queue laid paused, with no network on the phone: there is nothing to wait
+            // for. (With a network, the server that was out of reach may be back: it has just been
+            // asked, and the song is tried.)
+            if (playWhenReady && !graph.network.state.value.connected) passOverOutOfReach()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -2946,6 +2954,9 @@ class PlaybackService : MediaLibraryService() {
             exo.pause()
             exo.stop()
             linkSide?.soundFailed()
+            // (An error the player had stays with it.)
+            stoppedFor = exo.playerError
+            player.refresh()
             say(getString(R.string.cant_play_offline))
             return true
         }
@@ -3062,7 +3073,7 @@ class PlaybackService : MediaLibraryService() {
         // for it to come back would be waiting for ever. Say what will put it right.
         // The player's own error is not passed on as the cause: a playback error goes to
         // every app with a controller, cause and all.
-        offline(error) -> PlaybackException(getString(R.string.cant_play_offline), null, error.errorCode)
+        offline(error) || error === stoppedFor -> PlaybackException(getString(R.string.cant_play_offline), null, error.errorCode)
         (error.cause as? StreamFailure)?.signIn == true -> PlaybackException(carSignInLine(), null, error.errorCode, openAppButton())
         // A station given up on after its rejoins: as a song that can't be played.
         song?.radioUrl?.isNotEmpty() == true && player.stationGaveUp() -> PlaybackException(getString(R.string.couldnt_play_song), null, error.errorCode)
