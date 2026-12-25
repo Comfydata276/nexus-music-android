@@ -403,6 +403,21 @@ class StartingTest {
         assertTrue("stopped: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
     }
 
+    /** The station's own stream fails in that time: it is joined again a little later, as whenever a
+     *  station drops, and not left at "Reconnecting…" with nothing tried. */
+    @Test
+    fun aStationThatFailsWhileTheServersFirstAnswerIsLateIsJoinedAgain() = playedWhileTheFirstLookIsOut(
+        { listOf(Song(id = "station", title = "A station", radioUrl = it.address + "stream")) },
+    ) { _, _ ->
+        inside.exo.stop()
+        inside.watcher.onPlayerError(androidx.media3.common.PlaybackException("gone", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        settle()
+        assertFalse("not at once", askedFor())
+        shadowOf(Looper.getMainLooper()).idleFor(2, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue("not joined again: ${noted().takeLast(4)}", inside.exo.playWhenReady && askedFor())
+        assertTrue("the answer is still out", app.graph.watch.state.value.late)
+    }
+
     /** The song's own tries run out before the look's answer: that is its failure, however late the
      *  answer is, and it is not waited for. */
     @Test
