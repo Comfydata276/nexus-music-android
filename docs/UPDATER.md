@@ -43,11 +43,13 @@ now".
 
 ## Releasing
 
-`scripts/release-beta [--dry-run] [--one-host] <version> <notes>` (see the script's head).
-Give each option at most once, before the version. The version is three plain numbers.
+`scripts/release-beta [--dry-run] --one-host|--linking-off <version> <notes>` (see the script's
+head). Give each option once, before the version. The version is three plain numbers.
 The build computes `versionCode` from it (`app/build.gradle.kts`).
 
-One-host linking stays OFF by default. Pass `--one-host` to build a beta with one-host
-linking ON. The script checks the release build's switch against the requested setting and
-reports it in the dry run and on publication. The updater stays ON. For an opted-in release,
-the debug suite still checks the OFF default, and the release checks run with ON.
+Every run says whether the beta has one-host linking: `--one-host` for ON, `--linking-off` for
+OFF. A run that says neither is refused before anything is asked of GitHub: a beta built with
+linking OFF would take it away from the phones that have it. The script checks the release build's
+switch against the requested setting and reports it in the dry run and on publication. The updater
+stays ON. With linking ON, the debug suite still checks the OFF default, and the release checks run
+with ON.
