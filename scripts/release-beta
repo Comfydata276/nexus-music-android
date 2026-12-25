@@ -31,6 +31,10 @@
 # FAIL blocks release. Otherwise, without a match the suite runs as before. The release build's
 # own tests, lint and every check on what is built are run either way.
 #
+# The build is two Gradle runs: a single one ran out of memory (25 Dec 2026). WHEN 0.x IS MERGED
+# INTO nexus-1x, KEEP BOTH: don't take 1.x's side of this script as a whole. And adapt
+# scripts/test_release_beta_fails.py there: 1.x refuses the version it asks for.
+#
 # For testing this script without GitHub (the rig's stand-in, P41): RELEASE_STAND_IN=<the
 # stand-in's admin address> and RELEASE_REMOTE=<a local git remote>. The releases are then
 # listed, and published, at the stand-in, and the tag pushed to that remote; nothing goes to
@@ -69,6 +73,9 @@ build_tools=/sdk/build-tools/37.0.0
 export NEXUS_SLICE="${NEXUS_SLICE:-release}"
 # What ships is compiled without the shared compile cache (scripts/dx), whatever the caller set.
 export NEXUS_SCCACHE=0
+# The build's container (scripts/dx) gets the gate's limit. The usual one is 6 GB, and a build
+# from nothing used all but 0.2 of it.
+export NEXUS_MEMORY="${NEXUS_MEMORY:-8g}"
 
 # The one repository the phone updates from (the core's project for the phone, update/Rules.kt):
 # every check and the publish go to it, whatever gh's own default or GH_REPO say.
@@ -149,7 +156,7 @@ published() {
 }
 tags="$(published)" || fail "Couldn't list the releases. Nothing was published."
 grep -qx "$tag" <<<"$tags" && fail "Version $version is already released. Give a higher version."
-[ -z "$(remote_tag)" ] || fail "Version $version already has a tag on $remote. Give a higher version."
+there="$(remote_tag)" || exit 1; [ -z "$there" ] || fail "Version $version already has a tag on $remote. Give a higher version."
 above() { # <a> <b>: a > b, both three numbers
   local IFS=. i; local -a a=($1) b=($2)
   for i in 0 1 2; do
@@ -186,13 +193,20 @@ if [ "$one_host" = true ]; then
   debug_tests=()
   one_host_flags=(-PnexusOneHost=true)
 fi
-build=("${gradle[@]}" "${debug_tests[@]}" :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
-  "${beta[@]}" "${one_host_flags[@]}")
-# Both Gradle runs in ONE build turn (the queue once, not twice): 91 is the debug tests failing,
-# 92 the build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
+# Two Gradle runs, the debug build's work and then the release's, each with heaps of its own. Lint
+# and R8 work inside Gradle's process, and all of it in one filled its 2 GiB; and the Kotlin
+# compiler's process, 2 GiB too, does not hold the debug and the release app at once when nothing
+# is kept from before (both seen on 25 Dec 2026).
+# Lint holds over 1.5 GB of Gradle's 2 and grows with the app: it has 3 here, as in scripts/gate.
+# The compiler, which would take the same, keeps its 2.
+lint_heap=("-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" -Pkotlin.daemon.jvmargs=-Xmx2g)
+checks=("${gradle[@]}" "${debug_tests[@]}" :app:lintDebug "${beta[@]}" "${one_host_flags[@]}" "${lint_heap[@]}")
+build=("${gradle[@]}" :app:testReleaseUnitTest :app:assembleRelease "${beta[@]}" "${one_host_flags[@]}")
+# All the Gradle runs in ONE build turn (the queue once): 91 is the debug tests failing, 92 the
+# build, its tests or lint; 75 is build-turn's own (no turn in 40 minutes).
 in_turn=""
 if [ "${#debug_build[@]}" -gt 0 ]; then in_turn="$(printf '%q ' "${debug_build[@]}")|| exit 91"$'\n'; fi
-in_turn+="$(printf '%q ' "${build[@]}")|| exit 92"
+in_turn+="$(printf '%q ' "${checks[@]}")|| exit 92"$'\n'"$(printf '%q ' "${build[@]}")|| exit 92"
 whole=(env NEXUS_SIGN=1 NEXUS_SCCACHE=0 "$turn" bash -c "$in_turn")
 claim=(git push --porcelain "$remote" "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
 publish=(gh release create "$tag" "$out/$apk_name" --repo "$repo" --verify-tag --prerelease --latest=false
@@ -205,6 +219,7 @@ if [ -n "$dry" ]; then
   if [ "${#debug_build[@]}" -gt 0 ]; then
     printf ' %q' "${debug_build[@]}"; echo
   fi
+  printf ' %q' "${checks[@]}"; echo
   printf ' %q' "${build[@]}"; echo
   echo "then check: one-host linking $kind, the updater ON, a pre-release, version $version / $code, package"
   echo "org.medianexus.music, signed by exactly the certificate that signs $(basename "$reference");"
