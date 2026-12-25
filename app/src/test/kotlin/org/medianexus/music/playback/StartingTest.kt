@@ -7,6 +7,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.Signature
 import android.content.pm.SigningInfo
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.Looper
 import android.os.Process
@@ -389,6 +390,78 @@ class StartingTest {
     fun aSongAskedForWithNoNetworkIsStoppedAtOnce() = playedWhileTheFirstLookIsOut { _, _ ->
         app.graph.watch.noNetwork()
         assertTrue("still tried", within(60) { !inside.exo.playWhenReady && !askedFor() })
+    }
+
+    /** The queue as it was left is laid paused, and then Play is pressed (a car, the app not
+     *  running), with no network on the phone. */
+    private fun laidPausedAndThenPlayedWithNoNetwork(queue: (StandInServer) -> List<Song>) {
+        val server = StandInServer()
+        try {
+            server.start()
+            server.holdStreams = true
+            server.signIn(app)
+            server.heard(app)
+            settle()
+            server.refuses["ping"] = "busy"
+            val networks = app.getSystemService(ConnectivityManager::class.java)
+            val network = networks.activeNetwork!!
+            shadowOf(networks).networkCallbacks.toList().forEach { it.onLost(network) }
+            val gone = org.medianexus.music.Reach(unreachable = true)
+            assertTrue(within(60) { !app.graph.network.state.value.connected && app.graph.watch.state.value == gone })
+            val laid = queue(server)
+            inside.player.play(laid, 0, "A list", playNow = false)
+            settle()
+            assertFalse("nothing is said of a paused queue", noted().any { it.endsWith("nor is anything after it: stopped") })
+            inside.player.play()
+            settle()
+            assertTrue("still tried: ${noted().takeLast(4)}", !inside.exo.playWhenReady && !askedFor())
+            assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
+            assertEquals(laid[0].id, current())
+        } finally {
+            server.stop()
+        }
+    }
+
+    /** Asked at the press too. (It buffered for the fifteen seconds of the stream's own tries.) */
+    @Test
+    fun aQueueLaidPausedAndThenPlayedWithNoNetworkIsStoppedAtOnce() = laidPausedAndThenPlayedWithNoNetwork { songs(3) }
+
+    /** A radio station needs a network as a song does. */
+    @Test
+    fun aStationLaidPausedAndThenPlayedWithNoNetworkIsStoppedAtOnce() = laidPausedAndThenPlayedWithNoNetwork {
+        listOf(Song(id = "station", title = "A station", radioUrl = it.address + "stream"))
+    }
+
+    /** Stopped once the stream's own tries have run out: what stays on the screen is why, and not
+     *  "Reconnecting…", as nothing is tried any more. */
+    @Test
+    fun aSongStoppedForWantOfTheServerDoesNotSayThatItReconnects() {
+        val server = StandInServer()
+        try {
+            server.start()
+            server.signIn(app)
+            server.heard(app)
+            settle()
+            // (Gone: nothing answers at its address any more. The phone has its network.)
+            server.stop()
+            app.graph.watch.check()
+            assertTrue(within(60) { app.graph.watch.state.value == org.medianexus.music.Reach(unreachable = true) })
+            inside.player.play(songs(3), 0, "A list", playNow = false)
+            settle()
+            inside.player.play()
+            settle()
+            assertTrue("with a network it is tried", inside.exo.playWhenReady && askedFor())
+            val until = System.nanoTime() + 60_000_000_000L
+            while (inside.exo.playWhenReady && System.nanoTime() < until) {
+                shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(5)
+            }
+            settle()
+            assertTrue("${noted().takeLast(4)}", noted().any { it.endsWith("nor is anything after it: stopped") })
+            assertEquals(app.getString(R.string.cant_play_offline), inside.player.playerError?.message)
+        } finally {
+            server.stop()
+        }
     }
 
     /** An internet radio station, which is somewhere else on the internet, and slow to answer on the
