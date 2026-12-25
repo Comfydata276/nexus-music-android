@@ -295,7 +295,7 @@ internal class CarRecord(
         mainAsked = null
         if (!mainSilent) return false
         mainSilent = false
-        add("the app's main thread answered again, after ${span(awake() - asked)}")
+        add("$MAIN_BACK ${span(awake() - asked)}", always = MAIN_BACK)
         return true
     }
 
@@ -311,7 +311,7 @@ internal class CarRecord(
         val silent = awake() - asked
         if (silent < TICK_MS - TICK_SLACK_MS) return false
         mainSilent = true
-        add("the app's main thread did not answer for ${span(silent)} (what a car asks waits for it)")
+        add("$MAIN_SILENT ${span(silent)} (what a car asks waits for it)", always = MAIN_SILENT)
         return true
     }
 
@@ -371,10 +371,8 @@ internal class CarRecord(
             val gap = nowSince - beforeSince
             if (gap >= GAP_MS) {
                 val awakeFor = nowAwake - beforeAwake
-                add(
-                    if (awakeFor >= GAP_MS - TICK_SLACK_MS) "the app did not run for ${span(gap)} while the phone was awake (Android froze or held it back)"
-                    else "the phone slept for about ${span(gap - awakeFor)}",
-                )
+                if (awakeFor >= GAP_MS - TICK_SLACK_MS) add("$HELD_BACK ${span(gap)} while the phone was awake (Android froze or held it back)", always = HELD_BACK)
+                else add("the phone slept for about ${span(gap - awakeFor)}")
                 changed = true
             }
         }
@@ -415,20 +413,28 @@ internal class CarRecord(
         book = book.copy(sessions = book.sessions.dropLast(1) + session)
     }
 
-    /** Adds `text` to the open session, or to the outside list; the same words again add to
-     *  the count of the line already there (unless `merge` is off). */
-    private fun add(text: String, merge: Boolean = true) {
+    /**
+     * Adds `text` to the open session, or to the outside list; the same words again add to
+     * the count of the line already there (unless `merge` is off).
+     *
+     * A session that is full only counts what comes after, but for a line that is never thrown
+     * away: `always` is how every line of its sort begins. The first [ALWAYS] of a sort have room
+     * of their own, and a later one adds to the count of the last of them.
+     */
+    private fun add(text: String, merge: Boolean = true, always: String? = null) {
         val line = text.take(MOST_CHARS)
         val now = wall()
         val current = open
         if (current != null) {
-            val index = if (merge) current.events.indexOfFirst { it.text == line } else -1
+            var index = if (merge) current.events.indexOfFirst { it.text == line } else -1
+            val ofItsSort = if (always == null) 0 else current.events.count { it.text.startsWith(always) }
+            if (index < 0 && always != null && current.events.size >= EVENTS && ofItsSort >= ALWAYS) index = current.events.indexOfLast { it.text.startsWith(always) }
             val events = current.events.toMutableList()
             var dropped = current.dropped
             if (index >= 0) {
                 val was = events[index]
                 events[index] = was.copy(count = was.count + 1, last = now)
-            } else if (events.size < EVENTS) {
+            } else if (events.size < EVENTS || always != null) {
                 events += CarEvent(now, line)
             } else {
                 dropped++
@@ -455,6 +461,11 @@ internal class CarRecord(
     companion object {
         const val SESSIONS = 24
         const val EVENTS = 40
+        /** The lines of one sort that a full session still has room for (see [add]). */
+        private const val ALWAYS = 8
+        private const val MAIN_SILENT = "the app's main thread did not answer for"
+        private const val MAIN_BACK = "the app's main thread answered again, after"
+        private const val HELD_BACK = "the app did not run for"
         const val OUTSIDE = 30
         const val FIRST_FOLDERS = 8
         const val GAVE_UP = "given up at the car's 7 s (shown as Tap to try again)"
