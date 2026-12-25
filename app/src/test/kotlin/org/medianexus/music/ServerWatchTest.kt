@@ -468,6 +468,43 @@ class ServerWatchTest {
         assertFalse(watch.state.value.unreachable)
     }
 
+    /** Its late answer a refusal of the login: the server is there. (It was taken as no answer, and
+     *  a song waiting for it was stopped as "not downloaded".) */
+    @Test
+    fun aFirstAskGivenUpAndRefusedLateIsTheServerThere() = runTest {
+        var asked = 0
+        answer = { if (++asked == 1) kotlinx.coroutines.delay(6_000); throw ApiError.Server(40, "wrong") }
+        val watch = givingUp()
+        watch.begin(networkThere = true)
+        advanceTimeBy(4_001)
+        runCurrent()
+        assertTrue(watch.state.value.late)
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals("asked again at once", 2, pings)
+        assertEquals(Reach(), watch.state.value)
+    }
+
+    /** The same with the login set aside by then, so that nothing more is sent with it: the answer
+     *  still counts as on its way until the login's own check has said that the server is there. */
+    @Test
+    fun aFirstAskRefusedLateIsStillAwaitedWhileTheLoginIsSetAside() = runTest {
+        var aside = false
+        val watch = ServerWatch(
+            backgroundScope,
+            ping = { pings++; if (!aside) kotlinx.coroutines.delay(6_000); aside = true; throw ApiError.Server(40, "wrong") },
+            cameOnline = { online++ }, signInGone = { signedOut++ }, caughtUp = { caughtUp++ },
+            firstGivesUpAfter = 4_000,
+            setAside = { aside },
+        )
+        watch.begin(networkThere = true)
+        advanceTimeBy(6_001)
+        runCurrent()
+        assertEquals(Reach(unreachable = true, late = true), watch.state.value)
+        watch.musicChecked(ServerWatch.Heard.THERE)
+        assertEquals(Reach(), watch.state.value)
+    }
+
     /** The network lost while its answer is awaited: nothing more is to come. */
     @Test
     fun aFirstAskGivenUpIsNoLongerLateOnceTheNetworkIsLost() = runTest {
