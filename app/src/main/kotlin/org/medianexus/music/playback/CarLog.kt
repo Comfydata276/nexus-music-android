@@ -15,7 +15,8 @@ import org.medianexus.music.store.writeAtomically
  * thread, the main thread and the beat never meet. While a car session is open a beat runs
  * every [CarRecord.TICK_MS] (see [CarRecord.tick]).
  *
- * `run` and `every` are for the tests: run each change at once, and plan no beat.
+ * `run`, `every` and `main` are for the tests: run each change at once, plan no beat, and stand
+ * in for the main thread.
  */
 internal class CarLog(
     private val file: File,
@@ -24,6 +25,7 @@ internal class CarLog(
     awake: () -> Long = android.os.SystemClock::uptimeMillis,
     run: ((Runnable) -> Unit)? = null,
     every: ((Long, Runnable) -> ScheduledFuture<*>?)? = null,
+    main: ((Runnable) -> Unit)? = null,
 ) {
     private val thread: ScheduledExecutorService? = if (run == null) Executors.newSingleThreadScheduledExecutor { Thread(it, "car-record").apply { isDaemon = true } } else null
     private val run: (Runnable) -> Unit = run ?: { task -> thread!!.execute(task) }
@@ -59,7 +61,8 @@ internal class CarLog(
         }
     }
 
-    fun processBegan(startedSince: Long) = change { processBegan(startedSince) }
+    /** `notAnswering`: when Android ended the app for not answering ([endedForNotAnswering]). */
+    fun processBegan(startedSince: Long, notAnswering: () -> List<Long> = { emptyList() }) = change { processBegan(startedSince) }
     fun cause(by: String) = change { cause(by) }
     fun client(pkg: String, outcome: String, car: Boolean, refused: Boolean) = change { client(pkg, outcome, car, refused) }
     fun clientGone(pkg: String, car: Boolean, legacyTransport: Boolean = false) = change { clientGone(pkg, car, legacyTransport) }
@@ -101,6 +104,9 @@ internal class CarLog(
         return done.get(2, TimeUnit.SECONDS)
     }
 }
+
+/** When Android ended the app because it did not answer: the times it still remembers. */
+internal fun endedForNotAnswering(context: android.content.Context): List<Long> = emptyList()
 
 /** Words for the car record. */
 internal object CarRecordWords {
