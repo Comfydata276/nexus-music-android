@@ -2146,6 +2146,7 @@ class PlaybackService : MediaLibraryService() {
                 if (graph.watch.offline && !era.account.availability.plays(songs[index])) return false
                 holdForeground(why = "to carry on from another device")
                 var done = false
+                linkSide?.continuedHere()
                 quietly { done = player.playFor(choice, next, position, press = PlaybackPress.ContinueHere) }
                 if (done) {
                     queueTaken = null
