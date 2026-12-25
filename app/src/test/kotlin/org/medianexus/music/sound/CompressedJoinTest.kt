@@ -10,6 +10,9 @@ import android.view.Surface
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RenderersFactory
@@ -17,12 +20,14 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.test.utils.FakeClock
 import androidx.media3.test.utils.robolectric.ShadowMediaCodecConfig
-import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.pow
 import org.junit.Assert.assertEquals
@@ -33,7 +38,9 @@ import org.junit.runner.RunWith
 import org.medianexus.music.net.ReplayGain
 import org.medianexus.music.net.Song
 import org.medianexus.music.playback.GaplessAudioRenderer
+import org.medianexus.music.playback.NOT_FOR_EVER_MILLIS
 import org.medianexus.music.playback.QueuePlayer
+import org.medianexus.music.playback.advance
 import org.medianexus.music.store.Settings
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -190,10 +197,18 @@ class CompressedJoinTest {
         override fun unsubscribeFromVendorParameters(names: List<String>) {}
     }
 
-    @Test
-    fun across_a_join_each_songs_sound_has_its_own_gain_from_first_to_last() {
+    // Normal: -6 dB of tag is -2 dB, -12 dB is -8 dB.
+    private val songs = listOf(
+        Song(id = "a", title = "a", replayGain = ReplayGain(trackGain = -6f, trackPeak = 1f)),
+        Song(id = "b", title = "b", replayGain = ReplayGain(trackGain = -12f, trackPeak = 1f)),
+    )
+    private val first = 1 * level * 10.0.pow(-2.0 / 20)
+    private val second = 3 * level * 10.0.pow(-8.0 / 20)
+
+    /** Plays the two songs, two seconds each (77 frames), as `during` has it. What reached the output, and the songs moved to. */
+    private fun played(beforeOpening: (String) -> Unit = {}, during: (ExoPlayer, () -> Int) -> Unit): Pair<List<Short>, List<Int>> {
         val processor = SoundProcessor().also { it.sound = Sound.of(Settings(normalize = true, levelMode = 1), false) }
-        val tap = ArrayList<Short>()
+        val tap = java.util.Collections.synchronizedList(ArrayList<Short>())
         val sink = DefaultAudioSink.Builder(RuntimeEnvironment.getApplication())
             .setAudioProcessors(arrayOf(processor, TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
                 override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {}
@@ -210,15 +225,19 @@ class CompressedJoinTest {
         val renderers = RenderersFactory { handler, _, audio, _, _ ->
             arrayOf<Renderer>(GaplessAudioRenderer(RuntimeEnvironment.getApplication(), factory, MediaCodecSelector.DEFAULT, false, handler, audio, sink))
         }
-        // Normal: -6 dB of tag is -2 dB, -12 dB is -8 dB.
-        val songs = listOf(
-            Song(id = "a", title = "a", replayGain = ReplayGain(trackGain = -6f, trackPeak = 1f)),
-            Song(id = "b", title = "b", replayGain = ReplayGain(trackGain = -12f, trackPeak = 1f)),
-        )
-        // Two seconds each (77 frames).
         val files = listOf(mp3(mark = 1, frames = FRAMES), mp3(mark = 3, frames = FRAMES)).mapIndexed { i, bytes -> folder.newFile("$i.mp3").apply { writeBytes(bytes) } }
+        val sources = DefaultMediaSourceFactory(DataSource.Factory {
+            val file = DefaultDataSource(RuntimeEnvironment.getApplication(), true)
+            object : DataSource by file {
+                override fun open(dataSpec: DataSpec): Long {
+                    beforeOpening(dataSpec.uri.lastPathSegment!!)
+                    return file.open(dataSpec)
+                }
+            }
+        })
         val transitions = ArrayList<Int>()
-        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).build()
+        // (The limit is off as in `madeUpClockPlayer`, which says why: a made-up clock runs on while a real file is read.)
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setMediaSourceFactory(sources).setClock(FakeClock(true)).setStuckBufferingDetectionTimeoutMs(Int.MAX_VALUE).build()
         try {
             player.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -227,24 +246,58 @@ class CompressedJoinTest {
             })
             player.setMediaItems(songs.mapIndexed { i, s -> MediaItem.Builder().setMediaId(s.id).setUri(Uri.fromFile(files[i])).setTag(QueuePlayer.SongTag(s, i + 1L)).build() })
             player.prepare()
-            player.play()
-            TestPlayerRunHelper.run(player).untilState(Player.STATE_ENDED)
+            during(player) { tap.size }
+            advance(player).untilState(Player.STATE_ENDED)
         } finally {
             player.release()
         }
-        val a = 1 * level * 10.0.pow(-2.0 / 20)
-        val b = 3 * level * 10.0.pow(-8.0 / 20)
+        return tap.toList() to transitions
+    }
+
+    /** How many samples from `at` on are a song's own level. */
+    private fun List<Short>.run(at: Int, level: Double): Int = drop(at).takeWhile { abs(it - level) <= 1 }.size
+
+    @Test
+    fun across_a_join_each_songs_sound_has_its_own_gain_from_first_to_last() {
+        val (tap, transitions) = played { player, _ ->
+            advance(player).untilFullyBuffered() // both files read: a second one later than the first's end is no join (below)
+            player.play()
+        }
         // Media3 trims 1,105 samples from each song's start and 479 from its end.
         val real = FRAMES * samplesPerFrame - 1105 - 479
-        var at = 0
-        while (at < tap.size && abs(tap[at] - a) <= 1) at++
-        assertEquals("the first song's frames, each at its own gain (the first after them: ${tap.getOrNull(at)})", real, at)
-        var bs = 0
-        while (at < tap.size && abs(tap[at] - b) <= 1) { at++; bs++ }
+        val a = tap.run(0, first)
+        assertEquals("the first song's frames, each at its own gain (the first after them: ${tap.getOrNull(a)})", real, a)
         // The last song's padding is let out at the very end of playback (Media3's trimmer
         // gives up what it holds when the stream ends), at that song's gain.
-        assertEquals("then the second song's, each at its own gain (next: ${tap.getOrNull(at)})", real + 479, bs)
-        assertEquals("and nothing else", tap.size, at)
+        val b = tap.run(a, second)
+        assertEquals("then the second song's, each at its own gain (next: ${tap.getOrNull(a + b)})", real + 479, b)
+        assertEquals("and nothing else", tap.size, a + b)
+        assertEquals("the item moved on once, to the second song", listOf(0, 1), transitions)
+    }
+
+    /** A slow link: the second song's file comes only after the first one has been played to its end. */
+    @Test
+    fun a_next_song_that_comes_after_the_first_has_ended_is_waited_for_and_played_whole() {
+        val here = CountDownLatch(1)
+        // Its padding too is played (nothing follows on it, so Media3's trimmer gives up what it holds).
+        val whole = FRAMES * samplesPerFrame - 1105
+        val (tap, transitions) = played(beforeOpening = { if (it == "1.mp3") here.await(NOT_FOR_EVER_MILLIS, TimeUnit.MILLISECONDS) }) { player, heard ->
+            try {
+                player.play()
+                advance(player).untilMediaItemIndex(1)
+                advance(player).untilState(Player.STATE_BUFFERING)
+                assertEquals("the second song is waited for", 1, player.currentMediaItemIndex)
+                assertEquals("no failure", null, player.playerError)
+                assertEquals("the first song, to its end, and nothing more yet", whole, heard())
+            } finally {
+                here.countDown()
+            }
+        }
+        val a = tap.run(0, first)
+        assertEquals("the first song's frames, each at its own gain (the first after them: ${tap.getOrNull(a)})", whole, a)
+        val b = tap.run(a, second)
+        assertEquals("then the second song's, from its beginning (next: ${tap.getOrNull(a + b)})", whole, b)
+        assertEquals("and nothing else", tap.size, a + b)
         assertEquals("the item moved on once, to the second song", listOf(0, 1), transitions)
     }
 

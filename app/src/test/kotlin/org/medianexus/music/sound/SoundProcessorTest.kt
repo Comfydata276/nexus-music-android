@@ -19,7 +19,6 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.test.utils.FakeClock
 import androidx.media3.test.utils.FakeTimeline
-import androidx.media3.test.utils.robolectric.TestPlayerRunHelper
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -38,6 +37,7 @@ import org.junit.runner.RunWith
 import org.medianexus.music.net.ReplayGain
 import org.medianexus.music.net.Song
 import org.medianexus.music.playback.QueuePlayer
+import org.medianexus.music.playback.advance
 import org.medianexus.music.store.Settings
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -535,12 +535,14 @@ class SoundProcessorTest {
         val frames = 22_050
         val files = listOf("a", "b").map { name -> folder.newFile("$name.wav").apply { writeBytes(wav(steady(frames, 10_000))) } }
         val songs = listOf(song("a", gain = ReplayGain(trackGain = -6f, trackPeak = 1f)), song("b", gain = ReplayGain(trackGain = -12f, trackPeak = 1f)))
-        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).build()
+        // (The limit is off as in `madeUpClockPlayer`, which says why: a made-up clock runs on while a real file is read.)
+        val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(), renderers).setClock(FakeClock(true)).setStuckBufferingDetectionTimeoutMs(Int.MAX_VALUE).build()
         try {
             player.setMediaItems(songs.mapIndexed { i, s -> MediaItem.Builder().setMediaId(s.id).setUri(Uri.fromFile(files[i])).setTag(QueuePlayer.SongTag(s, i + 1L)).build() })
             player.prepare()
+            advance(player).untilFullyBuffered() // both files read: a second one later than the first's end is no join (see CompressedJoinTest)
             player.play()
-            TestPlayerRunHelper.run(player).untilState(Player.STATE_ENDED)
+            advance(player).untilState(Player.STATE_ENDED)
         } finally {
             player.release()
         }
